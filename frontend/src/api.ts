@@ -1,0 +1,115 @@
+import type {
+  AccountCreatePayload,
+  BotCreatePayload,
+  DataSourceCreatePayload,
+  DeskState,
+  StrategyCreatePayload,
+} from './types'
+
+export class ApiError extends Error {
+  status: number
+  code: string
+
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  })
+
+  if (!response.ok) {
+    let code = 'request_failed'
+    let message = `Request failed (${response.status})`
+    try {
+      const data = (await response.json()) as {
+        code?: string
+        message?: string
+        detail?: string | Array<{ msg?: string; loc?: Array<string | number> }>
+      }
+      if (data.code) code = data.code
+      if (data.message) {
+        message = data.message
+      } else if (typeof data.detail === 'string') {
+        message = data.detail
+      } else if (Array.isArray(data.detail) && data.detail.length > 0) {
+        const first = data.detail[0]
+        const field = first.loc ? first.loc.slice(1).join('.') : ''
+        message = field ? `${field}: ${first.msg ?? 'Invalid value'}` : first.msg ?? message
+      }
+    } catch {
+      // Keep fallback message
+    }
+    throw new ApiError(response.status, code, message)
+  }
+
+  return (await response.json()) as T
+}
+
+export const api = {
+  getDesk: (signal?: AbortSignal) => request<DeskState>('/api/desk', { method: 'GET', signal }),
+
+  createAccount: (payload: AccountCreatePayload) =>
+    request<DeskState>('/api/accounts', { method: 'POST', body: JSON.stringify(payload) }),
+
+  latchKillSwitch: (accountId: string) =>
+    request<DeskState>(`/api/accounts/${encodeURIComponent(accountId)}/kill-switch/latch`, {
+      method: 'POST',
+    }),
+
+  resetKillSwitch: (accountId: string) =>
+    request<DeskState>(`/api/accounts/${encodeURIComponent(accountId)}/kill-switch/reset`, {
+      method: 'POST',
+    }),
+
+  deleteAccount: (accountId: string, force = false) =>
+    request<DeskState>(
+      `/api/accounts/${encodeURIComponent(accountId)}?force=${force ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    ),
+
+  globalEmergencyStop: () => request<DeskState>('/api/emergency-stop', { method: 'POST' }),
+
+  createStrategy: (payload: StrategyCreatePayload) =>
+    request<DeskState>('/api/strategies', { method: 'POST', body: JSON.stringify(payload) }),
+
+  deleteStrategy: (strategyId: string, force = false) =>
+    request<DeskState>(
+      `/api/strategies/${encodeURIComponent(strategyId)}?force=${force ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    ),
+
+  createBot: (payload: BotCreatePayload) =>
+    request<DeskState>('/api/bots', { method: 'POST', body: JSON.stringify(payload) }),
+
+  commandBot: (botId: string, action: 'arm' | 'pause' | 'halt' | 'stop') =>
+    request<DeskState>(`/api/bots/${encodeURIComponent(botId)}/command`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+
+  deleteBot: (botId: string) =>
+    request<DeskState>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
+
+  createDataSource: (payload: DataSourceCreatePayload) =>
+    request<DeskState>('/api/data-sources', { method: 'POST', body: JSON.stringify(payload) }),
+
+  rescanDataSource: (sourceId: string) =>
+    request<DeskState>(`/api/data-sources/${encodeURIComponent(sourceId)}/rescan`, {
+      method: 'POST',
+    }),
+
+  deleteDataSource: (sourceId: string) =>
+    request<DeskState>(`/api/data-sources/${encodeURIComponent(sourceId)}`, { method: 'DELETE' }),
+
+  clearEvents: () => request<DeskState>('/api/events', { method: 'DELETE' }),
+}

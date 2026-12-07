@@ -4,3 +4,6 @@ node_modules/
 dist/
 .DS_Store
 .pnpm-store/
+data/*.db
+data/*.db-*
+*.sqlite3
