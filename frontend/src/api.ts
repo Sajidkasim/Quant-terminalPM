@@ -61,6 +61,12 @@ export const api = {
   createAccount: (payload: AccountCreatePayload) =>
     request<DeskState>('/api/accounts', { method: 'POST', body: JSON.stringify(payload) }),
 
+  updateAccount: (accountId: string, payload: AccountCreatePayload) =>
+    request<DeskState>(`/api/accounts/${encodeURIComponent(accountId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
   latchKillSwitch: (accountId: string) =>
     request<DeskState>(`/api/accounts/${encodeURIComponent(accountId)}/kill-switch/latch`, {
       method: 'POST',

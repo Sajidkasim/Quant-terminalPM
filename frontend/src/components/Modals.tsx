@@ -1,9 +1,10 @@
-import { FormEvent, ReactNode, useEffect, useState } from 'react'
+import { FormEvent, ReactNode, useEffect, useRef, useState } from 'react'
 import { FIRM_PRESETS, FUTURES_PRESETS } from '../format'
 import type {
   Account,
   AccountCategory,
   AccountCreatePayload,
+  Bot,
   BotCreatePayload,
   BotMode,
   BrokerAdapter,
@@ -25,23 +26,26 @@ type ModalFrameProps = {
 }
 
 function ModalFrame({ title, subtitle, danger, onClose, children }: ModalFrameProps) {
+  const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+    const dialog = ref.current
+    if (!dialog) return
+    const opener = document.activeElement
+    dialog.showModal()
+    dialog.querySelector<HTMLElement>('[data-initial-focus]')?.focus()
+    return () => {
+      dialog.close()
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus()
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  }, [])
 
   return (
-    <div className="modal-backdrop" role="presentation" onClick={onClose}>
-      <div
-        className={`modal-shell${danger ? ' modal-danger' : ''}`}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="modal-title"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <dialog
+      ref={ref}
+      className={`modal-shell${danger ? ' modal-danger' : ''}`}
+      aria-labelledby="modal-title"
+      onCancel={(e) => { e.preventDefault(); onClose() }}
+    >
         <div className="modal-header">
           <div>
             <h2 id="modal-title">{title}</h2>
@@ -52,8 +56,7 @@ function ModalFrame({ title, subtitle, danger, onClose, children }: ModalFramePr
           </button>
         </div>
         <div className="modal-body">{children}</div>
-      </div>
-    </div>
+    </dialog>
   )
 }
 
@@ -63,6 +66,7 @@ export function ConfirmModal({
   confirmLabel,
   danger = true,
   busy,
+  error,
   onConfirm,
   onClose,
 }: {
@@ -71,14 +75,16 @@ export function ConfirmModal({
   confirmLabel: string
   danger?: boolean
   busy: boolean
+  error: string
   onConfirm: () => Promise<void>
   onClose: () => void
 }) {
   return (
     <ModalFrame title={title} danger={danger} onClose={onClose}>
+      {error && <div className="form-error" role="alert">{error}</div>}
       <p className="confirm-message">{message}</p>
       <div className="modal-actions">
-        <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>
+        <button type="button" data-initial-focus className="btn btn-ghost" disabled={busy} onClick={onClose}>
           Cancel
         </button>
         <button
@@ -95,44 +101,29 @@ export function ConfirmModal({
 }
 
 export function AddAccountModal({
+  account,
   busy,
   error,
   onSubmit,
   onClose,
 }: {
+  account?: Account
   busy: boolean
   error: string
   onSubmit: (payload: AccountCreatePayload) => Promise<void>
   onClose: () => void
 }) {
-  const [name, setName] = useState('')
-  const [category, setCategory] = useState<AccountCategory>('prop_eval')
-  const [firm, setFirm] = useState('Topstep')
-  const [startingBalance, setStartingBalance] = useState('50000')
-  const [dailyLossLimit, setDailyLossLimit] = useState('1000')
-  const [trailingDrawdownLimit, setTrailingDrawdownLimit] = useState('2000')
-  const [drawdownMode, setDrawdownMode] = useState<DrawdownMode>('eod')
-  const [profitTarget, setProfitTarget] = useState('3000')
-  const [maxContracts, setMaxContracts] = useState('2')
-  const [brokerAdapter, setBrokerAdapter] = useState<BrokerAdapter>('none')
-  const [notes, setNotes] = useState('')
-
-  function handleCategoryChange(next: AccountCategory) {
-    setCategory(next)
-    if (next === 'personal') {
-      setFirm('Personal')
-      setDrawdownMode('none')
-      setProfitTarget('')
-      setTrailingDrawdownLimit('')
-    } else if (next === 'prop_funded') {
-      setProfitTarget('')
-      if (firm === 'Personal') setFirm('Topstep')
-      if (drawdownMode === 'none') setDrawdownMode('eod')
-    } else {
-      if (firm === 'Personal') setFirm('Topstep')
-      if (drawdownMode === 'none') setDrawdownMode('eod')
-    }
-  }
+  const [name, setName] = useState(account?.name ?? '')
+  const [category, setCategory] = useState<AccountCategory>(account?.category ?? 'prop_eval')
+  const [firm, setFirm] = useState(account?.firm ?? '')
+  const [startingBalance, setStartingBalance] = useState(String(account?.startingBalance ?? ''))
+  const [dailyLossLimit, setDailyLossLimit] = useState(String(account?.dailyLossLimit ?? ''))
+  const [trailingDrawdownLimit, setTrailingDrawdownLimit] = useState(String(account?.trailingDrawdownLimit ?? ''))
+  const [drawdownMode, setDrawdownMode] = useState<DrawdownMode>(account?.drawdownMode ?? 'none')
+  const [profitTarget, setProfitTarget] = useState(String(account?.profitTarget ?? ''))
+  const [maxContracts, setMaxContracts] = useState(String(account?.maxContracts ?? ''))
+  const [brokerAdapter, setBrokerAdapter] = useState<BrokerAdapter>(account?.brokerAdapter ?? 'none')
+  const [notes, setNotes] = useState(account?.notes ?? '')
 
   function handleFormSubmit(event: FormEvent) {
     event.preventDefault()
@@ -157,12 +148,12 @@ export function AddAccountModal({
 
   return (
     <ModalFrame
-      title="Add Futures Account"
+      title={account ? "Edit Futures Account" : "Add Futures Account"}
       subtitle="Register a prop firm evaluation, funded account, or personal futures account. Stored locally with broker feed disconnected until configured."
       onClose={onClose}
     >
       <form className="desk-form" onSubmit={handleFormSubmit}>
-        {error && <div className="form-error">{error}</div>}
+        {error && <div className="form-error" role="alert">{error}</div>}
 
         <div className="field">
           <label>Account Type</label>
@@ -176,7 +167,7 @@ export function AddAccountModal({
                 key={value}
                 type="button"
                 className={category === value ? 'seg-active' : ''}
-                onClick={() => handleCategoryChange(value)}
+                onClick={() => setCategory(value)}
               >
                 {label}
               </button>
@@ -190,7 +181,7 @@ export function AddAccountModal({
             <input
               id="acc-name"
               required
-              autoFocus
+              data-initial-focus
               placeholder="e.g. Topstep 50K Combine #1"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -335,7 +326,7 @@ export function AddAccountModal({
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy}>
-            {busy ? 'Saving…' : 'Register Account'}
+            {busy ? 'Saving…' : account ? 'Save Changes' : 'Register Account'}
           </button>
         </div>
       </form>
@@ -414,7 +405,7 @@ export function AddStrategyModal({
       onClose={onClose}
     >
       <form className="desk-form" onSubmit={handleFormSubmit}>
-        {error && <div className="form-error">{error}</div>}
+        {error && <div className="form-error" role="alert">{error}</div>}
 
         <div className="form-grid-2">
           <div className="field">
@@ -422,7 +413,7 @@ export function AddStrategyModal({
             <input
               id="strat-code"
               required
-              autoFocus
+              data-initial-focus
               className="mono"
               placeholder="e.g. LDN-SWEEP"
               value={code}
@@ -535,6 +526,7 @@ export function AddStrategyModal({
 }
 
 export function AddBotModal({
+  source,
   accounts,
   strategies,
   busy,
@@ -542,6 +534,7 @@ export function AddBotModal({
   onSubmit,
   onClose,
 }: {
+  source?: Bot
   accounts: Account[]
   strategies: Strategy[]
   busy: boolean
@@ -550,12 +543,12 @@ export function AddBotModal({
   onClose: () => void
 }) {
   const [code, setCode] = useState('')
-  const [name, setName] = useState('')
-  const [accountId, setAccountId] = useState(accounts[0]?.id ?? '')
-  const [strategyId, setStrategyId] = useState(strategies[0]?.id ?? '')
-  const [symbol, setSymbol] = useState(strategies[0]?.instruments[0] ?? 'NQ')
-  const [maxContracts, setMaxContracts] = useState('1')
-  const [maxDailyTrades, setMaxDailyTrades] = useState('')
+  const [name, setName] = useState(source?.name ?? '')
+  const [accountId, setAccountId] = useState(source ? '' : accounts[0]?.id ?? '')
+  const [strategyId, setStrategyId] = useState(source?.strategyId ?? strategies[0]?.id ?? '')
+  const [symbol, setSymbol] = useState(source?.symbol ?? strategies[0]?.instruments[0] ?? '')
+  const [maxContracts, setMaxContracts] = useState(String(source?.maxContracts ?? 1))
+  const [maxDailyTrades, setMaxDailyTrades] = useState(String(source?.maxDailyTrades ?? ''))
   const [mode, setMode] = useState<BotMode>('backtest_only')
 
   const selectedAccount = accounts.find((a) => a.id === accountId)
@@ -586,12 +579,12 @@ export function AddBotModal({
 
   return (
     <ModalFrame
-      title="Deploy Bot Instance"
-      subtitle="Bind a strategy to a specific account with explicit contract and trade guardrails. Bots initialize in STOPPED state."
+      title={source ? "Clone Bot Configuration" : "Register Bot Configuration"}
+      subtitle="Assign this configuration to an account and choose its contract limits."
       onClose={onClose}
     >
       <form className="desk-form" onSubmit={handleFormSubmit}>
-        {error && <div className="form-error">{error}</div>}
+        {error && <div className="form-error" role="alert">{error}</div>}
 
         <div className="form-grid-2">
           <div className="field">
@@ -599,7 +592,7 @@ export function AddBotModal({
             <input
               id="bot-code"
               required
-              autoFocus
+              data-initial-focus
               className="mono"
               placeholder="e.g. BOT-NQ-01"
               value={code}
@@ -621,7 +614,8 @@ export function AddBotModal({
         <div className="form-grid-2">
           <div className="field">
             <label htmlFor="bot-account">Assigned Account</label>
-            <select id="bot-account" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+            <select id="bot-account" required value={accountId} onChange={(e) => setAccountId(e.target.value)}>
+              <option value="" disabled>Select account</option>
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
                   {acc.name} ({acc.firm} · Max {acc.maxContracts} ct)
@@ -711,7 +705,7 @@ export function AddBotModal({
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy}>
-            {busy ? 'Deploying…' : 'Deploy Bot'}
+            {busy ? 'Saving…' : source ? 'Clone Configuration' : 'Register Configuration'}
           </button>
         </div>
       </form>
@@ -768,7 +762,7 @@ export function AddDataSourceModal({
       onClose={onClose}
     >
       <form className="desk-form" onSubmit={handleFormSubmit}>
-        {error && <div className="form-error">{error}</div>}
+        {error && <div className="form-error" role="alert">{error}</div>}
 
         <div className="form-grid-2">
           <div className="field">
@@ -776,7 +770,7 @@ export function AddDataSourceModal({
             <input
               id="ds-name"
               required
-              autoFocus
+              data-initial-focus
               placeholder="e.g. CME GLBX NQ/ES 1m Archive"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -821,6 +815,7 @@ export function AddDataSourceModal({
               <option value="trades">trades (Tick Trades)</option>
               <option value="mbp-1">mbp-1 (Top of Book)</option>
               <option value="mbo">mbo (Market by Order)</option>
+              <option value="definition">Instrument definitions</option>
               <option value="custom">Custom</option>
             </select>
           </div>

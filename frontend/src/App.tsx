@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import {
   IconCpu,
@@ -40,6 +40,7 @@ import type {
   Bot,
   BotCreatePayload,
   DataSource,
+  DataSourceStatus,
   DataSourceCreatePayload,
   DeskState,
   EventCategory,
@@ -50,9 +51,9 @@ import type {
 
 type ActiveModal =
   | null
-  | { kind: 'add-account' }
+  | { kind: 'add-account'; account?: Account }
   | { kind: 'add-strategy' }
-  | { kind: 'add-bot' }
+  | { kind: 'add-bot'; source?: Bot }
   | { kind: 'add-data' }
   | {
       kind: 'confirm'
@@ -62,6 +63,12 @@ type ActiveModal =
       danger: boolean
       action: () => Promise<DeskState>
     }
+
+const DATA_STATUS: Record<DataSourceStatus, string> = {
+  discovered: 'Discovered', header_verified: 'DBN headers verified', path_missing: 'Path missing',
+  empty: 'No supported files', invalid: 'Validation failed', scan_incomplete: 'Scan incomplete',
+  disconnected: 'Disconnected',
+}
 
 const GUIDE_STEPS: Array<{
   id: NavSection
@@ -188,35 +195,43 @@ export default function App() {
 
   const clock = useUtcClock()
 
-  const loadDesk = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const next = await api.getDesk(signal)
-      setDesk(next)
-      setOffline(false)
-    } catch (err) {
-      if (signal?.aborted) return
-      if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        setOffline(true)
-      }
-    }
-  }, [])
+  const commandPending = useRef(false)
+  const commandRevision = useRef(0)
 
   useEffect(() => {
     const controller = new AbortController()
-    void loadDesk(controller.signal)
-    const interval = window.setInterval(() => {
-      void loadDesk(controller.signal)
-    }, 5000)
+    let timer: number | undefined
+    async function poll() {
+      if (!commandPending.current) {
+        const revision = commandRevision.current
+        const isCurrent = () => !controller.signal.aborted &&
+          revision === commandRevision.current && !commandPending.current
+        try {
+          const next = await api.getDesk(controller.signal)
+          if (isCurrent()) {
+            setDesk(next)
+            setOffline(false)
+          }
+        } catch {
+          if (isCurrent()) setOffline(true)
+        }
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(poll, 5000)
+    }
+    void poll()
     return () => {
       controller.abort()
-      window.clearInterval(interval)
+      window.clearTimeout(timer)
     }
-  }, [loadDesk])
+  }, [])
 
   async function runAction(
     fn: () => Promise<DeskState>,
     options?: { closeModal?: boolean; forModal?: boolean }
   ) {
+    if (commandPending.current) return
+    commandPending.current = true
+    commandRevision.current += 1
     setBusy(true)
     setBannerError('')
     setModalError('')
@@ -230,8 +245,13 @@ export default function App() {
       if (options?.forModal) setModalError(msg)
       else setBannerError(msg)
     } finally {
+      commandPending.current = false
       setBusy(false)
     }
+  }
+
+  function closeModal() {
+    if (!commandPending.current) setModal(null)
   }
 
   const accountById = useMemo(() => {
@@ -330,9 +350,9 @@ export default function App() {
     const botCount = desk?.bots.length ?? 0
     openModal({
       kind: 'confirm',
-      title: 'GLOBAL EMERGENCY STOP',
-      message: `Latch kill switches across all ${accCount} account(s) and immediately halt all ${botCount} bot(s)? Accounts will remain locked until individually reset.`,
-      confirmLabel: 'LATCH EMERGENCY STOP',
+      title: 'Lock All Configurations',
+      message: `Lock all ${accCount} account profiles and halt all ${botCount} local bot configurations? Accounts stay locked until individually reset.`,
+      confirmLabel: 'Lock Accounts',
       danger: true,
       action: () => api.globalEmergencyStop(),
     })
@@ -537,7 +557,7 @@ export default function App() {
               onClick={() => openModal({ kind: 'add-bot' })}
             >
               <IconPlus size={13} />
-              <span>Deploy Bot</span>
+              <span>Register Bot</span>
             </button>
           </div>
         </aside>
@@ -546,7 +566,7 @@ export default function App() {
         <main className="main-stage">
           {offline && (
             <div className="alert-strip alert-danger" role="alert">
-              Backend API unreachable at <code>127.0.0.1:8000</code>. Start FastAPI (`uvicorn backend.main:app`) — reconnecting automatically.
+              Desk API unavailable. Check the FastAPI server. Reconnecting automatically.
             </div>
           )}
           {bannerError && (
@@ -921,7 +941,7 @@ export default function App() {
                             onClick={() => openModal({ kind: 'add-bot' })}
                           >
                             <IconPlus size={13} />
-                            <span>Deploy Bot</span>
+                            <span>Register Bot</span>
                           </button>
                         </div>
                       ) : (
@@ -943,13 +963,13 @@ export default function App() {
                                 </div>
                                 <div className="row-actions">
                                   <span className={`tag tag-bot-${bot.status}`}>
-                                    {bot.status.toUpperCase()}
+                                    {BOT_STATUS_LABELS[bot.status]}
                                   </span>
                                   {bot.status !== 'armed' ? (
                                     <button
                                       type="button"
                                       className="btn btn-xs btn-ok-outline"
-                                      disabled={busy}
+                                      disabled={busy || acc?.killSwitch === 'latched' || bot.mode !== 'backtest_only'}
                                       onClick={() => runAction(() => api.commandBot(bot.id, 'arm'))}
                                     >
                                       Arm
@@ -1149,6 +1169,8 @@ export default function App() {
                                 LIVE BALANCE: {acc.currentBalance !== null ? formatUsd(acc.currentBalance) : 'AWAITING BROKER FEED'}
                               </span>
                               <div className="row-actions">
+                                <button type="button" className="btn btn-sm btn-ghost" disabled={busy}
+                                  onClick={() => openModal({ kind: 'add-account', account: acc })}>Edit</button>
                                 {acc.killSwitch === 'armed' ? (
                                   <button
                                     type="button"
@@ -1195,7 +1217,7 @@ export default function App() {
                         onClick={() => openModal({ kind: 'add-bot' })}
                       >
                         <IconPlus size={14} />
-                        <span>Deploy Bot</span>
+                        <span>Register Bot</span>
                       </button>
                     </div>
                   </div>
@@ -1266,7 +1288,7 @@ export default function App() {
                         onClick={() => openModal({ kind: 'add-bot' })}
                       >
                         <IconPlus size={14} />
-                        <span>Deploy Bot</span>
+                        <span>Register Bot</span>
                       </button>
                     </section>
                   ) : (
@@ -1324,11 +1346,11 @@ export default function App() {
                                         <button
                                           type="button"
                                           className="btn btn-xs btn-ok-outline"
-                                          disabled={busy || ksLatched}
+                                          disabled={busy || ksLatched || bot.mode !== 'backtest_only'}
                                           title={
                                             ksLatched
                                               ? 'Reset account kill switch before arming'
-                                              : 'Arm bot'
+                                              : bot.mode !== 'backtest_only' ? 'Broker execution is unavailable' : 'Arm configuration for research'
                                           }
                                           onClick={() =>
                                             runAction(() => api.commandBot(bot.id, 'arm'))
@@ -1361,10 +1383,12 @@ export default function App() {
                                           Halt
                                         </button>
                                       )}
+                                      <button type="button" className="btn btn-xs btn-ghost" disabled={busy}
+                                        onClick={() => openModal({ kind: 'add-bot', source: bot })}>Clone</button>
                                       <button
                                         type="button"
                                         className="btn btn-xs btn-ghost-danger"
-                                        disabled={busy}
+                                        disabled={busy || bot.status === 'armed' || bot.status === 'paused'}
                                         onClick={() => promptDisconnectBot(bot)}
                                         title="Disconnect & remove bot"
                                       >
@@ -1526,17 +1550,17 @@ export default function App() {
                       {desk.dataSources.map((ds) => (
                         <article
                           key={ds.id}
-                          className={`entity-card${ds.status === 'path_missing' ? ' entity-card-warn' : ''}`}
+                          className={`entity-card${['invalid', 'path_missing', 'scan_incomplete'].includes(ds.status) ? ' entity-card-warn' : ''}`}
                         >
                           <div className="entity-card-top">
                             <div>
                               <div className="entity-badges">
                                 <span
                                   className={`tag ${
-                                    ds.status === 'connected' ? 'tag-ok' : 'tag-warn'
+                                    ds.status === 'header_verified' ? 'tag-ok' : 'tag-warn'
                                   }`}
                                 >
-                                  {ds.status === 'connected' ? 'VERIFIED ON DISK' : 'PATH MISSING'}
+                                  {DATA_STATUS[ds.status]}
                                 </span>
                                 <span className="tag tag-amber mono">
                                   {ds.provider.toUpperCase()}
@@ -1545,6 +1569,7 @@ export default function App() {
                               </div>
                               <h3 className="entity-title">{ds.name}</h3>
                               <div className="path-pill mono">{ds.path}</div>
+                              {ds.scanDetail && <p className="muted">{ds.scanDetail}</p>}
                             </div>
                             <div className="row-actions">
                               <button
@@ -1623,7 +1648,7 @@ export default function App() {
                       <div>
                         <h2>Backtest Engine Readiness</h2>
                         <p className="panel-sub">
-                          Your historical Databento backtest runner plugs directly into these three desk registries — zero simulated data.
+                          These registries hold the inputs for future historical runs.
                         </p>
                       </div>
                     </div>
@@ -1631,12 +1656,12 @@ export default function App() {
                       <div className="readiness-item">
                         <span className="kpi-label">1. DATABENTO DATASETS</span>
                         <strong className="mono">
-                          {desk.summary.connectedDataSources} Connected ({desk.summary.totalDataFiles}{' '}
+                          {desk.summary.connectedDataSources} Discovered ({desk.summary.totalDataFiles}{' '}
                           files)
                         </strong>
                         <span className="muted">
                           {desk.summary.connectedDataSources > 0
-                            ? 'Verified locally and ready for bar/tick ingestion.'
+                            ? 'Validate aligned bars and instrument mappings before running a session.'
                             : 'Connect your local Databento folder above.'}
                         </span>
                       </div>
@@ -1679,15 +1704,15 @@ export default function App() {
                         onClick={() =>
                           openModal({
                             kind: 'confirm',
-                            title: 'Clear Audit Ledger',
-                            message: 'Clear all prior entries from the local SQLite audit ledger?',
-                            confirmLabel: 'Clear Ledger',
+                            title: 'Clear Audit View',
+                            message: 'Hide prior entries from the desk view? The SQLite records are retained.',
+                            confirmLabel: 'Clear View',
                             danger: false,
                             action: () => api.clearEvents(),
                           })
                         }
                       >
-                        Clear Ledger
+                        Clear View
                       </button>
                     </div>
                   </div>
@@ -1755,12 +1780,14 @@ export default function App() {
       {/* Modals */}
       {modal?.kind === 'add-account' && (
         <AddAccountModal
+          account={modal.account}
           busy={busy}
           error={modalError}
           onSubmit={(payload: AccountCreatePayload) =>
-            runAction(() => api.createAccount(payload), { closeModal: true, forModal: true })
+            runAction(() => modal.account ? api.updateAccount(modal.account.id, payload) : api.createAccount(payload),
+              { closeModal: true, forModal: true })
           }
-          onClose={() => setModal(null)}
+          onClose={closeModal}
         />
       )}
 
@@ -1771,12 +1798,13 @@ export default function App() {
           onSubmit={(payload: StrategyCreatePayload) =>
             runAction(() => api.createStrategy(payload), { closeModal: true, forModal: true })
           }
-          onClose={() => setModal(null)}
+          onClose={closeModal}
         />
       )}
 
       {modal?.kind === 'add-bot' && desk && (
         <AddBotModal
+          source={modal.source}
           accounts={desk.accounts}
           strategies={desk.strategies}
           busy={busy}
@@ -1784,7 +1812,7 @@ export default function App() {
           onSubmit={(payload: BotCreatePayload) =>
             runAction(() => api.createBot(payload), { closeModal: true, forModal: true })
           }
-          onClose={() => setModal(null)}
+          onClose={closeModal}
         />
       )}
 
@@ -1795,7 +1823,7 @@ export default function App() {
           onSubmit={(payload: DataSourceCreatePayload) =>
             runAction(() => api.createDataSource(payload), { closeModal: true, forModal: true })
           }
-          onClose={() => setModal(null)}
+          onClose={closeModal}
         />
       )}
 
@@ -1806,8 +1834,9 @@ export default function App() {
           confirmLabel={modal.confirmLabel}
           danger={modal.danger}
           busy={busy}
-          onConfirm={() => runAction(modal.action, { closeModal: true })}
-          onClose={() => setModal(null)}
+          error={modalError}
+          onConfirm={() => runAction(modal.action, { closeModal: true, forModal: true })}
+          onClose={closeModal}
         />
       )}
     </div>

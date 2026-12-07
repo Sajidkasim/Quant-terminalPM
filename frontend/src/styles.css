@@ -1442,20 +1442,16 @@ code {
 
 /* --- Modals & Forms --- */
 
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
+.modal-shell::backdrop {
   background: rgba(9, 12, 11, 0.74);
   backdrop-filter: blur(5px);
-  display: grid;
-  place-items: center;
-  padding: 20px;
 }
 
 .modal-shell {
-  width: min(640px, 100%);
+  width: min(640px, calc(100% - 32px));
   max-height: 90vh;
+  color: inherit;
+  padding: 0;
   overflow-y: auto;
   background: var(--primus-surface);
   border: 1px solid var(--primus-border-strong);

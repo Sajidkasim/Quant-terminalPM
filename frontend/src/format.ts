@@ -96,10 +96,10 @@ export const MODE_LABELS: Record<BotMode, string> = {
 }
 
 export const BOT_STATUS_LABELS: Record<BotStatus, string> = {
-  stopped: 'Off',
-  armed: 'On',
+  stopped: 'Stopped',
+  armed: 'Armed for research',
   paused: 'Paused',
-  halted: 'Stopped',
+  halted: 'Halted',
 }
 
 export const FUTURES_PRESETS = ['NQ', 'MNQ', 'ES', 'MES', 'YM', 'RTY', 'GC', 'CL']

@@ -11,7 +11,7 @@ export type BotStatus = 'stopped' | 'armed' | 'paused' | 'halted'
 export type BotMode = 'backtest_only' | 'paper' | 'live'
 
 export type DataProvider = 'databento' | 'local_parquet' | 'local_csv'
-export type DataSourceStatus = 'connected' | 'path_missing' | 'disconnected'
+export type DataSourceStatus = 'discovered' | 'header_verified' | 'path_missing' | 'empty' | 'invalid' | 'scan_incomplete' | 'disconnected'
 
 export type EventSeverity = 'INFO' | 'WARN' | 'CRITICAL'
 export type EventCategory = 'ACCOUNT' | 'BOT' | 'STRATEGY' | 'DATA' | 'RISK' | 'SYSTEM'
@@ -115,6 +115,7 @@ export type DataSource = {
   totalBytes: number
   detectedFormats: string[]
   sampleFiles: string[]
+  scanDetail: string
   lastScannedAt: string | null
   createdAt: string
   updatedAt: string

@@ -1,6 +1,7 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 
-export default defineConfig({
-  server: { strictPort: true, proxy: { '/api': 'http://127.0.0.1:8000' } },
-  preview: { proxy: { '/api': 'http://127.0.0.1:8000' } },
+export default defineConfig(({ mode }) => {
+  const backend = loadEnv(mode, '.', 'QT_').QT_API_ORIGIN || 'http://127.0.0.1:8010'
+  const proxy = { '/api': backend }
+  return { server: { strictPort: true, proxy }, preview: { proxy } }
 })

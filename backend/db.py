@@ -5,8 +5,10 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Iterator, Optional
 
+from .datasets import DatasetPathError, Scan, scan_data_path
 from .models import (
     Account,
     AccountCreate,
@@ -27,7 +29,7 @@ from .models import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = REPO_ROOT / "data" / "quant_terminal.db"
 
-SUPPORTED_DATA_SUFFIXES = (".dbn.zst", ".dbn", ".parquet", ".csv", ".zst")
+SCAN_SLOT = BoundedSemaphore(1)
 
 
 class DomainError(Exception):
@@ -43,73 +45,40 @@ def utc_now() -> str:
 
 
 def make_id(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:8]}"
-
-
-def _detect_suffix(filename: str) -> Optional[str]:
-    lower = filename.lower()
-    for suffix in SUPPORTED_DATA_SUFFIXES:
-        if lower.endswith(suffix):
-            return suffix
-    return None
-
-
-def scan_data_path(raw_path: str) -> tuple[str, str, int, int, list[str], list[str]]:
-    expanded = Path(raw_path).expanduser()
-    resolved = str(expanded.resolve(strict=False))
-    if not expanded.exists():
-        return resolved, "path_missing", 0, 0, [], []
-
-    file_count = 0
-    total_bytes = 0
-    formats: set[str] = set()
-    samples: list[str] = []
-
-    if expanded.is_file():
-        suffix = _detect_suffix(expanded.name) or expanded.suffix.lower() or "file"
-        file_count = 1
-        total_bytes = expanded.stat().st_size
-        formats.add(suffix)
-        samples.append(expanded.name)
-        return resolved, "connected", file_count, total_bytes, sorted(formats), samples
-
-    for root, _dirs, files in os.walk(expanded):
-        for fname in sorted(files):
-            suffix = _detect_suffix(fname)
-            if suffix is None:
-                continue
-            fpath = Path(root) / fname
-            try:
-                size = fpath.stat().st_size
-            except OSError:
-                continue
-            file_count += 1
-            total_bytes += size
-            formats.add(suffix)
-            if len(samples) < 6:
-                try:
-                    samples.append(str(fpath.relative_to(expanded)))
-                except ValueError:
-                    samples.append(fname)
-
-    return resolved, "connected", file_count, total_bytes, sorted(formats), samples
+    return f"{prefix}_{uuid.uuid4().hex}"
 
 
 class DeskStore:
-    def __init__(self, db_path: Optional[Path] = None):
+    def __init__(self, db_path: Optional[Path] = None, data_roots: Optional[tuple[Path, ...]] = None):
         env_path = os.environ.get("QT_DB_PATH")
         self.db_path = Path(db_path or env_path or DEFAULT_DB_PATH)
+        configured = os.environ.get("QT_DATA_ROOTS")
+        if data_roots is None:
+            data_roots = tuple(Path(root) for root in configured.split(os.pathsep) if root) if configured else (
+                Path.home() / "Documents" / "Primus-data",
+            )
+        self.data_roots = tuple(root.expanduser().resolve() for root in data_roots)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     @contextmanager
-    def _conn(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+    def _conn(self, write: bool = True, transaction: bool = True) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=1.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         try:
+            if transaction:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
             conn.commit()
+        except sqlite3.IntegrityError as exc:
+            conn.rollback()
+            raise DomainError(409, "constraint_conflict", "The operation conflicts with a stored record.") from exc
+        except sqlite3.OperationalError as exc:
+            conn.rollback()
+            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                raise DomainError(503, "database_busy", "The desk database is busy. Try again shortly.") from exc
+            raise
         except Exception:
             conn.rollback()
             raise
@@ -117,10 +86,11 @@ class DeskStore:
             conn.close()
 
     def _init_schema(self) -> None:
-        with self._conn() as conn:
+        with self._conn(transaction=False) as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS accounts (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -198,8 +168,37 @@ class DeskStore:
                     title TEXT NOT NULL,
                     detail TEXT NOT NULL
                 );
+                COMMIT;
                 """
             )
+
+        self._migrate()
+
+    def _migrate(self) -> None:
+        with self._conn() as conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+                conn.execute("ALTER TABLE data_sources ADD COLUMN scan_detail TEXT NOT NULL DEFAULT ''")
+                conn.execute(
+                    "UPDATE data_sources SET status = 'discovered', scan_detail = 'Rescan to check headers.' "
+                    "WHERE status = 'connected'"
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS bots_account_id ON bots(account_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS bots_strategy_id ON bots(strategy_id)")
+                conn.execute("CREATE TABLE IF NOT EXISTS desk_settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+                conn.execute("UPDATE bots SET status = 'halted' WHERE status != 'halted' AND account_id IN "
+                             "(SELECT id FROM accounts WHERE kill_switch = 'latched')")
+                conn.execute("UPDATE bots SET status = 'halted' WHERE mode != 'backtest_only' AND status IN ('armed', 'paused')")
+                conn.execute("PRAGMA user_version = 1")
+
+    def _scan(self, path: str, provider: str, schema: str, symbols: list[str]) -> Scan:
+        if not SCAN_SLOT.acquire(blocking=False):
+            raise DomainError(503, "scan_busy", "Another dataset scan is running. Try again shortly.")
+        try:
+            return scan_data_path(path, self.data_roots, provider, schema, symbols)
+        except DatasetPathError as exc:
+            raise DomainError(422, "invalid_data_path", str(exc)) from exc
+        finally:
+            SCAN_SLOT.release()
 
     def _log(
         self,
@@ -289,6 +288,7 @@ class DeskStore:
             totalBytes=row["total_bytes"],
             detectedFormats=json.loads(row["detected_formats_json"]),
             sampleFiles=json.loads(row["sample_files_json"]),
+            scanDetail=row["scan_detail"],
             lastScannedAt=row["last_scanned_at"],
             createdAt=row["created_at"],
             updatedAt=row["updated_at"],
@@ -307,7 +307,7 @@ class DeskStore:
         )
 
     def get_state(self) -> DeskState:
-        with self._conn() as conn:
+        with self._conn(write=False) as conn:
             accounts = [
                 self._row_to_account(r)
                 for r in conn.execute("SELECT * FROM accounts ORDER BY created_at ASC").fetchall()
@@ -327,7 +327,9 @@ class DeskStore:
             events = [
                 self._row_to_event(r)
                 for r in conn.execute(
-                    "SELECT * FROM audit_events ORDER BY id DESC LIMIT 100"
+                    "SELECT * FROM audit_events WHERE id > COALESCE("
+                    "(SELECT value FROM desk_settings WHERE key = 'audit_visible_after'), 0) "
+                    "ORDER BY id DESC LIMIT 100"
                 ).fetchall()
             ]
 
@@ -341,9 +343,9 @@ class DeskStore:
             pausedBots=sum(1 for b in bots if b.status == "paused"),
             haltedBots=sum(1 for b in bots if b.status == "halted"),
             totalStrategies=len(strategies),
-            connectedDataSources=sum(1 for d in data_sources if d.status == "connected"),
-            totalDataFiles=sum(d.fileCount for d in data_sources if d.status == "connected"),
-            totalDataBytes=sum(d.totalBytes for d in data_sources if d.status == "connected"),
+            connectedDataSources=sum(1 for d in data_sources if d.status in ("discovered", "header_verified")),
+            totalDataFiles=sum(d.fileCount for d in data_sources if d.status in ("discovered", "header_verified")),
+            totalDataBytes=sum(d.totalBytes for d in data_sources if d.status in ("discovered", "header_verified")),
         )
         return DeskState(
             serverTime=utc_now(),
@@ -417,13 +419,28 @@ class DeskStore:
             existing = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
             if existing is None:
                 raise DomainError(404, "account_not_found", f"Account {account_id} was not found.")
+            updates = {key: value for key, value in updates.items() if value != existing[field_map[key]]}
             if updates:
+                drawdown_mode = updates.get("drawdownMode", existing["drawdown_mode"])
+                drawdown_limit = updates.get("trailingDrawdownLimit", existing["trailing_drawdown_limit"])
+                if {"drawdownMode", "trailingDrawdownLimit"} & updates.keys() and drawdown_mode == "none" and drawdown_limit is not None:
+                    raise DomainError(422, "invalid_drawdown", "Choose a drawdown mode when setting a trailing limit.")
                 assignments = [f"{field_map[k]} = ?" for k in updates]
                 values = [updates[k] for k in updates]
                 assignments.append("updated_at = ?")
-                values.append(utc_now())
-                values.append(account_id)
+                changed_at = utc_now()
+                values.extend((changed_at, account_id))
                 conn.execute(f"UPDATE accounts SET {', '.join(assignments)} WHERE id = ?", values)
+                cap = updates.get("maxContracts")
+                if cap is not None:
+                    halted = conn.execute(
+                        "UPDATE bots SET status = 'halted', updated_at = ? "
+                        "WHERE account_id = ? AND max_contracts > ? AND status IN ('armed', 'paused')",
+                        (changed_at, account_id, cap),
+                    ).rowcount
+                    if halted:
+                        self._log(conn, "WARN", "RISK", "Bots halted after account cap changed",
+                                  f"Halted {halted} bot(s) above the new account cap.", entity_id=account_id)
                 self._log(
                     conn,
                     "INFO",
@@ -441,6 +458,8 @@ class DeskStore:
             existing = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
             if existing is None:
                 raise DomainError(404, "account_not_found", f"Account {account_id} was not found.")
+            if existing["kill_switch"] == "latched":
+                return self._row_to_account(existing)
             conn.execute(
                 "UPDATE accounts SET kill_switch = 'latched', updated_at = ? WHERE id = ?",
                 (now, account_id),
@@ -466,6 +485,8 @@ class DeskStore:
             existing = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
             if existing is None:
                 raise DomainError(404, "account_not_found", f"Account {account_id} was not found.")
+            if existing["kill_switch"] == "armed":
+                return self._row_to_account(existing)
             conn.execute(
                 "UPDATE accounts SET kill_switch = 'armed', updated_at = ? WHERE id = ?",
                 (now, account_id),
@@ -515,6 +536,7 @@ class DeskStore:
                     "account_has_bots",
                     f"Account '{existing['name']}' has {bot_count} assigned bot(s). Confirm force disconnect to remove them.",
                 )
+            self._require_inactive_bots(conn, "account_id", account_id)
             conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             self._log(
                 conn,
@@ -586,6 +608,7 @@ class DeskStore:
                     f"Strategy '{existing['code']}' is assigned to {bot_count} bot(s). Confirm removal to detach those bots.",
                 )
             if bot_count > 0:
+                self._require_inactive_bots(conn, "strategy_id", strategy_id)
                 conn.execute("DELETE FROM bots WHERE strategy_id = ?", (strategy_id,))
             conn.execute("DELETE FROM strategies WHERE id = ?", (strategy_id,))
             self._log(
@@ -598,6 +621,13 @@ class DeskStore:
             )
 
     # --- Bots ---
+
+    @staticmethod
+    def _require_inactive_bots(conn: sqlite3.Connection, field: str, entity_id: str) -> None:
+        if conn.execute(
+            f"SELECT 1 FROM bots WHERE {field} = ? AND status IN ('armed', 'paused') LIMIT 1", (entity_id,)
+        ).fetchone():
+            raise DomainError(409, "bot_active", "Halt or stop the active bot configuration before disconnecting it.")
 
     def create_bot(self, payload: BotCreate) -> Bot:
         now = utc_now()
@@ -623,7 +653,7 @@ class DeskStore:
                 INSERT INTO bots (
                     id, code, name, account_id, strategy_id, symbol,
                     max_contracts, max_daily_trades, mode, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     bot_id,
@@ -635,6 +665,7 @@ class DeskStore:
                     payload.maxContracts,
                     payload.maxDailyTrades,
                     payload.mode,
+                    "halted" if account["kill_switch"] == "latched" else "stopped",
                     now,
                     now,
                 ),
@@ -658,36 +689,32 @@ class DeskStore:
                 raise DomainError(404, "bot_not_found", f"Bot {bot_id} was not found.")
             account = conn.execute("SELECT * FROM accounts WHERE id = ?", (bot["account_id"],)).fetchone()
 
+            commands: dict[str, tuple[str, EventSeverity, str]] = {
+                "arm": ("armed", "INFO", "Configuration armed for research."),
+                "pause": ("paused", "WARN", "Configuration paused."),
+                "halt": ("halted", "WARN", "Configuration halted."),
+                "stop": ("stopped", "INFO", "Configuration stopped."),
+            }
+            if action not in commands:
+                raise DomainError(400, "invalid_action", "Unsupported bot action.")
+            next_status, severity, detail = commands[action]
+            current = bot["status"]
+            if account["kill_switch"] == "latched" and action != "halt":
+                raise DomainError(409, "kill_switch_latched", "Unlock the account before changing this bot.")
             if action == "arm":
-                if account["kill_switch"] == "latched":
-                    raise DomainError(
-                        409,
-                        "kill_switch_latched",
-                        f"Cannot arm {bot['code']}: kill switch is latched on account '{account['name']}'. Reset the kill switch first.",
-                    )
-                next_status = "armed"
-                severity: EventSeverity = "INFO"
-                detail = f"Bot {bot['code']} armed for {bot['symbol']} on {account['name']} ({bot['mode']})."
-            elif action == "pause":
-                if bot["status"] == "halted":
-                    raise DomainError(
-                        409,
-                        "bot_halted",
-                        f"Bot {bot['code']} is halted. Arm it explicitly after verification.",
-                    )
-                next_status = "paused"
-                severity = "WARN"
-                detail = f"Bot {bot['code']} paused. New entries are blocked; open risk remains managed."
-            elif action == "halt":
-                next_status = "halted"
-                severity = "WARN"
-                detail = f"Bot {bot['code']} halted by operator."
-            elif action == "stop":
-                next_status = "stopped"
-                severity = "INFO"
-                detail = f"Bot {bot['code']} stopped cleanly."
-            else:
-                raise DomainError(400, "invalid_action", f"Unsupported action '{action}'.")
+                if bot["mode"] != "backtest_only":
+                    raise DomainError(409, "execution_unavailable", "Paper and live execution require a verified broker runner.")
+                strategy = conn.execute("SELECT * FROM strategies WHERE id = ?", (bot["strategy_id"],)).fetchone()
+                if strategy["status"] != "ready" or bot["symbol"] not in json.loads(strategy["instruments_json"]):
+                    raise DomainError(409, "strategy_not_ready", "Arming requires a ready strategy that declares the bot symbol.")
+                if bot["max_contracts"] > account["max_contracts"]:
+                    raise DomainError(409, "contracts_exceed_account_limit", "The bot exceeds the current account contract cap.")
+            elif action == "pause" and current not in ("armed", "paused"):
+                raise DomainError(409, "invalid_bot_transition", "Only an armed configuration can be paused.")
+            elif action == "stop" and current == "halted":
+                raise DomainError(409, "invalid_bot_transition", "A halted configuration must be explicitly re-armed.")
+            if current == next_status:
+                return self._row_to_bot(bot)
 
             conn.execute(
                 "UPDATE bots SET status = ?, updated_at = ? WHERE id = ?",
@@ -709,6 +736,7 @@ class DeskStore:
             existing = conn.execute("SELECT * FROM bots WHERE id = ?", (bot_id,)).fetchone()
             if existing is None:
                 raise DomainError(404, "bot_not_found", f"Bot {bot_id} was not found.")
+            self._require_inactive_bots(conn, "id", bot_id)
             conn.execute("DELETE FROM bots WHERE id = ?", (bot_id,))
             self._log(
                 conn,
@@ -722,87 +750,44 @@ class DeskStore:
     # --- Data Sources ---
 
     def create_data_source(self, payload: DataSourceCreate) -> DataSource:
-        now = utc_now()
         source_id = make_id("data")
-        resolved, status, file_count, total_bytes, formats, samples = scan_data_path(payload.path)
+        scan = self._scan(payload.path, payload.provider, payload.schemaType, payload.symbols)
+        now = utc_now()
         with self._conn() as conn:
             conn.execute(
-                """
-                INSERT INTO data_sources (
-                    id, name, provider, path, symbols_json, schema_type,
-                    status, file_count, total_bytes, detected_formats_json,
-                    sample_files_json, last_scanned_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    source_id,
-                    payload.name,
-                    payload.provider,
-                    resolved,
-                    json.dumps(payload.symbols),
-                    payload.schemaType,
-                    status,
-                    file_count,
-                    total_bytes,
-                    json.dumps(formats),
-                    json.dumps(samples),
-                    now,
-                    now,
-                    now,
-                ),
+                """INSERT INTO data_sources (
+                    id, name, provider, path, symbols_json, schema_type, status,
+                    file_count, total_bytes, detected_formats_json, sample_files_json,
+                    scan_detail, last_scanned_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (source_id, payload.name, payload.provider, str(scan.path), json.dumps(payload.symbols),
+                 payload.schemaType, scan.status, scan.files, scan.size, json.dumps(sorted(scan.formats)),
+                 json.dumps(scan.samples), scan.detail, now, now, now),
             )
-            severity: EventSeverity = "INFO" if status == "connected" else "WARN"
-            detail = (
-                f"Verified {file_count} data file(s) at {resolved}."
-                if status == "connected"
-                else f"Path not found on disk yet: {resolved}. Re-scan once mounted."
-            )
-            self._log(
-                conn,
-                severity,
-                "DATA",
-                f"Dataset linked: {payload.name}",
-                detail,
-                entity_id=source_id,
-            )
+            self._log(conn, "INFO", "DATA", f"Dataset linked: {payload.name}", scan.detail, entity_id=source_id)
             row = conn.execute("SELECT * FROM data_sources WHERE id = ?", (source_id,)).fetchone()
             return self._row_to_data_source(row)
 
     def rescan_data_source(self, source_id: str) -> DataSource:
+        with self._conn(write=False) as conn:
+            existing = conn.execute("SELECT * FROM data_sources WHERE id = ?", (source_id,)).fetchone()
+        if existing is None:
+            raise DomainError(404, "data_source_not_found", f"Data source {source_id} was not found.")
+        scan = self._scan(existing["path"], existing["provider"], existing["schema_type"],
+                          json.loads(existing["symbols_json"]))
         now = utc_now()
         with self._conn() as conn:
-            existing = conn.execute("SELECT * FROM data_sources WHERE id = ?", (source_id,)).fetchone()
-            if existing is None:
-                raise DomainError(404, "data_source_not_found", f"Data source {source_id} was not found.")
-            resolved, status, file_count, total_bytes, formats, samples = scan_data_path(existing["path"])
-            conn.execute(
-                """
-                UPDATE data_sources
-                SET path = ?, status = ?, file_count = ?, total_bytes = ?,
-                    detected_formats_json = ?, sample_files_json = ?,
-                    last_scanned_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    resolved,
-                    status,
-                    file_count,
-                    total_bytes,
-                    json.dumps(formats),
-                    json.dumps(samples),
-                    now,
-                    now,
-                    source_id,
-                ),
+            update = conn.execute(
+                """UPDATE data_sources
+                SET path = ?, status = ?, file_count = ?, total_bytes = ?, detected_formats_json = ?,
+                    sample_files_json = ?, scan_detail = ?, last_scanned_at = ?, updated_at = ?
+                WHERE id = ?""",
+                (str(scan.path), scan.status, scan.files, scan.size, json.dumps(sorted(scan.formats)),
+                 json.dumps(scan.samples), scan.detail, now, now, source_id),
             )
-            self._log(
-                conn,
-                "INFO" if status == "connected" else "WARN",
-                "DATA",
-                f"Dataset rescanned: {existing['name']}",
-                f"Status: {status.upper()} · {file_count} file(s) detected.",
-                entity_id=source_id,
-            )
+            if not update.rowcount:
+                raise DomainError(404, "data_source_not_found", "The dataset was disconnected during the scan.")
+            self._log(conn, "INFO", "DATA", f"Dataset rescanned: {existing['name']}", scan.detail, entity_id=source_id)
             row = conn.execute("SELECT * FROM data_sources WHERE id = ?", (source_id,)).fetchone()
             return self._row_to_data_source(row)
 
@@ -823,11 +808,14 @@ class DeskStore:
 
     def clear_audit_log(self) -> None:
         with self._conn() as conn:
-            conn.execute("DELETE FROM audit_events")
+            conn.execute(
+                "INSERT OR REPLACE INTO desk_settings (key, value) "
+                "SELECT 'audit_visible_after', COALESCE(MAX(id), 0) FROM audit_events"
+            )
             self._log(
                 conn,
                 "INFO",
                 "SYSTEM",
-                "Audit log cleared",
-                "Operator cleared prior desk audit entries.",
+                "Audit view cleared",
+                "Prior audit records are retained in SQLite.",
             )

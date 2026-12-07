@@ -1,13 +1,16 @@
 import asyncio
 import json
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import unittest
 from pathlib import Path
 from typing import Optional
 
 from backend.db import DeskStore, DomainError
 from backend.main import app
-from backend.models import AccountCreate, BotCreate, DataSourceCreate, StrategyCreate
+from backend.models import AccountCreate, AccountUpdate, BotCreate, DataSourceCreate, StrategyCreate
+from pydantic import ValidationError
 
 
 async def call_asgi(method: str, path: str, body: Optional[dict] = None, query: str = "") -> tuple[int, dict]:
@@ -53,7 +56,7 @@ class DeskStoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "test.db"
-        self.store = DeskStore(db_path=self.db_path)
+        self.store = DeskStore(db_path=self.db_path, data_roots=(Path(self.tmp.name),))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -154,6 +157,77 @@ class DeskStoreTests(unittest.TestCase):
         self.assertEqual(final.accounts, [])
         self.assertEqual(final.bots, [])
 
+    def test_commands_check_risk_and_reject_unsupported_activation(self):
+        account = self.store.create_account(AccountCreate(
+            name="Account", category="personal", firm="Firm", startingBalance=1000, maxContracts=2,
+        ))
+        strategy = self.store.create_strategy(StrategyCreate(code="NQ", name="Strategy", instruments=["NQ"]))
+        payload = dict(name="Bot", accountId=account.id, strategyId=strategy.id, symbol="NQ", maxContracts=2)
+        bot = self.store.create_bot(BotCreate(code="B1", **payload))
+        with self.assertRaises(DomainError):
+            self.store.command_bot(bot.id, "pause")
+        self.store.command_bot(bot.id, "arm")
+        with self.assertRaises(DomainError):
+            self.store.delete_bot(bot.id)
+        self.store.update_account(account.id, AccountUpdate(maxContracts=1))
+        self.assertEqual(self.store.get_state().bots[0].status, "halted")
+        with self.assertRaises(DomainError) as blocked:
+            self.store.command_bot(bot.id, "arm")
+        self.assertEqual(blocked.exception.code, "contracts_exceed_account_limit")
+        paper = self.store.create_bot(BotCreate(code="B2", mode="paper", **dict(payload, maxContracts=1)))
+        with self.assertRaises(DomainError) as blocked:
+            self.store.command_bot(paper.id, "arm")
+        self.assertEqual(blocked.exception.code, "execution_unavailable")
+
+    def test_latch_and_arm_from_independent_connections(self):
+        account = self.store.create_account(AccountCreate(
+            name="Account", category="personal", firm="Firm", startingBalance=1000,
+        ))
+        strategy = self.store.create_strategy(StrategyCreate(code="NQ", name="Strategy", instruments=["NQ"]))
+        bot = self.store.create_bot(BotCreate(
+            code="B1", name="Bot", accountId=account.id, strategyId=strategy.id, symbol="NQ",
+        ))
+        second = DeskStore(db_path=self.db_path, data_roots=(Path(self.tmp.name),))
+        barrier = Barrier(2)
+
+        def arm():
+            barrier.wait(timeout=2)
+            try:
+                second.command_bot(bot.id, "arm")
+            except DomainError as exc:
+                self.assertEqual(exc.code, "kill_switch_latched")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(arm)
+            barrier.wait(timeout=2)
+            self.store.latch_account_kill_switch(account.id)
+            pending.result(timeout=3)
+        state = self.store.get_state()
+        self.assertEqual(state.accounts[0].killSwitch, "latched")
+        self.assertEqual(state.bots[0].status, "halted")
+        with self.assertRaises(DomainError):
+            self.store.command_bot(bot.id, "stop")
+        self.store.clear_audit_log()
+        self.assertEqual(len(self.store.get_state().events), 1)
+        with self.store._conn(write=False) as conn:
+            self.assertGreater(conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0], 1)
+
+    def test_scan_rejects_escaping_paths_and_empty_is_not_ready(self):
+        folder = Path(self.tmp.name) / "empty"
+        folder.mkdir()
+        ds = self.store.create_data_source(DataSourceCreate(name="Empty", path=str(folder)))
+        self.assertEqual(ds.status, "empty")
+        (folder / "outside").symlink_to(Path(self.tmp.name).parent, target_is_directory=True)
+        self.assertEqual(self.store.rescan_data_source(ds.id).status, "scan_incomplete")
+        with self.assertRaises(DomainError):
+            self.store.create_data_source(DataSourceCreate(name="Escape", path=str(folder / "outside")))
+        with self.assertRaises(ValidationError):
+            DataSourceCreate(name="Blank", path=" ")
+        with self.assertRaises(ValidationError):
+            AccountUpdate(name=None)
+        with self.assertRaises(ValidationError):
+            AccountUpdate(startingBalance=float("inf"))
+
     def test_databento_real_path_scanning_and_disconnect(self):
         data_dir = Path(self.tmp.name) / "databento_nq"
         data_dir.mkdir()
@@ -169,7 +243,7 @@ class DeskStoreTests(unittest.TestCase):
                 schemaType="ohlcv-1m",
             )
         )
-        self.assertEqual(ds.status, "connected")
+        self.assertEqual(ds.status, "invalid")
         self.assertEqual(ds.fileCount, 2)
         self.assertEqual(ds.totalBytes, 3072)
         self.assertEqual(ds.detectedFormats, [".dbn.zst", ".parquet"])
@@ -198,7 +272,7 @@ class FastApiRouteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmp.name) / "api_test.db"
-        app.state.store = DeskStore(db_path=self.db_path)
+        app.state.store = DeskStore(db_path=self.db_path, data_roots=(Path(self.tmp.name),))
 
     def tearDown(self):
         self.tmp.cleanup()

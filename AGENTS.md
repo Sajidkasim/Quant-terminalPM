@@ -1,6 +1,6 @@
 # Primus Bot Desk
 
-The current project is the standalone local paper/demo dashboard. The README and FastAPI's generated OpenAPI schema describe its API. Keep all state changes on the backend and preserve deterministic replay. Pause blocks new entries and keeps the simulated position open.
+The current project is a standalone, local futures configuration and dataset desk. The README and FastAPI’s generated OpenAPI schema describe its API. Build the React UI before serving it with FastAPI. Keep market data on disk outside the repo. The first backtest should validate one real historical session before adding more strategies or execution.
 
 The earlier Quant Terminal PM broker contract below is a separate draft kept for reference. Its workflow and endpoints do not govern Primus Bot Desk.
 

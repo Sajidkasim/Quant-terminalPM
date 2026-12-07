@@ -16,7 +16,7 @@ from .models import (
     StrategyCreate,
 )
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+UI_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
 
 @asynccontextmanager
@@ -32,13 +32,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-if STATIC_DIR.exists():
-    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/assets", StaticFiles(directory=UI_DIST / "assets", check_dir=False), name="frontend_assets")
 
 
 @app.get("/", include_in_schema=False)
-async def serve_terminal():
-    return FileResponse(STATIC_DIR / "index.html")
+def serve_terminal():
+    index = UI_DIST / "index.html"
+    if not index.is_file():
+        return JSONResponse(status_code=503, content={"message": "Build the dashboard with pnpm --dir frontend build."})
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
 
 @app.exception_handler(DomainError)
@@ -56,12 +58,12 @@ def _store(request: Request) -> DeskStore:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
+def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @app.get("/api/desk", response_model=DeskState)
-async def get_desk(request: Request) -> DeskState:
+def get_desk(request: Request) -> DeskState:
     return _store(request).get_state()
 
 
@@ -69,35 +71,35 @@ async def get_desk(request: Request) -> DeskState:
 
 
 @app.post("/api/accounts", response_model=DeskState, status_code=201)
-async def create_account(request: Request, payload: AccountCreate) -> DeskState:
+def create_account(request: Request, payload: AccountCreate) -> DeskState:
     store = _store(request)
     store.create_account(payload)
     return store.get_state()
 
 
 @app.patch("/api/accounts/{account_id}", response_model=DeskState)
-async def update_account(request: Request, account_id: str, payload: AccountUpdate) -> DeskState:
+def update_account(request: Request, account_id: str, payload: AccountUpdate) -> DeskState:
     store = _store(request)
     store.update_account(account_id, payload)
     return store.get_state()
 
 
 @app.post("/api/accounts/{account_id}/kill-switch/latch", response_model=DeskState)
-async def latch_kill_switch(request: Request, account_id: str) -> DeskState:
+def latch_kill_switch(request: Request, account_id: str) -> DeskState:
     store = _store(request)
     store.latch_account_kill_switch(account_id)
     return store.get_state()
 
 
 @app.post("/api/accounts/{account_id}/kill-switch/reset", response_model=DeskState)
-async def reset_kill_switch(request: Request, account_id: str) -> DeskState:
+def reset_kill_switch(request: Request, account_id: str) -> DeskState:
     store = _store(request)
     store.reset_account_kill_switch(account_id)
     return store.get_state()
 
 
 @app.delete("/api/accounts/{account_id}", response_model=DeskState)
-async def delete_account(
+def delete_account(
     request: Request,
     account_id: str,
     force: bool = Query(default=False),
@@ -108,7 +110,7 @@ async def delete_account(
 
 
 @app.post("/api/emergency-stop", response_model=DeskState)
-async def global_emergency_stop(request: Request) -> DeskState:
+def global_emergency_stop(request: Request) -> DeskState:
     store = _store(request)
     store.global_emergency_stop()
     return store.get_state()
@@ -118,14 +120,14 @@ async def global_emergency_stop(request: Request) -> DeskState:
 
 
 @app.post("/api/strategies", response_model=DeskState, status_code=201)
-async def create_strategy(request: Request, payload: StrategyCreate) -> DeskState:
+def create_strategy(request: Request, payload: StrategyCreate) -> DeskState:
     store = _store(request)
     store.create_strategy(payload)
     return store.get_state()
 
 
 @app.delete("/api/strategies/{strategy_id}", response_model=DeskState)
-async def delete_strategy(
+def delete_strategy(
     request: Request,
     strategy_id: str,
     force: bool = Query(default=False),
@@ -139,21 +141,21 @@ async def delete_strategy(
 
 
 @app.post("/api/bots", response_model=DeskState, status_code=201)
-async def create_bot(request: Request, payload: BotCreate) -> DeskState:
+def create_bot(request: Request, payload: BotCreate) -> DeskState:
     store = _store(request)
     store.create_bot(payload)
     return store.get_state()
 
 
 @app.post("/api/bots/{bot_id}/command", response_model=DeskState)
-async def command_bot(request: Request, bot_id: str, payload: BotAction) -> DeskState:
+def command_bot(request: Request, bot_id: str, payload: BotAction) -> DeskState:
     store = _store(request)
     store.command_bot(bot_id, payload.action)
     return store.get_state()
 
 
 @app.delete("/api/bots/{bot_id}", response_model=DeskState)
-async def delete_bot(request: Request, bot_id: str) -> DeskState:
+def delete_bot(request: Request, bot_id: str) -> DeskState:
     store = _store(request)
     store.delete_bot(bot_id)
     return store.get_state()
@@ -163,21 +165,21 @@ async def delete_bot(request: Request, bot_id: str) -> DeskState:
 
 
 @app.post("/api/data-sources", response_model=DeskState, status_code=201)
-async def create_data_source(request: Request, payload: DataSourceCreate) -> DeskState:
+def create_data_source(request: Request, payload: DataSourceCreate) -> DeskState:
     store = _store(request)
     store.create_data_source(payload)
     return store.get_state()
 
 
 @app.post("/api/data-sources/{source_id}/rescan", response_model=DeskState)
-async def rescan_data_source(request: Request, source_id: str) -> DeskState:
+def rescan_data_source(request: Request, source_id: str) -> DeskState:
     store = _store(request)
     store.rescan_data_source(source_id)
     return store.get_state()
 
 
 @app.delete("/api/data-sources/{source_id}", response_model=DeskState)
-async def delete_data_source(request: Request, source_id: str) -> DeskState:
+def delete_data_source(request: Request, source_id: str) -> DeskState:
     store = _store(request)
     store.delete_data_source(source_id)
     return store.get_state()
@@ -187,7 +189,7 @@ async def delete_data_source(request: Request, source_id: str) -> DeskState:
 
 
 @app.delete("/api/events", response_model=DeskState)
-async def clear_events(request: Request) -> DeskState:
+def clear_events(request: Request) -> DeskState:
     store = _store(request)
     store.clear_audit_log()
     return store.get_state()
