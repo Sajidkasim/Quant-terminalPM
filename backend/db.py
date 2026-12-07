@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Iterator, Optional
 
+from .backtests import BacktestCreate, BacktestDetail, RunSummary, SimulationResult, max_drawdown, performance
 from .datasets import DatasetPathError, Scan, scan_data_path
 from .models import (
     Account,
@@ -176,7 +177,8 @@ class DeskStore:
 
     def _migrate(self) -> None:
         with self._conn() as conn:
-            if conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version < 1:
                 conn.execute("ALTER TABLE data_sources ADD COLUMN scan_detail TEXT NOT NULL DEFAULT ''")
                 conn.execute(
                     "UPDATE data_sources SET status = 'discovered', scan_detail = 'Rescan to check headers.' "
@@ -189,6 +191,18 @@ class DeskStore:
                              "(SELECT id FROM accounts WHERE kill_switch = 'latched')")
                 conn.execute("UPDATE bots SET status = 'halted' WHERE mode != 'backtest_only' AND status IN ('armed', 'paused')")
                 conn.execute("PRAGMA user_version = 1")
+            if version < 2:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS backtest_runs (
+                        id TEXT PRIMARY KEY,
+                        created_at TEXT NOT NULL,
+                        summary_json TEXT NOT NULL,
+                        run_json TEXT NOT NULL,
+                        simulation_json TEXT
+                    )
+                """)
+                conn.execute("PRAGMA user_version = 2")
+
 
     def _scan(self, path: str, provider: str, schema: str, symbols: list[str]) -> Scan:
         if not SCAN_SLOT.acquire(blocking=False):
@@ -828,3 +842,60 @@ class DeskStore:
                 "Audit view cleared",
                 "Prior audit records are retained in SQLite.",
             )
+
+    def save_backtest(self, payload: BacktestCreate) -> BacktestDetail:
+        return self.save_backtests([payload])[0]
+
+    def save_backtests(self, payloads: list[BacktestCreate]) -> list[BacktestDetail]:
+        prepared = []
+        details = []
+        for payload in payloads:
+            trades = sorted(payload.trades, key=lambda trade: trade.closedAt)
+            run = payload.model_copy(update={"trades": trades})
+            metrics = performance(run)
+            amounts = [trade.netPnlCents for trade in trades]
+            gross = sum(trade.grossPnlCents for trade in trades if trade.grossPnlCents is not None)
+            summary = RunSummary(
+                id=make_id("run"), createdAt=utc_now(), strategyName=run.strategy.name,
+                strategyVersion=run.strategy.version, periodStart=run.periodStart, periodEnd=run.periodEnd,
+                tradeCount=len(trades), netPnlCents=sum(amounts), maxDrawdownCents=max_drawdown(amounts),
+                batchId=run.historical.batchId if run.historical else None,
+                grossPnlCents=gross if run.historical else None, wins=metrics.wins,
+                coveredSessions=metrics.coveredSessions if run.sessions else None,
+                unavailableSessions=metrics.unavailableSessions if run.sessions else None,
+            )
+            prepared.append((summary, run.model_dump_json()))
+            details.append(BacktestDetail(**run.model_dump(), summary=summary, metrics=metrics))
+        with self._conn() as conn:
+            for summary, run_json in prepared:
+                conn.execute(
+                    "INSERT INTO backtest_runs (id, created_at, summary_json, run_json) VALUES (?, ?, ?, ?)",
+                    (summary.id, summary.createdAt, summary.model_dump_json(), run_json),
+                )
+                self._log(conn, "INFO", "STRATEGY", f"Backtest saved: {summary.strategyName}",
+                          f"Version {summary.strategyVersion}. {summary.tradeCount} closed trade(s).",
+                          entity_id=summary.id)
+        return details
+
+    def list_backtests(self) -> list[RunSummary]:
+        with self._conn(write=False) as conn:
+            rows = conn.execute("SELECT summary_json FROM backtest_runs ORDER BY created_at DESC, rowid DESC").fetchall()
+        return [RunSummary.model_validate_json(row["summary_json"]) for row in rows]
+
+    def get_backtest(self, run_id: str) -> BacktestDetail:
+        with self._conn(write=False) as conn:
+            row = conn.execute("SELECT * FROM backtest_runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise DomainError(404, "backtest_not_found", "This backtest could not be found.")
+        run = BacktestCreate.model_validate_json(row["run_json"])
+        return BacktestDetail(
+            **run.model_dump(),
+            metrics=performance(run),
+            summary=RunSummary.model_validate_json(row["summary_json"]),
+            simulation=SimulationResult.model_validate_json(row["simulation_json"]) if row["simulation_json"] else None,
+        )
+
+    def save_simulation(self, run_id: str, result: SimulationResult) -> None:
+        with self._conn() as conn:
+            conn.execute("UPDATE backtest_runs SET simulation_json = ? WHERE id = ?",
+                         (result.model_dump_json(), run_id))

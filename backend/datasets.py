@@ -48,7 +48,7 @@ def _read_dbn(stream) -> Metadata:
     return Metadata.decode(prefix + body)
 
 
-def _metadata(path: Path, suffix: str) -> Metadata:
+def read_dbn_metadata(path: Path, suffix: str) -> Metadata:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
@@ -111,7 +111,7 @@ def scan_data_path(raw_path: str, roots: tuple[Path, ...], provider: str,
         if suffix not in (".dbn", ".dbn.zst"):
             return
         try:
-            metadata = _metadata(file, suffix)
+            metadata = read_dbn_metadata(file, suffix)
             actual = str(metadata.schema)
             expected = result.schema if schema == "auto" else schema
             if metadata.schema is None or (expected and actual != expected):

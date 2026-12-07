@@ -26,7 +26,7 @@ type ModalFrameProps = {
   children: ReactNode
 }
 
-function ModalFrame({ title, subtitle, danger, onClose, children }: ModalFrameProps) {
+export function ModalFrame({ title, subtitle, danger, onClose, children }: ModalFrameProps) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const dialog = ref.current
@@ -538,6 +538,7 @@ export function AddStrategyModal({
 
 export function AddBotModal({
   source,
+  chooseAssignments = false,
   accounts,
   strategies,
   busy,
@@ -546,6 +547,7 @@ export function AddBotModal({
   onClose,
 }: {
   source?: Bot
+  chooseAssignments?: boolean
   accounts: Account[]
   strategies: Strategy[]
   busy: boolean
@@ -555,9 +557,9 @@ export function AddBotModal({
 }) {
   const [code, setCode] = useState('')
   const [name, setName] = useState(source?.name ?? '')
-  const [accountId, setAccountId] = useState(source ? '' : accounts[0]?.id ?? '')
-  const [strategyId, setStrategyId] = useState(source?.strategyId ?? strategies[0]?.id ?? '')
-  const [symbol, setSymbol] = useState(source?.symbol ?? strategies[0]?.instruments[0] ?? '')
+  const [accountId, setAccountId] = useState(source || chooseAssignments ? '' : accounts[0]?.id ?? '')
+  const [strategyId, setStrategyId] = useState(source?.strategyId ?? (chooseAssignments ? '' : strategies[0]?.id ?? ''))
+  const [symbol, setSymbol] = useState(source?.symbol ?? (chooseAssignments ? '' : strategies[0]?.instruments[0] ?? ''))
   const [maxContracts, setMaxContracts] = useState(String(source?.maxContracts ?? 1))
   const [maxDailyTrades, setMaxDailyTrades] = useState(String(source?.maxDailyTrades ?? ''))
   const [mode, setMode] = useState<BotMode>('backtest_only')
@@ -568,9 +570,7 @@ export function AddBotModal({
   function handleStrategyChange(nextId: string) {
     setStrategyId(nextId)
     const found = strategies.find((s) => s.id === nextId)
-    if (found && found.instruments.length > 0) {
-      setSymbol(found.instruments[0])
-    }
+    setSymbol(found?.instruments[0] ?? '')
   }
 
   function handleFormSubmit(event: FormEvent) {
@@ -636,7 +636,8 @@ export function AddBotModal({
           </div>
           <div className="field">
             <label htmlFor="bot-strategy">Assigned Strategy</label>
-            <select id="bot-strategy" value={strategyId} onChange={(e) => handleStrategyChange(e.target.value)}>
+            <select id="bot-strategy" required value={strategyId} onChange={(e) => handleStrategyChange(e.target.value)}>
+              <option value="" disabled>Select strategy</option>
               {strategies.map((strat) => (
                 <option key={strat.id} value={strat.id}>
                   {strat.code} — {strat.name}

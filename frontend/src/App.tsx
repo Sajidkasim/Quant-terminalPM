@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
+import { Backtests } from './components/Backtests'
 import {
   IconCpu,
   IconDatabase,
@@ -37,6 +38,7 @@ import type {
   Account,
   AccountCategory,
   AccountCreatePayload,
+  BacktestSummary,
   Bot,
   BotCreatePayload,
   DataSource,
@@ -82,6 +84,19 @@ function useUtcClock() {
 export default function App() {
   const [desk, setDesk] = useState<DeskState | null>(null)
   const [section, setSection] = useState<NavSection>('overview')
+  const [backtestTarget, setBacktestTarget] = useState<{ runId?: string; strategy?: Strategy }>({})
+  const [referenceRun, setReferenceRun] = useState<BacktestSummary | null>(null)
+  const [runCount, setRunCount] = useState<number>()
+  useEffect(() => {
+    if (section !== 'overview') return
+    const controller = new AbortController()
+    void api.listBacktests(controller.signal).then((runs) => {
+      if (!controller.signal.aborted) setRunCount(runs.length)
+    }).catch(() => {
+      if (!controller.signal.aborted) setRunCount(undefined)
+    })
+    return () => controller.abort()
+  }, [section])
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       return localStorage.getItem('primus-quant-theme') === 'light' ? 'light' : 'dark'
@@ -298,26 +313,41 @@ export default function App() {
     { id: 'overview', label: 'Overview', icon: <IconGrid /> },
     { id: 'data', label: 'Market Data', icon: <IconDatabase /> },
     { id: 'strategies', label: 'Strategies', icon: <IconLayers /> },
+    { id: 'backtests', label: 'Backtests', icon: <IconTerminal /> },
     { id: 'accounts', label: 'Accounts', icon: <IconVault /> },
     { id: 'bots', label: 'Bots', icon: <IconCpu /> },
-    { id: 'audit', label: 'Activity', icon: <IconTerminal /> },
+    { id: 'audit', label: 'Activity', icon: <IconGrid /> },
   ]
   const usableData = Boolean(desk?.dataSources.some((source) =>
     source.schemaType !== 'definition' && ['header_verified', 'discovered'].includes(source.status)
   ))
   const nextStep = !usableData
-    ? { title: 'Add historical data', description: 'Pick a local download or paste the path to a data file.', label: 'Add Data', modal: { kind: 'add-data' } as const }
+    ? { title: 'Add historical data', description: 'Start with the prices your strategy will be tested on.', label: 'Add Data', action: () => openModal({ kind: 'add-data' }) }
     : !desk?.strategies.length
-      ? { title: 'Add a strategy', description: 'Save a strategy profile with its markets and settings.', label: 'Add Strategy', modal: { kind: 'add-strategy' } as const }
-      : !desk.accounts.length
-        ? { title: 'Add an account profile', description: 'Set the account size and risk limits for your bot.', label: 'Add Account', modal: { kind: 'add-account' } as const }
-        : !desk.bots.length
-          ? { title: 'Add a bot', description: 'Assign a strategy to an account and set its contract limit.', label: 'Add Bot', modal: { kind: 'add-bot' } as const }
-          : null
+      ? { title: 'Add a strategy', description: 'Record the markets, rules, and settings you want to test.', label: 'Add Strategy', action: () => openModal({ kind: 'add-strategy' }) }
+      : !runCount
+        ? { title: 'Review a backtest', description: 'Import a completed run and check its trades, rules, and drawdown.', label: 'Open Backtests', action: () => openBacktests() }
+        : !desk.accounts.length
+          ? { title: 'Add an account profile', description: 'Set up the account and limits you want a bot to use.', label: 'Add Account', action: () => openModal({ kind: 'add-account' }) }
+          : !desk.bots.length
+            ? { title: 'Set up a bot', description: 'Choose an account and a strategy after reviewing its results.', label: 'Open Bot Setup', action: () => goToSection('bots') }
+            : null
 
   function goToSection(next: NavSection) {
+    if (next === 'backtests') setBacktestTarget({})
+    if (next !== 'accounts' && next !== 'bots') setReferenceRun(null)
     setSection(next)
     window.scrollTo(0, 0)
+  }
+
+  function openBacktests(target: { runId?: string; strategy?: Strategy } = {}) {
+    goToSection('backtests')
+    setBacktestTarget(target)
+  }
+
+  function planBot(run: BacktestSummary) {
+    setReferenceRun(run)
+    goToSection(desk?.accounts.length ? 'bots' : 'accounts')
   }
 
   return (
@@ -408,9 +438,33 @@ export default function App() {
             <p className="loading-state" role="status">{offline ? "Waiting for the desk to reconnect…" : "Loading desk…"}</p>
           ) : (
             <>
+              {section === 'backtests' && <Backtests strategies={desk.strategies} datasets={desk.dataSources}
+                initialRunId={backtestTarget.runId} initialStrategy={backtestTarget.strategy} onPlanBot={planBot} />}
+
+              {referenceRun && (section === 'accounts' || section === 'bots') && (
+                <section className="panel next-step" aria-label="Backtest reference">
+                  <div>
+                    <h2>Bot setup</h2>
+                    <p className="panel-sub">Reviewing {referenceRun.strategyName} · {referenceRun.strategyVersion} · {referenceRun.periodStart} to {referenceRun.periodEnd}</p>
+                    <p className="panel-sub">{section === 'accounts' ? 'Add or review the account you want to assign.' : 'Choose the account and strategy explicitly. The backtest is a reference for your review.'}</p>
+                  </div>
+                  <div className="row-actions">
+                    <button type="button" className="btn btn-ghost" onClick={() => openBacktests({ runId: referenceRun.id })}>Back to run</button>
+                    {section === 'accounts' && desk.accounts.length > 0 &&
+                      <button type="button" className="btn btn-primary" onClick={() => goToSection('bots')}>Continue to Bots</button>}
+                  </div>
+                </section>
+              )}
+
               {section === 'overview' && (
                 <div className="view-stack">
                   <div className="view-header"><h1>Overview</h1></div>
+                  <nav className="workflow-strip" aria-label="Research to bot setup">
+                    <button type="button" onClick={() => goToSection('data')}><strong>Market Data</strong><span>Link historical prices</span></button>
+                    <button type="button" onClick={() => goToSection('strategies')}><strong>Strategies</strong><span>Define the trading rules</span></button>
+                    <button type="button" onClick={() => openBacktests()}><strong>Backtests</strong><span>Review trades and risk</span></button>
+                    <button type="button" onClick={() => goToSection(desk.accounts.length ? 'bots' : 'accounts')}><strong>Bot Setup</strong><span>Choose an account</span></button>
+                  </nav>
                   {nextStep && (
                     <section className="panel next-step" aria-label="Next step">
                       <div>
@@ -418,7 +472,7 @@ export default function App() {
                         <p className="panel-sub">{nextStep.description}</p>
                       </div>
                       <button type="button" className="btn btn-primary" disabled={busy || offline}
-                        onClick={() => openModal(nextStep.modal)}>{nextStep.label}</button>
+                        onClick={nextStep.action}>{nextStep.label}</button>
                     </section>
                   )}
                   <div className="split-grid overview-panels">
@@ -859,15 +913,19 @@ export default function App() {
                                   {assigned.length === 1 ? '' : 's'}
                                 </div>
                               </div>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost-danger"
-                                disabled={busy}
-                                onClick={() => promptDisconnectStrategy(strat)}
-                              >
-                                <IconUnplug size={13} />
-                                <span>Remove</span>
-                              </button>
+                              <div className="row-actions">
+                                <button type="button" className="btn btn-sm btn-ghost"
+                                  onClick={() => openBacktests({ strategy: strat })}>Import results</button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost-danger"
+                                  disabled={busy}
+                                  onClick={() => promptDisconnectStrategy(strat)}
+                                >
+                                  <IconUnplug size={13} />
+                                  <span>Remove</span>
+                                </button>
+                              </div>
                             </div>
 
                             {strat.instruments.length > 0 && (
@@ -911,6 +969,7 @@ export default function App() {
                       <h1>Historical Data</h1>
                     </div>
                     <div className="header-actions">
+                      {usableData && <button type="button" className="btn btn-ghost" onClick={() => openBacktests()}>Open Backtests</button>}
                       <button
                         type="button"
                         className="btn btn-primary"
@@ -1113,6 +1172,7 @@ export default function App() {
       {modal?.kind === 'add-bot' && desk && (
         <AddBotModal
           source={modal.source}
+          chooseAssignments={Boolean(referenceRun && !modal.source)}
           accounts={desk.accounts}
           strategies={desk.strategies}
           busy={busy}

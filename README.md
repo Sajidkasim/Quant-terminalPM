@@ -38,3 +38,41 @@ Run one real NQ/ES London session and save enough information to reproduce and e
 .venv/bin/python -m unittest discover -s backend -p "test_*.py" -v
 pnpm --dir frontend build
 ```
+
+## Backtests
+
+Open **Backtests → Backtest Settings** to run the QQQ Opening Reversal locally. Choose an auto-detected or registered Databento XNAS.ITCH QQQ `.dbn.zst` archive with 1-second bars, select up to 12 months, and edit the entry window, stop reference, time exit, share count, and costs. Defaults reproduce the January 2025 baseline. Session times use New York time.
+
+The month picker estimates coverage from the archive header. The replay reports missing required market windows or cutoffs as unavailable and records covered sessions with no trade as skipped. Open a row in **Monthly comparison**, then use **Trades & replay** or **Rules & data** to inspect that month. Fees are charged per order and slippage per share per side. Both are deducted from gross P&L without changing the signal or displayed fill prices.
+
+- `GET /api/backtests/options` returns available archives, nominal month coverage, and strategy defaults.
+- `POST /api/backtests/jobs` takes `datasetId`, `months` (such as `["2025-01", "2025-02"]`), `engine` (`primus-python`), `strategy` (`qqq-opening-structure-shift-v1`), and optional `settings`. It returns a job with status `queued`. See `/docs` for the settings schema and units.
+- `GET /api/backtests/jobs/{id}` returns job progress, a failure message, or the saved monthly summaries. The local server runs one job at a time. Completed results persist in SQLite and share a batch ID. Job status stays in memory, so a server restart can interrupt an unfinished run.
+
+### Import or rerun the original baseline
+
+Open **Backtests → Import results** to save the output of a historical run. Select a closed-trade CSV, then enter the exact strategy version, rules, parameters, tested UTC dates, dataset/contracts, and fill and cost assumptions. A registered strategy can prefill its name, description, and parameters. Check those against the settings actually used for the run.
+
+The CSV needs `closed_at` (ISO 8601 with a UTC offset or `Z`) and `net_pnl` (USD after costs, up to two decimals). It can also include `symbol` and `reason`. Imports support up to 5,000 rows and the dashboard accepts files up to 1 MB. A row represents one closed trade. The desk orders rows by close time and preserves input order for ties. Drawdown is peak-to-trough in dollars on **closed trades**, starting from zero cumulative P&L.
+
+- `POST /api/backtests/import` validates a CSV and saves the run.
+- `POST /api/backtests` accepts the same metadata and normalized trades with integer `netPnlCents`. A future historical runner can use this contract.
+- `GET /api/backtests` lists summaries. `GET /api/backtests/{id}` returns the snapshot and trade log.
+- `POST /api/backtests/{id}/monte-carlo` takes `trials` (100–1,000) and `seed` and saves the latest result. It shuffles the observed net P&Ls without replacement. Ending P&L is fixed and the drawdown distribution reflects alternative trade sequences. This approach does not preserve loss clustering, recompute position sizes, or measure intratrade drawdown.
+
+The page lists runs saved to the local database. The January 2025 QQQ runner reads a local Databento XNAS.ITCH download of 1-second OHLCV bars and saves a new run each time you execute it:
+
+```sh
+.venv/bin/python -m backend.qqq_structure_shift "/path/to/qqq-ohlcv-1s.dbn.zst"
+```
+
+Select **QQQ Opening Reversal · 5s Structure Shift** in Backtests. Its snapshot records the one-minute opening range, five-second close trigger, swing confirmation and target, and 09:35 stop or 09:45 exit. The report uses gross USD per share. Any later bot configuration should reference a reviewed strategy version.
+
+### Review a historical run
+
+**Performance** shows cumulative closed-trade P&L and drawdown in USD. **Trades & replay** shows the saved candle interval and plots entry, stop, exit, and any saved structure signal or target. Step through a trade or play it from the first candle. CSV-only runs have a trade log and performance curve. **Monte Carlo** shows order-shuffle drawdowns, and **Rules & data** records the session decisions and cost assumptions.
+
+Sharpe and Sortino use daily closed-trade P&L on a fixed capital basis, a zero benchmark, and 252-session annualization. Valid no-trade sessions count as zero; unavailable sessions are excluded. A coverage log is required, and each ratio is left blank when its denominator is undefined. The January 2025 opening-reversal run is a gross baseline before fees and slippage.
+
+TradingView Lightweight Charts™
+Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/

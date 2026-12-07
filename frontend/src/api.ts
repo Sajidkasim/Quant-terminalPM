@@ -1,5 +1,12 @@
 import type {
   AccountCreatePayload,
+  BacktestImport,
+  BacktestOptions,
+  BacktestSummary,
+  HistoricalJob,
+  HistoricalRunRequest,
+  SavedBacktest,
+  SimulationResult,
   BotCreatePayload,
   DataSourceCreatePayload,
   DeskState,
@@ -119,6 +126,21 @@ export const api = {
 
   deleteDataSource: (sourceId: string) =>
     request<DeskState>(`/api/data-sources/${encodeURIComponent(sourceId)}`, { method: 'DELETE' }),
+
+  listBacktests: (signal: AbortSignal) => request<BacktestSummary[]>('/api/backtests', { signal }),
+  backtestOptions: (signal: AbortSignal) => request<BacktestOptions>('/api/backtests/options', { signal }),
+  launchBacktest: (payload: HistoricalRunRequest) =>
+    request<HistoricalJob>('/api/backtests/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+  backtestJob: (id: string, signal: AbortSignal) =>
+    request<HistoricalJob>(`/api/backtests/jobs/${encodeURIComponent(id)}`, { signal }),
+  getBacktest: (id: string, signal: AbortSignal) =>
+    request<SavedBacktest>(`/api/backtests/${encodeURIComponent(id)}`, { signal }),
+  importBacktest: (payload: BacktestImport) =>
+    request<SavedBacktest>('/api/backtests/import', { method: 'POST', body: JSON.stringify(payload) }),
+  simulateBacktest: (id: string, trials: number, seed: number) =>
+    request<SimulationResult>(`/api/backtests/${encodeURIComponent(id)}/monte-carlo`, {
+      method: 'POST', body: JSON.stringify({ trials, seed }),
+    }),
 
   clearEvents: () => request<DeskState>('/api/events', { method: 'DELETE' }),
 }

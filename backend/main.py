@@ -1,10 +1,18 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import BoundedSemaphore
 
-from fastapi import FastAPI, Query, Request
+from pydantic import ValidationError
+
+from fastapi import BackgroundTasks, FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .backtests import (
+    BacktestCreate, BacktestDetail, BacktestImport, HistoricalJob, HistoricalRunRequest, RunSummary, SimulationRequest, SimulationResult,
+    parse_trade_csv, simulate_trade_order,
+)
+from .backtest_jobs import BacktestJobs, BacktestOptions, local_archives, pick_archive
 from .db import DeskStore, DomainError
 from .datasets import discover_downloads
 from .models import (
@@ -17,6 +25,8 @@ from .models import (
     StrategyCreate,
 )
 
+SIMULATION_SLOT = BoundedSemaphore(1)
+BACKTEST_JOBS = BacktestJobs()
 UI_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
 
@@ -200,3 +210,65 @@ def clear_events(request: Request) -> DeskState:
     store = _store(request)
     store.clear_audit_log()
     return store.get_state()
+
+@app.get("/api/backtests", response_model=list[RunSummary])
+def list_backtests(request: Request) -> list[RunSummary]:
+    return _store(request).list_backtests()
+
+
+@app.post("/api/backtests", response_model=BacktestDetail, status_code=201)
+def save_backtest(request: Request, payload: BacktestCreate) -> BacktestDetail:
+    return _store(request).save_backtest(payload)
+
+
+@app.post("/api/backtests/import", response_model=BacktestDetail, status_code=201)
+def import_backtest(request: Request, payload: BacktestImport) -> BacktestDetail:
+    try:
+        config = payload.model_dump(exclude={"tradeCsv"})
+        run = BacktestCreate(**dict(config, pnlBasis="net"), trades=parse_trade_csv(payload.tradeCsv))
+    except ValidationError as exc:
+        raise DomainError(422, "invalid_trade_log", exc.errors()[0]["msg"]) from exc
+    except ValueError as exc:
+        raise DomainError(422, "invalid_trade_log", str(exc)) from exc
+    return _store(request).save_backtest(run)
+
+
+@app.get("/api/backtests/options", response_model=BacktestOptions)
+def backtest_options(request: Request) -> BacktestOptions:
+    return BacktestOptions(datasets=[archive.option for archive in local_archives(_store(request)).values()])
+
+
+@app.post("/api/backtests/jobs", response_model=HistoricalJob, status_code=202)
+def launch_backtest(request: Request, payload: HistoricalRunRequest, background: BackgroundTasks) -> HistoricalJob:
+    store = _store(request)
+    archive = pick_archive(store, payload)
+    job = BACKTEST_JOBS.enqueue()
+    background.add_task(BACKTEST_JOBS.execute, store, archive, payload, job.id)
+    return job
+
+
+@app.get("/api/backtests/jobs/{job_id}", response_model=HistoricalJob)
+def backtest_job(job_id: str) -> HistoricalJob:
+    return BACKTEST_JOBS.get(job_id)
+
+
+@app.get("/api/backtests/{run_id}", response_model=BacktestDetail)
+def read_backtest(request: Request, run_id: str) -> BacktestDetail:
+    return _store(request).get_backtest(run_id)
+
+
+@app.post("/api/backtests/{run_id}/monte-carlo", response_model=SimulationResult)
+def monte_carlo(request: Request, run_id: str, settings: SimulationRequest) -> SimulationResult:
+    if not SIMULATION_SLOT.acquire(blocking=False):
+        raise DomainError(503, "simulation_busy", "Another simulation is running. Try again shortly.")
+    try:
+        store = _store(request)
+        run = store.get_backtest(run_id)
+        try:
+            result = simulate_trade_order([trade.netPnlCents for trade in run.trades], settings)
+        except ValueError as exc:
+            raise DomainError(422, "insufficient_trades", str(exc)) from exc
+        store.save_simulation(run_id, result)
+        return result
+    finally:
+        SIMULATION_SLOT.release()

@@ -277,6 +277,38 @@ class FastApiRouteTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_backtests_import_keep_rules_and_save_repeatable_simulation(self):
+        request = {
+            "strategy": {
+                "name": "Test Fixture", "version": "test-only", "parameters": {"maxTrades": 3},
+                "rules": "Check saved run metadata.",
+            },
+            "dataset": "Test fixture only",
+            "periodStart": "2025-01-02", "periodEnd": "2025-01-02",
+            "executionNotes": "Fixture net amounts already include costs.",
+            "tradeCsv": "closed_at,net_pnl,symbol,reason\n"
+                        "2025-01-02T12:00:00Z,-3,NQ,Exit\n"
+                        "2025-01-02T11:00:00Z,10.00,NQ,Exit\n"
+                        "2025-01-02T12:01:00Z,-6.12,NQ,Exit\n",
+        }
+        status, saved = asyncio.run(call_asgi("POST", "/api/backtests/import", request))
+        self.assertEqual(status, 201, saved)
+        self.assertEqual(saved["summary"]["netPnlCents"], 88)
+        self.assertEqual(saved["summary"]["maxDrawdownCents"], 912)
+        self.assertEqual(saved["strategy"], request["strategy"])
+        path = f"/api/backtests/{saved['summary']['id']}"
+        status, result = asyncio.run(call_asgi("POST", f"{path}/monte-carlo", {"trials": 100, "seed": 9}))
+        self.assertEqual(status, 200, result)
+        self.assertEqual(sum(item["count"] for item in result["bins"]), 100)
+        self.assertEqual(result, asyncio.run(call_asgi("POST", f"{path}/monte-carlo", {"trials": 100, "seed": 9}))[1])
+        app.state.store = DeskStore(db_path=self.db_path, data_roots=(Path(self.tmp.name),))
+        self.assertEqual(asyncio.run(call_asgi("GET", path))[1]["simulation"], result)
+        self.assertEqual(asyncio.run(call_asgi("GET", "/api/backtests"))[1], [saved["summary"]])
+        request["tradeCsv"] = "closed_at,net_pnl\n2025-01-02T09:00:00,2.001"
+        status, error = asyncio.run(call_asgi("POST", "/api/backtests/import", request))
+        self.assertEqual((status, error["code"]), (422, "invalid_trade_log"))
+        self.assertEqual(len(asyncio.run(call_asgi("GET", "/api/backtests"))[1]), 1)
+
     def test_end_to_end_http_desk_workflow(self):
         status, health = asyncio.run(call_asgi("GET", "/api/health"))
         self.assertEqual(status, 200)

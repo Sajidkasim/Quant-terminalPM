@@ -164,4 +164,133 @@ export type DeskState = {
   events: AuditEvent[]
 }
 
-export type NavSection = 'overview' | 'accounts' | 'bots' | 'strategies' | 'data' | 'audit'
+export type NavSection = 'overview' | 'accounts' | 'bots' | 'strategies' | 'data' | 'audit' | 'backtests'
+
+export type BacktestSummary = {
+  id: string
+  createdAt: string
+  strategyName: string
+  strategyVersion: string
+  periodStart: string
+  periodEnd: string
+  tradeCount: number
+  netPnlCents: number
+  maxDrawdownCents: number
+  batchId: string | null
+  grossPnlCents: number | null
+  wins: number | null
+  coveredSessions: number | null
+  unavailableSessions: number | null
+}
+
+export type OpeningSettings = {
+  entryStart: string
+  entryEnd: string
+  stopReference: string
+  timedExit: string
+  shares: number
+  feeCentsPerOrder: number
+  slippageCentsPerSharePerSide: number
+}
+
+export type HistoricalRunRequest = {
+  engine: 'primus-python'
+  strategy: 'qqq-opening-structure-shift-v1'
+  datasetId: string
+  months: string[]
+  settings: OpeningSettings
+}
+
+export type BacktestOptions = {
+  settings: OpeningSettings
+  datasets: { id: string; label: string; months: { month: string; coverage: 'in-range' | 'partial' | 'outside-range' }[] }[]
+}
+
+export type HistoricalJob = {
+  id: string
+  status: 'queued' | 'running' | 'completed' | 'failed'
+  message: string
+  sessionsRead: number
+  totalSessions: number
+  results: BacktestSummary[]
+}
+
+export type StrategySnapshot = {
+  name: string
+  version: string
+  parameters: Record<string, string | number | boolean>
+  rules: string
+}
+
+export type BacktestImport = {
+  strategy: StrategySnapshot
+  dataset: string
+  periodStart: string
+  periodEnd: string
+  executionNotes: string
+  tradeCsv: string
+}
+
+export type SimulationResult = {
+  method: 'trade-order-shuffle-v1'
+  trials: number
+  seed: number
+  medianDrawdownCents: number
+  p95DrawdownCents: number
+  worstSampledDrawdownCents: number
+  bins: { fromCents: number; toCents: number; count: number }[]
+}
+
+export type ReplayBar = { time: number; open: number; high: number; low: number; close: number }
+
+export type TradeReplay = {
+  side: 'long' | 'short'
+  barIntervalSeconds: 5 | 60
+  signalTime: number | null
+  entryTime: number
+  exitTime: number
+  entryPrice: number
+  stopPrice: number
+  targetPrice: number | null
+  exitPrice: number
+  exitKind: 'timed' | 'stop' | 'gap_stop' | 'target'
+  bars: ReplayBar[]
+}
+
+export type ClosedTrade = {
+  closedAt: string
+  netPnlCents: number
+  grossPnlCents: number | null
+  symbol: string
+  reason: string
+  replay: TradeReplay | null
+}
+
+export type BacktestMetrics = {
+  wins: number
+  losses: number
+  breakeven: number
+  positivePnlCents: number
+  negativePnlCents: number
+  profitFactor: number | null
+  averageTradeCents: number | null
+  averageWinCents: number | null
+  averageLossCents: number | null
+  bestTradeCents: number | null
+  worstTradeCents: number | null
+  coveredSessions: number
+  skippedSessions: number
+  unavailableSessions: number
+  sharpe: number | null
+  sortino: number | null
+}
+
+export type SavedBacktest = Omit<BacktestImport, 'tradeCsv'> & {
+  summary: BacktestSummary
+  pnlBasis: 'gross' | 'net' | 'unknown'
+  trades: ClosedTrade[]
+  sessions: { date: string; outcome: 'traded' | 'skipped' | 'unavailable'; reason: string }[]
+  metrics: BacktestMetrics
+  simulation: SimulationResult | null
+  historical: { batchId: string; month: string; request: HistoricalRunRequest; archiveSizeBytes: number; archiveModifiedAt: string } | null
+}
