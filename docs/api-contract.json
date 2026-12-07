@@ -1,0 +1,1054 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Quant Terminal PM",
+    "version": "1.0.0-draft",
+    "description": "Paper-trading dashboard contract. Draft pending Gemini audit."
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ],
+  "security": [
+    {
+      "operatorToken": []
+    }
+  ],
+  "paths": {
+    "/accounts/{accountId}": {
+      "get": {
+        "description": "",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                },
+                "example": {
+                  "accountId": "paper_1",
+                  "currency": "USD",
+                  "balance": "50000.00",
+                  "dailyPnl": "-150.00",
+                  "dailyLossLimit": "500.00",
+                  "trailingDrawdownBuffer": "1100.00",
+                  "killSwitch": "armed",
+                  "entryGate": "open",
+                  "riskAsOf": "2026-12-07T14:30:00Z",
+                  "asOf": "2026-12-07T14:30:00Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "authentication_required",
+                  "message": "Authentication required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "account_access_denied",
+                  "message": "Account access denied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "resource_not_found",
+                  "message": "Resource not found"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "service_temporarily_unavailable",
+                  "message": "Service temporarily unavailable"
+                }
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "accountId",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "/accounts/{accountId}/bots": {
+      "get": {
+        "description": "",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Bot"
+                  }
+                },
+                "example": [
+                  {
+                    "botId": "bot_1",
+                    "status": "running",
+                    "strategy": "opening_range",
+                    "position": {
+                      "instrumentId": "ESZ6",
+                      "side": "long",
+                      "quantity": "1"
+                    },
+                    "activeCommandId": null
+                  }
+                ]
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "authentication_required",
+                  "message": "Authentication required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "account_access_denied",
+                  "message": "Account access denied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "resource_not_found",
+                  "message": "Resource not found"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "service_temporarily_unavailable",
+                  "message": "Service temporarily unavailable"
+                }
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "accountId",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "/accounts/{accountId}/activity": {
+      "get": {
+        "description": "Returns the latest 50 events, newest first, ordered by persisted event sequence.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Activity"
+                  }
+                },
+                "example": [
+                  {
+                    "activityId": "activity_1",
+                    "at": "2026-12-07T14:30:00Z",
+                    "type": "fill",
+                    "botId": "bot_1",
+                    "message": "Bought 1 ESZ6"
+                  }
+                ]
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "authentication_required",
+                  "message": "Authentication required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "account_access_denied",
+                  "message": "Account access denied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "resource_not_found",
+                  "message": "Resource not found"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "service_temporarily_unavailable",
+                  "message": "Service temporarily unavailable"
+                }
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "accountId",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "/accounts/{accountId}/bots/{botId}/commands": {
+      "post": {
+        "description": "Persist the command before returning. Scope Idempotency-Key to account and authenticated operator. Same key, path and action returns the original command ID and its current state. Reuse with a different path or action returns 409. Persist keys for the life of the trading account. Serialize conflicting commands within one account. Emergency Stop preempts all entry-increasing actions.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "start",
+                      "pause",
+                      "flatten"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "example": {
+                "action": "flatten"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Command durably accepted or replayed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Command"
+                },
+                "example": {
+                  "commandId": "cmd_1",
+                  "botId": "bot_1",
+                  "action": "flatten",
+                  "state": "accepted",
+                  "detail": null
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "command_conflict",
+                  "message": "Command conflicts with current state or an existing idempotency key."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "authentication_required",
+                  "message": "Authentication required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "account_access_denied",
+                  "message": "Account access denied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "resource_not_found",
+                  "message": "Resource not found"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "service_temporarily_unavailable",
+                  "message": "Service temporarily unavailable"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "invalid_request",
+                  "message": "Invalid command or idempotency key"
+                }
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "accountId",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "in": "path",
+          "name": "botId",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "/accounts/{accountId}/commands": {
+      "post": {
+        "description": "Persist the command before returning. Scope Idempotency-Key to account and authenticated operator. Same key, path and action returns the original command ID and its current state. Reuse with a different path or action returns 409. Persist keys for the life of the trading account. Serialize conflicting commands within one account. Emergency Stop preempts all entry-increasing actions.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "emergency_stop",
+                      "reset_kill_switch"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              },
+              "example": {
+                "action": "emergency_stop"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Command durably accepted or replayed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Command"
+                },
+                "example": {
+                  "commandId": "cmd_2",
+                  "botId": null,
+                  "action": "emergency_stop",
+                  "state": "accepted",
+                  "detail": null
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "command_conflict",
+                  "message": "Command conflicts with current state or an existing idempotency key."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "authentication_required",
+                  "message": "Authentication required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "account_access_denied",
+                  "message": "Account access denied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "resource_not_found",
+                  "message": "Resource not found"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "service_temporarily_unavailable",
+                  "message": "Service temporarily unavailable"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "invalid_request",
+                  "message": "Invalid command or idempotency key"
+                }
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "accountId",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "/accounts/{accountId}/commands/{commandId}": {
+      "get": {
+        "description": "",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Command"
+                },
+                "example": {
+                  "commandId": "cmd_1",
+                  "botId": "bot_1",
+                  "action": "flatten",
+                  "state": "succeeded",
+                  "detail": null
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "authentication_required",
+                  "message": "Authentication required"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account access denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "account_access_denied",
+                  "message": "Account access denied"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "resource_not_found",
+                  "message": "Resource not found"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service temporarily unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "code": "service_temporarily_unavailable",
+                  "message": "Service temporarily unavailable"
+                }
+              }
+            }
+          }
+        }
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "accountId",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "in": "path",
+          "name": "commandId",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    }
+  },
+  "components": {
+    "schemas": {
+      "Account": {
+        "type": "object",
+        "required": [
+          "accountId",
+          "currency",
+          "balance",
+          "dailyPnl",
+          "dailyLossLimit",
+          "trailingDrawdownBuffer",
+          "killSwitch",
+          "entryGate",
+          "riskAsOf",
+          "asOf"
+        ],
+        "properties": {
+          "accountId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "balance": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dailyPnl": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dailyLossLimit": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+          },
+          "trailingDrawdownBuffer": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "killSwitch": {
+            "type": "string",
+            "enum": [
+              "armed",
+              "latched"
+            ]
+          },
+          "entryGate": {
+            "type": "string",
+            "enum": [
+              "open",
+              "blocked"
+            ]
+          },
+          "riskAsOf": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "asOf": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Position": {
+        "type": "object",
+        "required": [
+          "instrumentId",
+          "side",
+          "quantity"
+        ],
+        "properties": {
+          "instrumentId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "side": {
+            "type": "string",
+            "enum": [
+              "long",
+              "short"
+            ]
+          },
+          "quantity": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Bot": {
+        "type": "object",
+        "required": [
+          "botId",
+          "status",
+          "strategy",
+          "position",
+          "activeCommandId"
+        ],
+        "properties": {
+          "botId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "paused",
+              "halted"
+            ]
+          },
+          "strategy": {
+            "type": "string",
+            "minLength": 1
+          },
+          "position": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "activeCommandId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Activity": {
+        "type": "object",
+        "required": [
+          "activityId",
+          "at",
+          "type",
+          "botId",
+          "message"
+        ],
+        "properties": {
+          "activityId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "signal",
+              "order",
+              "fill",
+              "error"
+            ]
+          },
+          "botId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "Command": {
+        "type": "object",
+        "required": [
+          "commandId",
+          "botId",
+          "action",
+          "state",
+          "detail"
+        ],
+        "properties": {
+          "commandId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "botId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "start",
+              "pause",
+              "flatten",
+              "emergency_stop",
+              "reset_kill_switch"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "in_progress",
+              "needs_attention",
+              "succeeded",
+              "failed"
+            ]
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "securitySchemes": {
+      "operatorToken": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    }
+  },
+  "x-trading-rules": {
+    "risk": "Evaluate per broker account from reconciled broker account equity and verified positions plus outstanding entry reservations. Balance is broker cash balance. Daily P&L is equity minus start-of-session equity adjusted for net external cash flows. Before activation configure the account trading-session boundary and risk freshness interval, persist the start equity, and maintain a persisted account high-water mark of cash-flow-adjusted equity. Trailing drawdown buffer is configured trailing allowance minus peak-to-current equity decline. Daily loss limit is positive. At daily P&L <= negative daily loss limit or trailing buffer <= zero, latch Emergency Stop. Missing baselines, stale market/broker data, or unresolved exposure block new entries. Reserve exposure for every working entry at its full unfilled size, across bots, against configured account and instrument exposure caps. No v1 configuration endpoints.",
+    "states": {
+      "running": "New entries are eligible only if the account entry gate allows them. Manage open positions and exits.",
+      "paused": "No new entries. Cancel working entries and continue managing stops and targets for all resulting positions.",
+      "halted": "No entries or strategy-generated orders. The coordinator owns any unfinished flatten and reconciliation work."
+    },
+    "commands": {
+      "start": "Allow only when reconciled and account risk permits entries and no command is unfinished for the bot. Set running. A running bot may return success without changing state.",
+      "pause": "Set paused before requesting entry cancellation. Succeed when working entries are terminal and any new fills are under exit management. Reject for a halted bot.",
+      "flatten": "Set the target bot halted. Cancel its working orders, then market-close its verified remaining exposure. Succeed only after confirming no owned exposure and no working orders remain.",
+      "emergency_stop": "Persist the kill-switch latch and halt every bot before broker calls. Cancel account-wide orders and market-close all verified account positions. Succeed only after confirming all account exposures and working orders are gone.",
+      "reset_kill_switch": "Require verified flat account, no working or unresolved orders, no unfinished emergency stop, and fresh in-limit risk inputs. Re-arm the latch while keeping bots halted. Never reset risk baselines as part of reset."
+    },
+    "commandLifecycle": "accepted -> in_progress -> succeeded, failed, or needs_attention. needs_attention can return to in_progress after reconciliation. Failed is terminal and reserved for a known outcome with no unresolved broker effects. Unfinished safety commands retain the entry block. Use at most one live close order per instrument position and reconcile racing fills before sizing a replacement. Use reduce-only when supported. Keep residual exposure visible while an exit is unconfirmed.",
+    "ownership": "Enforce one bot owner for each account plus canonical instrument and allow at most one instrument with a position or working entry per bot in v1. Reserve ownership with the durable entry intent. Release only after verified flat and all relevant orders are terminal. Reconcile broker positions against the local fill ledger. Flag unexplained differences and block account entries until resolved.",
+    "recovery": "SQLite retains bot state, command receipts, ownership, risk baselines, order intents, and deduplicated fills. Before sending an order, persist a unique order intent and stable broker client order ID. On startup reconcile broker orders, executions, and positions before reopening entry admission. A retry of an ambiguous transport failure may submit only the same broker client order ID and only with a broker idempotency guarantee. Otherwise flag the intent and block entries until reconciled."
+  }
+}
