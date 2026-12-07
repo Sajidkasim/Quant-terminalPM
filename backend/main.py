@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .db import DeskStore, DomainError
+from .datasets import discover_downloads
 from .models import (
     AccountCreate,
     AccountUpdate,
@@ -164,10 +165,16 @@ def delete_bot(request: Request, bot_id: str) -> DeskState:
 # --- Data Sources (Databento Local Datasets) ---
 
 
+@app.get("/api/data-sources/discover")
+def discover_data_sources(request: Request):
+    roots = _store(request).data_roots
+    return {"roots": [str(root) for root in roots], "downloads": discover_downloads(roots)}
+
+
 @app.post("/api/data-sources", response_model=DeskState, status_code=201)
-def create_data_source(request: Request, payload: DataSourceCreate) -> DeskState:
+def create_data_source(request: Request, payload: DataSourceCreate, check: bool = False) -> DeskState:
     store = _store(request)
-    store.create_data_source(payload)
+    store.create_data_source(payload, check=check)
     return store.get_state()
 
 

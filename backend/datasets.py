@@ -1,3 +1,4 @@
+import json
 import os
 import stat
 import time
@@ -28,6 +29,7 @@ class Scan:
     formats: set[str] = field(default_factory=set)
     samples: list[str] = field(default_factory=list)
     dataset: Optional[str] = None
+    schema: Optional[str] = None
     symbols: set[str] = field(default_factory=set)
 
 
@@ -110,8 +112,11 @@ def scan_data_path(raw_path: str, roots: tuple[Path, ...], provider: str,
             return
         try:
             metadata = _metadata(file, suffix)
-            if str(metadata.schema) != schema:
-                raise ValueError(f"expected {schema}, found {metadata.schema}")
+            actual = str(metadata.schema)
+            expected = result.schema if schema == "auto" else schema
+            if metadata.schema is None or (expected and actual != expected):
+                raise ValueError(f"expected {expected or 'a single schema'}, found {actual}; choose one download folder")
+            result.schema = actual
             if result.dataset and result.dataset != metadata.dataset:
                 raise ValueError("mixed Databento datasets")
             result.dataset = metadata.dataset
@@ -165,7 +170,54 @@ def scan_data_path(raw_path: str, roots: tuple[Path, ...], provider: str,
         result.status, result.detail = "invalid", f"DBN query symbols do not include: {', '.join(sorted(declared - found))}."
     elif headers == result.files:
         result.status = "header_verified"
-        result.detail = f"{headers:,} DBN header(s) verified for {result.dataset} / {schema}. Record coverage still needs validation."
+        result.detail = f"{headers:,} DBN header(s) verified for {result.dataset} / {result.schema}. Record coverage still needs validation."
     else:
         result.status, result.detail = "discovered", "Files discovered. CSV and Parquet records still need format and coverage checks."
     return result
+
+def discover_downloads(roots: tuple[Path, ...]) -> list[dict]:
+    """List Databento download folders without reading market records."""
+    downloads = []
+    pending = [(root, 0) for root in reversed(roots)]
+    seen = set()
+    remaining = 1000
+    while pending and remaining > 0 and len(downloads) < 40:
+        folder, depth = pending.pop()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        try:
+            if folder.resolve() != folder:
+                continue
+            metadata = folder / "metadata.json"
+            if metadata.is_file() and not metadata.is_symlink():
+                with metadata.open("rb") as stream:
+                    raw = stream.read(128 * 1024 + 1)
+                if len(raw) <= 128 * 1024:
+                    document = json.loads(raw)
+                    query = document.get("query") if isinstance(document, dict) else None
+                    if isinstance(query, dict):
+                        symbols, dataset, schema = (query.get(key) for key in ("symbols", "dataset", "schema"))
+                        if (isinstance(symbols, list) and len(symbols) <= 100
+                                and all(isinstance(symbol, str) and symbol.strip() for symbol in symbols)
+                                and isinstance(dataset, str) and 0 < len(dataset) <= 40
+                                and isinstance(schema, str) and 0 < len(schema) <= 40):
+                            role = {"ohlcv-1m": "1-minute bars", "ohlcv-1s": "1-second bars",
+                                    "definition": "Contract definitions"}.get(schema, schema)
+                            label = " / ".join(symbol.removesuffix(".FUT") for symbol in symbols[:4]) or dataset
+                            downloads.append({"name": f"{label} · {role}"[:100], "path": str(folder),
+                                              "provider": "databento", "schemaType": schema,
+                                              "symbols": symbols})
+                            continue
+            if depth < 4:
+                with os.scandir(folder) as children:
+                    for child in children:
+                        remaining -= 1
+                        if child.is_dir(follow_symlinks=False):
+                            pending.append((Path(child.path), depth + 1))
+                        if not remaining:
+                            break
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return sorted(downloads, key=lambda item: (item["schemaType"] != "ohlcv-1m",
+                                                item["schemaType"] != "definition", item["name"], item["path"]))

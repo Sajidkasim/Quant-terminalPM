@@ -70,84 +70,6 @@ const DATA_STATUS: Record<DataSourceStatus, string> = {
   disconnected: 'Disconnected',
 }
 
-const GUIDE_STEPS: Array<{
-  id: NavSection
-  num: string
-  name: string
-  title: string
-  summary: string
-  tip: string
-  actionLabel: string | null
-  modalKind: 'add-account' | 'add-strategy' | 'add-data' | 'add-bot' | null
-}> = [
-  {
-    id: 'overview',
-    num: '1',
-    name: 'Overview',
-    title: 'Section 1 — Overview (Home Screen)',
-    summary:
-      'Your main home screen. It shows a quick count of your accounts, bots, market data folders, and whether all safety locks are clear.',
-    tip: 'Start here whenever you open the app to see everything at a glance.',
-    actionLabel: null,
-    modalKind: null,
-  },
-  {
-    id: 'accounts',
-    num: '2',
-    name: 'Accounts',
-    title: 'Section 2 — Accounts (Prop Firms & Personal)',
-    summary:
-      'Add every prop firm account (Topstep, Apex, FundedNext, etc.) and personal futures account you want to track. Enter each account’s starting size, daily loss limit, trailing drawdown, and max contracts.',
-    tip: 'You can Lock an account anytime to stop all its bots, or click Disconnect to remove it cleanly.',
-    actionLabel: 'Add Account',
-    modalKind: 'add-account',
-  },
-  {
-    id: 'strategies',
-    num: '3',
-    name: 'Strategies',
-    title: 'Section 3 — Strategies (Your Trading Rules)',
-    summary:
-      'Save each trading strategy you plan to run (for example, NQ London Sweep or Opening Range). Pick the futures markets it trades, chart timeframe, direction, and any settings.',
-    tip: 'One strategy can be reused across as many accounts and bots as you want.',
-    actionLabel: 'Add Strategy',
-    modalKind: 'add-strategy',
-  },
-  {
-    id: 'data',
-    num: '4',
-    name: 'Market Data',
-    title: 'Section 4 — Market Data (Your Databento Files)',
-    summary:
-      'Connect the folder on your computer where your Databento files are saved (.dbn.zst, .dbn, .parquet, or .csv). The app checks how many files are inside so they are ready for backtesting.',
-    tip: 'Read-only link: disconnecting a folder only removes it from this app — your files on disk are never touched.',
-    actionLabel: 'Connect Data Folder',
-    modalKind: 'add-data',
-  },
-  {
-    id: 'bots',
-    num: '5',
-    name: 'Bots',
-    title: 'Section 5 — Bots (Run Strategies on Accounts)',
-    summary:
-      'Create a bot by linking one Strategy to one Account with a max contract limit. From here you can turn any bot On, Pause new trades, Stop it, or Disconnect it in one click.',
-    tip: 'Add at least 1 Account and 1 Strategy first, then create your bots here.',
-    actionLabel: 'Add Bot',
-    modalKind: 'add-bot',
-  },
-  {
-    id: 'audit',
-    num: '6',
-    name: 'Activity',
-    title: 'Section 6 — Activity History',
-    summary:
-      'A clear timeline of every action taken on your dashboard — accounts added or removed, bots started or paused, safety locks triggered, and data folders connected.',
-    tip: 'Use the filter buttons at the top of Activity to find specific events quickly.',
-    actionLabel: null,
-    modalKind: null,
-  },
-]
-
 function useUtcClock() {
   const [now, setNow] = useState(() => new Date())
   useEffect(() => {
@@ -160,14 +82,6 @@ function useUtcClock() {
 export default function App() {
   const [desk, setDesk] = useState<DeskState | null>(null)
   const [section, setSection] = useState<NavSection>('overview')
-  const [guideOpen, setGuideOpen] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('primus-quant-guide') !== 'hidden'
-    } catch {
-      return true
-    }
-  })
-  const [guideStep, setGuideStep] = useState(0)
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
       return localStorage.getItem('primus-quant-theme') === 'light' ? 'light' : 'dark'
@@ -380,71 +294,31 @@ export default function App() {
     return desk.events.filter((ev) => ev.category === auditFilter)
   }, [desk, auditFilter])
 
-  const navItems: Array<{
-    id: NavSection
-    num: string
-    label: string
-    badge?: string
-    icon: ReactNode
-  }> = [
-    { id: 'overview', num: '01', label: 'Overview', icon: <IconGrid /> },
-    {
-      id: 'accounts',
-      num: '02',
-      label: 'Accounts',
-      badge: summary ? String(summary.totalAccounts) : '0',
-      icon: <IconVault />,
-    },
-    {
-      id: 'strategies',
-      num: '03',
-      label: 'Strategies',
-      badge: summary ? String(summary.totalStrategies) : '0',
-      icon: <IconLayers />,
-    },
-    {
-      id: 'data',
-      num: '04',
-      label: 'Market Data',
-      badge: summary ? String(summary.connectedDataSources) : '0',
-      icon: <IconDatabase />,
-    },
-    {
-      id: 'bots',
-      num: '05',
-      label: 'Bots',
-      badge: summary ? `${summary.armedBots}/${summary.totalBots}` : '0/0',
-      icon: <IconCpu />,
-    },
-    {
-      id: 'audit',
-      num: '06',
-      label: 'Activity',
-      badge: desk ? String(desk.events.length) : '0',
-      icon: <IconTerminal />,
-    },
+  const navItems: Array<{ id: NavSection; label: string; icon: ReactNode }> = [
+    { id: 'overview', label: 'Overview', icon: <IconGrid /> },
+    { id: 'data', label: 'Market Data', icon: <IconDatabase /> },
+    { id: 'strategies', label: 'Strategies', icon: <IconLayers /> },
+    { id: 'accounts', label: 'Accounts', icon: <IconVault /> },
+    { id: 'bots', label: 'Bots', icon: <IconCpu /> },
+    { id: 'audit', label: 'Activity', icon: <IconTerminal /> },
   ]
+  const usableData = Boolean(desk?.dataSources.some((source) =>
+    source.schemaType !== 'definition' && ['header_verified', 'discovered'].includes(source.status)
+  ))
+  const nextStep = !usableData
+    ? { title: 'Add historical data', description: 'Pick a local download or paste the path to a data file.', label: 'Add Data', modal: { kind: 'add-data' } as const }
+    : !desk?.strategies.length
+      ? { title: 'Add a strategy', description: 'Save a strategy profile with its markets and settings.', label: 'Add Strategy', modal: { kind: 'add-strategy' } as const }
+      : !desk.accounts.length
+        ? { title: 'Add an account profile', description: 'Set the account size and risk limits for your bot.', label: 'Add Account', modal: { kind: 'add-account' } as const }
+        : !desk.bots.length
+          ? { title: 'Add a bot', description: 'Assign a strategy to an account and set its contract limit.', label: 'Add Bot', modal: { kind: 'add-bot' } as const }
+          : null
 
   function goToSection(next: NavSection) {
     setSection(next)
-    const idx = GUIDE_STEPS.findIndex((s) => s.id === next)
-    if (idx >= 0) setGuideStep(idx)
+    window.scrollTo(0, 0)
   }
-
-  function toggleGuide() {
-    setGuideOpen((prev) => {
-      const next = !prev
-      try {
-        localStorage.setItem('primus-quant-guide', next ? 'open' : 'hidden')
-      } catch {
-        // ignore
-      }
-      return next
-    })
-  }
-
-  const activeGuide = GUIDE_STEPS[guideStep] ?? GUIDE_STEPS[0]
-  const canDeployBot = Boolean(desk && desk.accounts.length > 0 && desk.strategies.length > 0)
 
   return (
     <div className="terminal-root">
@@ -453,10 +327,7 @@ export default function App() {
         <div className="command-left">
           <div className="brand-lockup">
             <span className="brand-badge">PQ</span>
-            <div className="brand-text">
-              <span className="brand-name">PRIMUS QUANT</span>
-              <span className="brand-sub">FUTURES BOT DASHBOARD</span>
-            </div>
+            <span className="brand-name">Primus Bot Desk</span>
           </div>
           <div className="divider-v" />
           <div className={`health-pill ${offline ? 'health-offline' : 'health-online'}`}>
@@ -479,7 +350,7 @@ export default function App() {
           <button
             type="button"
             className="theme-toggle"
-            title={`Switch to ${theme === 'dark' ? 'Editorial Paper Light' : 'Obsidian Dark'} theme`}
+            title={theme === 'dark' ? 'Use light theme' : 'Use dark theme'}
             aria-label="Toggle theme"
             onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
           >
@@ -492,74 +363,29 @@ export default function App() {
             onClick={promptGlobalEmergencyStop}
           >
             <IconShieldAlert size={14} />
-            <span>STOP ALL</span>
+            <span>Lock all accounts</span>
           </button>
         </div>
       </header>
 
       <div className="workspace-frame">
         {/* Left Navigation Rail */}
-        <aside className="nav-rail" aria-label="Desk navigation">
-          <nav className="nav-list">
+        <aside className="nav-rail">
+          <nav className="nav-list" aria-label="Desk navigation">
             {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
                 className={`nav-item${section === item.id ? ' nav-item-active' : ''}`}
+                aria-current={section === item.id ? 'page' : undefined}
                 onClick={() => goToSection(item.id)}
               >
-                <span className="nav-num mono">{item.num}</span>
                 <span className="nav-icon">{item.icon}</span>
                 <span className="nav-label">{item.label}</span>
-                {item.badge !== undefined && <span className="nav-badge mono">{item.badge}</span>}
               </button>
             ))}
           </nav>
 
-          <div className="rail-dock">
-            <div className="rail-dock-title">QUICK CONNECT</div>
-            <button
-              type="button"
-              className="btn btn-rail"
-              disabled={offline}
-              onClick={() => openModal({ kind: 'add-account' })}
-            >
-              <IconPlus size={13} />
-              <span>Add Account</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-rail"
-              disabled={offline}
-              onClick={() => openModal({ kind: 'add-strategy' })}
-            >
-              <IconPlus size={13} />
-              <span>Register Strategy</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-rail"
-              disabled={offline}
-              onClick={() => openModal({ kind: 'add-data' })}
-            >
-              <IconPlus size={13} />
-              <span>Connect Databento</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-rail"
-              disabled={offline || !desk || desk.accounts.length === 0 || desk.strategies.length === 0}
-              title={
-                !desk || desk.accounts.length === 0 || desk.strategies.length === 0
-                  ? 'Add at least 1 Account and 1 Strategy first'
-                  : 'Deploy a new bot'
-              }
-              onClick={() => openModal({ kind: 'add-bot' })}
-            >
-              <IconPlus size={13} />
-              <span>Register Bot</span>
-            </button>
-          </div>
         </aside>
 
         {/* Primary Workspace */}
@@ -578,447 +404,57 @@ export default function App() {
             </div>
           )}
 
-          {/* Top Section-by-Section Guide */}
-          <section className="guide-bar" aria-label="How to use this dashboard">
-            <div className="guide-bar-head">
-              <div className="guide-bar-title">
-                <span className="guide-pill">GUIDE</span>
-                <strong>How to Use This Dashboard</strong>
-                <span className="guide-hint">Step through each section from left to right.</span>
-              </div>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={toggleGuide}>
-                {guideOpen ? 'Hide Guide' : 'Show Guide'}
-              </button>
-            </div>
-            {guideOpen && (
-              <div className="guide-body">
-                <div className="guide-steps-nav" role="tablist" aria-label="Guide sections">
-                  {GUIDE_STEPS.map((g, i) => (
-                    <button
-                      key={g.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={i === guideStep}
-                      className={`guide-step-tab${i === guideStep ? ' guide-step-tab-active' : ''}`}
-                      onClick={() => {
-                        setGuideStep(i)
-                        setSection(g.id)
-                      }}
-                    >
-                      <span className="guide-step-idx">STEP {g.num}</span>
-                      <span className="guide-step-name">{g.name}</span>
-                    </button>
-                  ))}
-                </div>
-                <div className="guide-detail-card">
-                  <div className="guide-detail-copy">
-                    <h3>{activeGuide.title}</h3>
-                    <p>{activeGuide.summary}</p>
-                    <div className="guide-detail-tip">Tip: {activeGuide.tip}</div>
-                  </div>
-                  <div className="guide-detail-actions">
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={guideStep === 0}
-                      onClick={() => {
-                        const prev = guideStep - 1
-                        setGuideStep(prev)
-                        setSection(GUIDE_STEPS[prev].id)
-                      }}
-                    >
-                      ← Back
-                    </button>
-                    {activeGuide.actionLabel && activeGuide.modalKind && (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={activeGuide.modalKind === 'add-bot' && !canDeployBot}
-                        onClick={() => openModal({ kind: activeGuide.modalKind! })}
-                      >
-                        <IconPlus size={13} />
-                        <span>{activeGuide.actionLabel}</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      disabled={guideStep === GUIDE_STEPS.length - 1}
-                      onClick={() => {
-                        const next = guideStep + 1
-                        setGuideStep(next)
-                        setSection(GUIDE_STEPS[next].id)
-                      }}
-                    >
-                      Next →
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </section>
-
           {!desk ? (
-            <div className="loading-state mono">INITIALIZING QUANT TERMINAL…</div>
+            <p className="loading-state" role="status">{offline ? "Waiting for the desk to reconnect…" : "Loading desk…"}</p>
           ) : (
             <>
-              {/* 01 OVERVIEW */}
               {section === 'overview' && (
                 <div className="view-stack">
-                  <div className="view-header">
-                    <div>
-                      <div className="eyebrow mono">01 // DESK OVERVIEW</div>
-                      <h1>Portfolio &amp; Execution Command</h1>
-                    </div>
-                    <div className="header-actions">
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        onClick={() => openModal({ kind: 'add-data' })}
-                      >
-                        <IconDatabase size={14} />
-                        <span>Connect Databento</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => openModal({ kind: 'add-account' })}
-                      >
-                        <IconPlus size={14} />
-                        <span>Add Account</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* KPI Strip */}
-                  <section className="kpi-strip" aria-label="Desk summary metrics">
-                    <div className="kpi-card">
-                      <div className="kpi-label">LINKED ACCOUNTS</div>
-                      <div className="kpi-value mono">{desk.summary.totalAccounts}</div>
-                      <div className="kpi-meta mono">
-                        {desk.summary.propAccounts} PROP · {desk.summary.personalAccounts} PERSONAL
-                      </div>
-                    </div>
-                    <div className="kpi-card">
-                      <div className="kpi-label">BOT FLEET</div>
-                      <div className="kpi-value mono">{desk.summary.totalBots}</div>
-                      <div className="kpi-meta mono">
-                        <span className="tone-green">{desk.summary.armedBots} ARMED</span> ·{' '}
-                        <span className="tone-amber">{desk.summary.pausedBots} PAUSED</span> ·{' '}
-                        <span className="tone-red">{desk.summary.haltedBots} HALTED</span>
-                      </div>
-                    </div>
-                    <div className="kpi-card">
-                      <div className="kpi-label">DATABENTO ARCHIVES</div>
-                      <div className="kpi-value mono">{desk.summary.connectedDataSources}</div>
-                      <div className="kpi-meta mono">
-                        {desk.summary.totalDataFiles} FILES · {formatBytes(desk.summary.totalDataBytes)}
-                      </div>
-                    </div>
-                    <div className="kpi-card">
-                      <div className="kpi-label">RISK GATE STATUS</div>
-                      <div
-                        className={`kpi-value mono ${
-                          desk.summary.latchedKillSwitches > 0 ? 'tone-red' : 'tone-green'
-                        }`}
-                      >
-                        {desk.summary.latchedKillSwitches > 0
-                          ? `${desk.summary.latchedKillSwitches} LATCHED`
-                          : 'ARMED'}
-                      </div>
-                      <div className="kpi-meta mono">
-                        {desk.summary.totalStrategies} STRATEG{desk.summary.totalStrategies === 1 ? 'Y' : 'IES'} REGISTERED
-                      </div>
-                    </div>
-                  </section>
-
-                  {/* Clean Setup Launchpad when Desk is Fresh */}
-                  {desk.accounts.length === 0 &&
-                    desk.strategies.length === 0 &&
-                    desk.dataSources.length === 0 && (
-                      <section className="panel launchpad">
-                        <div className="panel-header">
-                          <div>
-                            <h2>Clean Slate — Ready for Your Real Infrastructure</h2>
-                            <p className="panel-sub">
-                              All demo prices and simulated accounts have been removed. Connect your accounts, strategies, and local Databento archives below.
-                            </p>
-                          </div>
-                        </div>
-                        <div className="launchpad-grid">
-                          <div className="launch-step">
-                            <span className="step-num mono">STEP 01</span>
-                            <h3>Add Prop &amp; Personal Accounts</h3>
-                            <p>
-                              Register Topstep, Apex, FundedNext, or Personal futures accounts with exact daily loss limits, trailing drawdown rules, and contract caps.
-                            </p>
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              onClick={() => openModal({ kind: 'add-account' })}
-                            >
-                              <IconPlus size={14} />
-                              <span>Add Account</span>
-                            </button>
-                          </div>
-                          <div className="launch-step">
-                            <span className="step-num mono">STEP 02</span>
-                            <h3>Connect Databento Data</h3>
-                            <p>
-                              Point to your local Databento folder (<code>.dbn.zst</code>, <code>.dbn</code>, <code>.parquet</code>) to verify files read-only for backtesting.
-                            </p>
-                            <button
-                              type="button"
-                              className="btn btn-secondary"
-                              onClick={() => openModal({ kind: 'add-data' })}
-                            >
-                              <IconDatabase size={14} />
-                              <span>Connect Dataset</span>
-                            </button>
-                          </div>
-                          <div className="launch-step">
-                            <span className="step-num mono">STEP 03</span>
-                            <h3>Register Strategies &amp; Bots</h3>
-                            <p>
-                              Define your futures strategies (NQ, MNQ, ES, GC, CL) and bind each bot instance to an account with strict risk guardrails.
-                            </p>
-                            <button
-                              type="button"
-                              className="btn btn-secondary"
-                              onClick={() => openModal({ kind: 'add-strategy' })}
-                            >
-                              <IconLayers size={14} />
-                              <span>Register Strategy</span>
-                            </button>
-                          </div>
-                        </div>
-                      </section>
-                    )}
-
-                  {/* Accounts Matrix */}
-                  <section className="panel">
-                    <div className="panel-header">
+                  <div className="view-header"><h1>Overview</h1></div>
+                  {nextStep && (
+                    <section className="panel next-step" aria-label="Next step">
                       <div>
-                        <h2>Accounts &amp; Risk Matrix</h2>
-                        <p className="panel-sub">
-                          Live balance &amp; P&amp;L display <code>—</code> until a real broker adapter is connected.
-                        </p>
+                        <h2>{nextStep.title}</h2>
+                        <p className="panel-sub">{nextStep.description}</p>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        onClick={() => setSection('accounts')}
-                      >
-                        Manage All ({desk.accounts.length})
-                      </button>
-                    </div>
-                    {desk.accounts.length === 0 ? (
-                      <div className="empty-row">
-                        <span>No accounts linked yet.</span>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => openModal({ kind: 'add-account' })}
-                        >
-                          <IconPlus size={13} />
-                          <span>Add Account</span>
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="table-wrap">
-                        <table className="data-table">
-                          <thead>
-                            <tr>
-                              <th>Account / Firm</th>
-                              <th>Type</th>
-                              <th className="num">Capital</th>
-                              <th className="num">Daily Loss Cap</th>
-                              <th className="num">Drawdown</th>
-                              <th className="num">Live P&amp;L</th>
-                              <th>Feed</th>
-                              <th>Kill Switch</th>
-                              <th className="right">Actions</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {desk.accounts.map((acc) => (
-                              <tr key={acc.id}>
-                                <td>
-                                  <div className="cell-primary">{acc.name}</div>
-                                  <div className="cell-sub mono">
-                                    {acc.firm} · {acc.id}
-                                  </div>
-                                </td>
-                                <td>
-                                  <span className={`tag tag-${acc.category}`}>
-                                    {CATEGORY_LABELS[acc.category]}
-                                  </span>
-                                </td>
-                                <td className="num mono">{formatUsd(acc.startingBalance, true)}</td>
-                                <td className="num mono">{formatUsd(acc.dailyLossLimit, true)}</td>
-                                <td className="num mono">
-                                  {acc.trailingDrawdownLimit
-                                    ? `${formatUsd(acc.trailingDrawdownLimit, true)} (${acc.drawdownMode.toUpperCase()})`
-                                    : '—'}
-                                </td>
-                                <td className="num mono muted">
-                                  {acc.dailyPnl !== null ? formatUsd(acc.dailyPnl) : '—'}
-                                </td>
-                                <td>
-                                  <span className="tag tag-muted">
-                                    {acc.connectionStatus === 'connected' ? 'CONNECTED' : 'AWAITING FEED'}
-                                  </span>
-                                </td>
-                                <td>
-                                  <span
-                                    className={`tag ${
-                                      acc.killSwitch === 'latched' ? 'tag-danger' : 'tag-ok'
-                                    }`}
-                                  >
-                                    {acc.killSwitch.toUpperCase()}
-                                  </span>
-                                </td>
-                                <td className="right">
-                                  <div className="row-actions">
-                                    {acc.killSwitch === 'armed' ? (
-                                      <button
-                                        type="button"
-                                        className="btn btn-xs btn-danger-outline"
-                                        disabled={busy}
-                                        onClick={() => runAction(() => api.latchKillSwitch(acc.id))}
-                                      >
-                                        Kill
-                                      </button>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        className="btn btn-xs btn-amber-outline"
-                                        disabled={busy}
-                                        onClick={() => runAction(() => api.resetKillSwitch(acc.id))}
-                                      >
-                                        Reset
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      className="btn btn-xs btn-ghost-danger"
-                                      disabled={busy}
-                                      onClick={() => promptDisconnectAccount(acc)}
-                                      title="Disconnect account"
-                                    >
-                                      <IconUnplug size={12} />
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </section>
-
-                  {/* Split: Active Bots & Recent Audit */}
-                  <div className="split-grid">
+                      <button type="button" className="btn btn-primary" disabled={busy || offline}
+                        onClick={() => openModal(nextStep.modal)}>{nextStep.label}</button>
+                    </section>
+                  )}
+                  <div className="split-grid overview-panels">
                     <section className="panel">
                       <div className="panel-header">
-                        <h2>Bot Fleet Status</h2>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => setSection('bots')}
-                        >
-                          Open Fleet ({desk.bots.length})
-                        </button>
+                        <h2>Bots</h2>
+                        <button type="button" className="btn btn-ghost btn-sm"
+                          onClick={() => goToSection('bots')}>View bots</button>
                       </div>
-                      {desk.bots.length === 0 ? (
-                        <div className="empty-row">
-                          <span>No bots deployed yet.</span>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            disabled={desk.accounts.length === 0 || desk.strategies.length === 0}
-                            onClick={() => openModal({ kind: 'add-bot' })}
-                          >
-                            <IconPlus size={13} />
-                            <span>Register Bot</span>
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="compact-list">
-                          {desk.bots.slice(0, 6).map((bot) => {
-                            const acc = accountById.get(bot.accountId)
-                            const strat = strategyById.get(bot.strategyId)
-                            return (
-                              <div key={bot.id} className="compact-item">
-                                <div>
-                                  <div className="compact-title">
-                                    <span className="mono tone-amber">{bot.code}</span>
-                                    <span>{bot.name}</span>
-                                  </div>
-                                  <div className="cell-sub mono">
-                                    {bot.symbol} · {strat?.code ?? '—'} · {acc?.name ?? '—'} · Max{' '}
-                                    {bot.maxContracts} ct
-                                  </div>
-                                </div>
-                                <div className="row-actions">
-                                  <span className={`tag tag-bot-${bot.status}`}>
-                                    {BOT_STATUS_LABELS[bot.status]}
-                                  </span>
-                                  {bot.status !== 'armed' ? (
-                                    <button
-                                      type="button"
-                                      className="btn btn-xs btn-ok-outline"
-                                      disabled={busy || acc?.killSwitch === 'latched' || bot.mode !== 'backtest_only'}
-                                      onClick={() => runAction(() => api.commandBot(bot.id, 'arm'))}
-                                    >
-                                      Arm
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      className="btn btn-xs btn-amber-outline"
-                                      disabled={busy}
-                                      onClick={() => runAction(() => api.commandBot(bot.id, 'pause'))}
-                                    >
-                                      Pause
-                                    </button>
-                                  )}
-                                </div>
+                      <p className="panel-sub">Local configurations. Broker execution is unavailable.</p>
+                      {desk.bots.length === 0 ? <p className="empty-row">No bots added yet.</p> : (
+                        <ul className="overview-list compact-list">
+                          {desk.bots.slice(0, 5).map((bot) => (
+                            <li className="compact-item" key={bot.id}>
+                              <div>
+                                <strong>{bot.name}</strong>
+                                <div className="cell-sub">{strategyById.get(bot.strategyId)?.name ?? 'Strategy unavailable'} · {accountById.get(bot.accountId)?.name ?? 'Account unavailable'}</div>
                               </div>
-                            )
-                          })}
-                        </div>
+                              <span className={`tag tag-bot-${bot.status}`}>{BOT_STATUS_LABELS[bot.status]}</span>
+                            </li>
+                          ))}
+                        </ul>
                       )}
                     </section>
-
                     <section className="panel">
                       <div className="panel-header">
-                        <h2>Recent Desk Audit</h2>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => setSection('audit')}
-                        >
-                          Full Ledger
-                        </button>
+                        <h2>Recent activity</h2>
+                        <button type="button" className="btn btn-ghost btn-sm"
+                          onClick={() => goToSection('audit')}>View activity</button>
                       </div>
-                      {desk.events.length === 0 ? (
-                        <div className="empty-row">
-                          <span>No audit events recorded yet. Actions appear here in UTC.</span>
-                        </div>
-                      ) : (
+                      {desk.events.length === 0 ? <p className="empty-row">Changes to your desk will appear here.</p> : (
                         <ul className="audit-mini-list">
-                          {desk.events.slice(0, 6).map((ev) => (
-                            <li key={ev.id} className="audit-mini-item">
-                              <div className="audit-mini-head">
-                                <span className={`tag tag-sev-${ev.severity.toLowerCase()}`}>
-                                  {ev.category}
-                                </span>
-                                <span className="mono muted">{formatUtcTime(ev.timestamp)}</span>
-                              </div>
-                              <div className="audit-mini-title">{ev.title}</div>
-                              <div className="audit-mini-detail">{ev.detail}</div>
+                          {desk.events.slice(0, 4).map((event) => (
+                            <li className="audit-mini-item" key={event.id}>
+                              <div className="audit-mini-title">{event.title}</div>
+                              <time className="mono muted" dateTime={event.timestamp}>{formatUtcTime(event.timestamp)}</time>
                             </li>
                           ))}
                         </ul>
@@ -1033,8 +469,7 @@ export default function App() {
                 <div className="view-stack">
                   <div className="view-header">
                     <div>
-                      <div className="eyebrow mono">02 // ACCOUNTS</div>
-                      <h1>Prop Firm &amp; Personal Accounts</h1>
+                      <h1>Accounts</h1>
                     </div>
                     <div className="header-actions">
                       <button
@@ -1081,14 +516,6 @@ export default function App() {
                       <p>
                         Register your prop firm evaluation, funded, or personal futures accounts to configure risk rules and assign bots.
                       </p>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => openModal({ kind: 'add-account' })}
-                      >
-                        <IconPlus size={14} />
-                        <span>Add Account</span>
-                      </button>
                     </section>
                   ) : (
                     <div className="entity-grid">
@@ -1206,8 +633,7 @@ export default function App() {
                 <div className="view-stack">
                   <div className="view-header">
                     <div>
-                      <div className="eyebrow mono">03 // BOT FLEET</div>
-                      <h1>Bot Orchestration &amp; Controls</h1>
+                      <h1>Bots</h1>
                     </div>
                     <div className="header-actions">
                       <button
@@ -1217,7 +643,7 @@ export default function App() {
                         onClick={() => openModal({ kind: 'add-bot' })}
                       >
                         <IconPlus size={14} />
-                        <span>Register Bot</span>
+                        <span>Add Bot</span>
                       </button>
                     </div>
                   </div>
@@ -1225,8 +651,7 @@ export default function App() {
                   {(desk.accounts.length === 0 || desk.strategies.length === 0) && (
                     <div className="alert-strip alert-info">
                       <span>
-                        To deploy a bot, register at least <strong>1 Account</strong> and{' '}
-                        <strong>1 Strategy</strong> first.
+                        A bot needs an account and a strategy.
                       </span>
                       <div className="row-actions">
                         {desk.accounts.length === 0 && (
@@ -1235,7 +660,7 @@ export default function App() {
                             className="btn btn-xs btn-primary"
                             onClick={() => openModal({ kind: 'add-account' })}
                           >
-                            + Account
+                            Add Account
                           </button>
                         )}
                         {desk.strategies.length === 0 && (
@@ -1244,52 +669,30 @@ export default function App() {
                             className="btn btn-xs btn-primary"
                             onClick={() => openModal({ kind: 'add-strategy' })}
                           >
-                            + Strategy
+                            Add Strategy
                           </button>
                         )}
                       </div>
                     </div>
                   )}
 
-                  {desk.accounts.length > 0 && (
-                    <div className="filter-bar">
-                      <button
-                        type="button"
-                        className={`filter-pill${botAccountFilter === 'all' ? ' filter-pill-active' : ''}`}
-                        onClick={() => setBotAccountFilter('all')}
-                      >
-                        All Accounts ({desk.bots.length})
-                      </button>
-                      {desk.accounts.map((acc) => (
-                        <button
-                          key={acc.id}
-                          type="button"
-                          className={`filter-pill${
-                            botAccountFilter === acc.id ? ' filter-pill-active' : ''
-                          }`}
-                          onClick={() => setBotAccountFilter(acc.id)}
-                        >
-                          {acc.name} ({botsByAccount.get(acc.id)?.length ?? 0})
-                        </button>
-                      ))}
+                  {desk.accounts.length > 1 && (
+                    <div className="field desk-filter">
+                      <label htmlFor="bot-account-filter">Filter by account</label>
+                      <select id="bot-account-filter" value={botAccountFilter}
+                        onChange={(event) => setBotAccountFilter(event.target.value)}>
+                        <option value="all">All accounts</option>
+                        {desk.accounts.map((account) => <option value={account.id} key={account.id}>{account.name}</option>)}
+                      </select>
                     </div>
                   )}
 
                   {filteredBots.length === 0 ? (
                     <section className="panel empty-panel">
-                      <h3>No bots deployed</h3>
+                      <h3>No bots in this view</h3>
                       <p>
-                        Bind a strategy to a prop or personal account with explicit contract and daily trade limits.
+                        Bots link a strategy to an account.
                       </p>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        disabled={desk.accounts.length === 0 || desk.strategies.length === 0}
-                        onClick={() => openModal({ kind: 'add-bot' })}
-                      >
-                        <IconPlus size={14} />
-                        <span>Register Bot</span>
-                      </button>
                     </section>
                   ) : (
                     <section className="panel">
@@ -1413,8 +816,7 @@ export default function App() {
                 <div className="view-stack">
                   <div className="view-header">
                     <div>
-                      <div className="eyebrow mono">04 // STRATEGIES</div>
-                      <h1>Strategy Registry</h1>
+                      <h1>Strategies</h1>
                     </div>
                     <div className="header-actions">
                       <button
@@ -1423,7 +825,7 @@ export default function App() {
                         onClick={() => openModal({ kind: 'add-strategy' })}
                       >
                         <IconPlus size={14} />
-                        <span>Register Strategy</span>
+                        <span>Add Strategy</span>
                       </button>
                     </div>
                   </div>
@@ -1434,14 +836,6 @@ export default function App() {
                       <p>
                         Register each futures strategy with its target instruments, timeframe, direction, and tunable parameters.
                       </p>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => openModal({ kind: 'add-strategy' })}
-                      >
-                        <IconPlus size={14} />
-                        <span>Register Strategy</span>
-                      </button>
                     </section>
                   ) : (
                     <div className="entity-grid">
@@ -1514,8 +908,7 @@ export default function App() {
                 <div className="view-stack">
                   <div className="view-header">
                     <div>
-                      <div className="eyebrow mono">05 // DATA &amp; BACKTEST</div>
-                      <h1>Databento Archives &amp; Backtest Staging</h1>
+                      <h1>Historical Data</h1>
                     </div>
                     <div className="header-actions">
                       <button
@@ -1524,7 +917,7 @@ export default function App() {
                         onClick={() => openModal({ kind: 'add-data' })}
                       >
                         <IconPlus size={14} />
-                        <span>Connect Databento Dataset</span>
+                        <span>Add Data</span>
                       </button>
                     </div>
                   </div>
@@ -1532,18 +925,10 @@ export default function App() {
                   {/* Connected Datasets */}
                   {desk.dataSources.length === 0 ? (
                     <section className="panel empty-panel">
-                      <h3>No Databento datasets connected</h3>
+                      <h3>No datasets added</h3>
                       <p>
                         Point to your local directory or file containing Databento futures data (<code>.dbn.zst</code>, <code>.dbn</code>, <code>.parquet</code>, <code>.csv</code>). Linking is read-only and you can disconnect anytime.
                       </p>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => openModal({ kind: 'add-data' })}
-                      >
-                        <IconDatabase size={14} />
-                        <span>Connect Databento Dataset</span>
-                      </button>
                     </section>
                   ) : (
                     <div className="entity-grid">
@@ -1568,7 +953,6 @@ export default function App() {
                                 <span className="tag tag-muted mono">{ds.schemaType}</span>
                               </div>
                               <h3 className="entity-title">{ds.name}</h3>
-                              <div className="path-pill mono">{ds.path}</div>
                               {ds.scanDetail && <p className="muted">{ds.scanDetail}</p>}
                             </div>
                             <div className="row-actions">
@@ -1594,97 +978,22 @@ export default function App() {
                             </div>
                           </div>
 
-                          <dl className="spec-grid">
-                            <div>
-                              <dt>DATA FILES</dt>
-                              <dd className="mono">{ds.fileCount.toLocaleString()}</dd>
-                            </div>
-                            <div>
-                              <dt>TOTAL SIZE</dt>
-                              <dd className="mono">{formatBytes(ds.totalBytes)}</dd>
-                            </div>
-                            <div>
-                              <dt>FORMATS DETECTED</dt>
-                              <dd className="mono">
-                                {ds.detectedFormats.length > 0 ? ds.detectedFormats.join(', ') : '—'}
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>LAST VERIFIED</dt>
-                              <dd className="mono">
-                                {ds.lastScannedAt ? formatUtcTime(ds.lastScannedAt) : '—'}
-                              </dd>
-                            </div>
-                          </dl>
-
-                          {ds.symbols.length > 0 && (
-                            <div className="chip-row">
-                              {ds.symbols.map((sym) => (
-                                <span key={sym} className="ticker-pill mono">
-                                  {sym}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-
-                          {ds.sampleFiles.length > 0 && (
-                            <div className="param-box">
-                              <div className="param-box-title">SAMPLE DETECTED FILES</div>
-                              <ul className="sample-files mono">
-                                {ds.sampleFiles.map((file) => (
-                                  <li key={file}>{file}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
+                          {ds.symbols.length > 0 && <p className="cell-sub">{ds.symbols.join(' · ')}</p>}
+                          <details className="desk-details">
+                            <summary>File details</summary>
+                            <p className="path-pill mono">{ds.path}</p>
+                            <p className="cell-sub">{ds.fileCount.toLocaleString()} files · {formatBytes(ds.totalBytes)}
+                              {ds.detectedFormats.length > 0 && ` · ${ds.detectedFormats.join(', ')}`}</p>
+                            {ds.lastScannedAt && <p className="cell-sub">Last scan {formatUtcTime(ds.lastScannedAt)}</p>}
+                            {ds.sampleFiles.length > 0 && <ul className="sample-files mono">
+                              {ds.sampleFiles.map((file) => <li key={file}>{file}</li>)}
+                            </ul>}
+                          </details>
                         </article>
                       ))}
                     </div>
                   )}
 
-                  {/* Backtest Readiness Panel */}
-                  <section className="panel">
-                    <div className="panel-header">
-                      <div>
-                        <h2>Backtest Engine Readiness</h2>
-                        <p className="panel-sub">
-                          These registries hold the inputs for future historical runs.
-                        </p>
-                      </div>
-                    </div>
-                    <div className="readiness-grid">
-                      <div className="readiness-item">
-                        <span className="kpi-label">1. DATABENTO DATASETS</span>
-                        <strong className="mono">
-                          {desk.summary.connectedDataSources} Discovered ({desk.summary.totalDataFiles}{' '}
-                          files)
-                        </strong>
-                        <span className="muted">
-                          {desk.summary.connectedDataSources > 0
-                            ? 'Validate aligned bars and instrument mappings before running a session.'
-                            : 'Connect your local Databento folder above.'}
-                        </span>
-                      </div>
-                      <div className="readiness-item">
-                        <span className="kpi-label">2. STRATEGIES</span>
-                        <strong className="mono">{desk.strategies.length} Registered</strong>
-                        <span className="muted">
-                          {desk.strategies.length > 0
-                            ? 'Ready to bind to Python strategy runner modules.'
-                            : 'Register at least one strategy in 04 Strategies.'}
-                        </span>
-                      </div>
-                      <div className="readiness-item">
-                        <span className="kpi-label">3. ACCOUNT RISK TEMPLATES</span>
-                        <strong className="mono">{desk.accounts.length} Profiles</strong>
-                        <span className="muted">
-                          {desk.accounts.length > 0
-                            ? 'Backtests will evaluate daily loss & trailing drawdown rules.'
-                            : 'Add a prop or personal account profile in 02 Accounts.'}
-                        </span>
-                      </div>
-                    </div>
-                  </section>
                 </div>
               )}
 
@@ -1693,8 +1002,7 @@ export default function App() {
                 <div className="view-stack">
                   <div className="view-header">
                     <div>
-                      <div className="eyebrow mono">06 // AUDIT LEDGER</div>
-                      <h1>Operator &amp; Risk Event Log</h1>
+                      <h1>Activity</h1>
                     </div>
                     <div className="header-actions">
                       <button
@@ -1818,6 +1126,7 @@ export default function App() {
 
       {modal?.kind === 'add-data' && (
         <AddDataSourceModal
+          sources={desk?.dataSources ?? []}
           busy={busy}
           error={modalError}
           onSubmit={(payload: DataSourceCreatePayload) =>

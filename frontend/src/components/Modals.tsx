@@ -1,4 +1,5 @@
 import { FormEvent, ReactNode, useEffect, useRef, useState } from 'react'
+import { api } from '../api'
 import { FIRM_PRESETS, FUTURES_PRESETS } from '../format'
 import type {
   Account,
@@ -8,7 +9,7 @@ import type {
   BotCreatePayload,
   BotMode,
   BrokerAdapter,
-  DataProvider,
+  DataSource,
   DataSourceCreatePayload,
   DrawdownMode,
   Strategy,
@@ -227,19 +228,6 @@ export function AddAccountModal({
             />
           </div>
           <div className="field">
-            <label htmlFor="acc-daily-loss">Daily Loss Limit (USD)</label>
-            <input
-              id="acc-daily-loss"
-              type="number"
-              min="1"
-              step="any"
-              placeholder="Optional"
-              className="mono"
-              value={dailyLossLimit}
-              onChange={(e) => setDailyLossLimit(e.target.value)}
-            />
-          </div>
-          <div className="field">
             <label htmlFor="acc-max-ct">Max Contracts</label>
             <input
               id="acc-max-ct"
@@ -254,72 +242,90 @@ export function AddAccountModal({
           </div>
         </div>
 
-        <div className="form-grid-3">
-          <div className="field">
-            <label htmlFor="acc-dd-limit">Trailing Drawdown (USD)</label>
-            <input
-              id="acc-dd-limit"
-              type="number"
-              min="1"
-              step="any"
-              placeholder="Optional"
-              className="mono"
-              value={trailingDrawdownLimit}
-              onChange={(e) => setTrailingDrawdownLimit(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="acc-dd-mode">Drawdown Mode</label>
-            <select
-              id="acc-dd-mode"
-              value={drawdownMode}
-              onChange={(e) => setDrawdownMode(e.target.value as DrawdownMode)}
-            >
-              <option value="eod">End-of-Day (EOD)</option>
-              <option value="intraday">Intraday Trailing</option>
-              <option value="none">Fixed / None</option>
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="acc-target">Profit Target (USD)</label>
-            <input
-              id="acc-target"
-              type="number"
-              min="1"
-              step="any"
-              placeholder="Optional"
-              className="mono"
-              value={profitTarget}
-              onChange={(e) => setProfitTarget(e.target.value)}
-            />
-          </div>
-        </div>
+        <details className="desk-details">
+          <summary>Optional risk rules and broker settings</summary>
+          <div className="optional-fields">
+            <div className="field">
+                <label htmlFor="acc-daily-loss">Daily Loss Limit (USD)</label>
+                <input
+                  id="acc-daily-loss"
+                  type="number"
+                  min="1"
+                  step="any"
+                  placeholder="Optional"
+                  className="mono"
+                  value={dailyLossLimit}
+                  onChange={(e) => setDailyLossLimit(e.target.value)}
+                />
+            </div>
+            <div className="form-grid-3">
+              <div className="field">
+                <label htmlFor="acc-dd-limit">Trailing Drawdown (USD)</label>
+                <input
+                  id="acc-dd-limit"
+                  type="number"
+                  min="1"
+                  step="any"
+                  placeholder="Optional"
+                  className="mono"
+                  value={trailingDrawdownLimit}
+                  onChange={(e) => setTrailingDrawdownLimit(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="acc-dd-mode">Drawdown Mode</label>
+                <select
+                  id="acc-dd-mode"
+                  value={drawdownMode}
+                  onChange={(e) => setDrawdownMode(e.target.value as DrawdownMode)}
+                >
+                  <option value="eod">End-of-Day (EOD)</option>
+                  <option value="intraday">Intraday Trailing</option>
+                  <option value="none">Fixed / None</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="acc-target">Profit Target (USD)</label>
+                <input
+                  id="acc-target"
+                  type="number"
+                  min="1"
+                  step="any"
+                  placeholder="Optional"
+                  className="mono"
+                  value={profitTarget}
+                  onChange={(e) => setProfitTarget(e.target.value)}
+                />
+              </div>
+            </div>
 
-        <div className="form-grid-2">
-          <div className="field">
-            <label htmlFor="acc-broker">Execution Adapter (Future Hookup)</label>
-            <select
-              id="acc-broker"
-              value={brokerAdapter}
-              onChange={(e) => setBrokerAdapter(e.target.value as BrokerAdapter)}
-            >
-              <option value="none">None (Backtest / Planning Only)</option>
-              <option value="tradovate">Tradovate (Disconnected)</option>
-              <option value="rithmic">Rithmic (Disconnected)</option>
-              <option value="projectx">ProjectX (Disconnected)</option>
-              <option value="ibkr">Interactive Brokers (Disconnected)</option>
-            </select>
+            <div className="form-grid-2">
+              <div className="field">
+                <label htmlFor="acc-broker">Execution Adapter (Future Hookup)</label>
+                <select
+                  id="acc-broker"
+                  value={brokerAdapter}
+                  onChange={(e) => setBrokerAdapter(e.target.value as BrokerAdapter)}
+                >
+                  <option value="none">None (Backtest / Planning Only)</option>
+                  <option value="tradovate">Tradovate (Disconnected)</option>
+                  <option value="rithmic">Rithmic (Disconnected)</option>
+                  <option value="projectx">ProjectX (Disconnected)</option>
+                  <option value="ibkr">Interactive Brokers (Disconnected)</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="acc-notes">Desk Notes</label>
+                <input
+                  id="acc-notes"
+                  placeholder="Optional rule notes or payout tier"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                />
+              </div>
+            </div>
           </div>
-          <div className="field">
-            <label htmlFor="acc-notes">Desk Notes</label>
-            <input
-              id="acc-notes"
-              placeholder="Optional rule notes or payout tier"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-            />
-          </div>
-        </div>
+        </details>
 
         <div className="modal-actions">
           <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>
@@ -401,7 +407,7 @@ export function AddStrategyModal({
   return (
     <ModalFrame
       title="Register Strategy"
-      subtitle="Define a futures strategy specification to assign to bots and run against your Databento datasets."
+      subtitle="Choose the markets and timeframe for this strategy."
       onClose={onClose}
     >
       <form className="desk-form" onSubmit={handleFormSubmit}>
@@ -490,27 +496,32 @@ export function AddStrategyModal({
           </div>
         </div>
 
-        <div className="field">
-          <label htmlFor="strat-params">Parameters (optional, key=value per line)</label>
-          <textarea
-            id="strat-params"
-            rows={3}
-            className="mono"
-            placeholder={'stopPoints=8\ntargetPoints=16\nsession=NY_OPEN'}
-            value={paramsText}
-            onChange={(e) => setParamsText(e.target.value)}
-          />
-        </div>
+        <details className="desk-details">
+          <summary>Optional parameters and notes</summary>
+          <div className="optional-fields">
+            <div className="field">
+              <label htmlFor="strat-params">Parameters (optional, key=value per line)</label>
+              <textarea
+                id="strat-params"
+                rows={3}
+                className="mono"
+                placeholder={'stopPoints=8\ntargetPoints=16\nsession=NY_OPEN'}
+                value={paramsText}
+                onChange={(e) => setParamsText(e.target.value)}
+              />
+            </div>
 
-        <div className="field">
-          <label htmlFor="strat-desc">Thesis / Execution Notes</label>
-          <input
-            id="strat-desc"
-            placeholder="Entry rules, confirmation filter, session window"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-        </div>
+            <div className="field">
+              <label htmlFor="strat-desc">Thesis / Execution Notes</label>
+              <input
+                id="strat-desc"
+                placeholder="Entry rules, confirmation filter, session window"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </div>
+          </div>
+        </details>
 
         <div className="modal-actions">
           <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>
@@ -662,18 +673,6 @@ export function AddBotModal({
               onChange={(e) => setMaxContracts(e.target.value)}
             />
           </div>
-          <div className="field">
-            <label htmlFor="bot-trades">Max Daily Trades</label>
-            <input
-              id="bot-trades"
-              type="number"
-              min="1"
-              placeholder="Optional"
-              className="mono"
-              value={maxDailyTrades}
-              onChange={(e) => setMaxDailyTrades(e.target.value)}
-            />
-          </div>
         </div>
 
         {selectedStrategy && selectedStrategy.instruments.length > 0 && (
@@ -691,14 +690,31 @@ export function AddBotModal({
           </div>
         )}
 
-        <div className="field">
-          <label htmlFor="bot-mode">Execution Mode</label>
-          <select id="bot-mode" value={mode} onChange={(e) => setMode(e.target.value as BotMode)}>
-            <option value="backtest_only">Backtest Only (Historical Databento)</option>
-            <option value="paper">Paper Execution (Requires Broker Adapter)</option>
-            <option value="live">Live Execution (Requires Broker Adapter)</option>
-          </select>
-        </div>
+        <details className="desk-details">
+          <summary>Optional trade limit and execution mode</summary>
+          <div className="optional-fields">
+              <div className="field">
+                <label htmlFor="bot-trades">Max Daily Trades</label>
+                <input
+                  id="bot-trades"
+                  type="number"
+                  min="1"
+                  placeholder="Optional"
+                  className="mono"
+                  value={maxDailyTrades}
+                  onChange={(e) => setMaxDailyTrades(e.target.value)}
+                />
+              </div>
+            <div className="field">
+              <label htmlFor="bot-mode">Execution Mode</label>
+              <select id="bot-mode" value={mode} onChange={(e) => setMode(e.target.value as BotMode)}>
+                <option value="backtest_only">Backtest only</option>
+                <option value="paper">Paper execution (runner unavailable)</option>
+                <option value="live">Live execution (runner unavailable)</option>
+              </select>
+            </div>
+          </div>
+        </details>
 
         <div className="modal-actions">
           <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>
@@ -713,159 +729,88 @@ export function AddBotModal({
   )
 }
 
-export function AddDataSourceModal({
-  busy,
-  error,
-  onSubmit,
-  onClose,
-}: {
+export function AddDataSourceModal({ sources, busy, error, onSubmit, onClose }: {
+  sources: DataSource[]
   busy: boolean
   error: string
   onSubmit: (payload: DataSourceCreatePayload) => Promise<void>
   onClose: () => void
 }) {
-  const [name, setName] = useState('')
-  const [provider, setProvider] = useState<DataProvider>('databento')
+  const [discovery, setDiscovery] = useState<{ roots: string[]; downloads: DataSourceCreatePayload[] }>()
+  const [discoveryFailed, setDiscoveryFailed] = useState(false)
+  const [pending, setPending] = useState('')
   const [path, setPath] = useState('')
-  const [schemaType, setSchemaType] = useState('ohlcv-1m')
-  const [symbols, setSymbols] = useState<string[]>(['NQ', 'ES'])
-  const [customSymbol, setCustomSymbol] = useState('')
 
-  function toggleSymbol(sym: string) {
-    setSymbols((prev) => (prev.includes(sym) ? prev.filter((item) => item !== sym) : [...prev, sym]))
-  }
+  useEffect(() => {
+    const controller = new AbortController()
+    void api.discoverDataSources(controller.signal)
+      .then((result) => { if (!controller.signal.aborted) setDiscovery(result) })
+      .catch(() => { if (!controller.signal.aborted) setDiscoveryFailed(true) })
+    return () => controller.abort()
+  }, [])
 
-  function addCustomSymbol() {
-    const cleaned = customSymbol.trim().toUpperCase()
-    if (cleaned && !symbols.includes(cleaned)) {
-      setSymbols((prev) => [...prev, cleaned])
+  async function add(payload: DataSourceCreatePayload) {
+    setPending(payload.path)
+    try {
+      await onSubmit(payload)
+    } finally {
+      setPending('')
     }
-    setCustomSymbol('')
   }
 
-  function handleFormSubmit(event: FormEvent) {
+  function addPath(event: FormEvent) {
     event.preventDefault()
-    if (!name.trim() || !path.trim()) return
-    void onSubmit({
-      name: name.trim(),
-      provider,
-      path: path.trim(),
-      symbols,
-      schemaType,
-    })
+    const localPath = path.trim()
+    if (!localPath) return
+    const leaf = localPath.split(/[/\\]/).filter(Boolean).pop() || localPath
+    const extension = leaf.toLowerCase()
+    const provider = extension.endsWith('.csv') ? 'local_csv'
+      : extension.endsWith('.parquet') ? 'local_parquet' : 'databento'
+    void add({ path: localPath, name: leaf.slice(0, 100), provider, schemaType: 'auto', symbols: [] })
   }
 
   return (
-    <ModalFrame
-      title="Connect Databento Dataset"
-      subtitle="Link a local folder or file containing your Databento archives (.dbn, .dbn.zst, .parquet, .csv). Read-only verification — files on disk are never modified."
-      onClose={onClose}
-    >
-      <form className="desk-form" onSubmit={handleFormSubmit}>
+    <ModalFrame title="Add historical data" subtitle="Choose a download from your Mac, or paste a path to another dataset." onClose={onClose}>
+      <div className="desk-form">
         {error && <div className="form-error" role="alert">{error}</div>}
-
-        <div className="form-grid-2">
-          <div className="field">
-            <label htmlFor="ds-name">Dataset Label</label>
-            <input
-              id="ds-name"
-              required
-              data-initial-focus
-              placeholder="e.g. CME GLBX NQ/ES 1m Archive"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-            />
+        <section aria-labelledby="local-downloads">
+          <h3 id="local-downloads">Found on this Mac</h3>
+          {!discovery && !discoveryFailed && <p className="muted" role="status">Looking for local downloads…</p>}
+          {discoveryFailed && <p className="muted" role="status">Couldn’t list downloads. You can still paste a path below.</p>}
+          {discovery?.downloads.length === 0 && <p className="muted">No Databento downloads found in your data folders.</p>}
+          <ul className="dataset-picker">
+            {discovery?.downloads.map((download) => {
+              const added = sources.some((source) => source.path === download.path && source.schemaType === download.schemaType)
+              const folder = download.path.split(/[/\\]/).pop()
+              return (
+                <li key={download.path}>
+                  <div>
+                    <strong>{download.name}</strong>
+                    <div className="field-hint" title={download.path}>{folder}</div>
+                  </div>
+                  {added ? <span className="tag tag-ok">Added</span>
+                    : <button type="button" className="btn btn-primary" disabled={busy}
+                        aria-label={`Add ${download.name}`} onClick={() => void add(download)}>
+                        {pending === download.path ? 'Checking…' : 'Add'}
+                      </button>}
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+        <form className="field" onSubmit={addPath}>
+          <label htmlFor="ds-path">Add another file or folder</label>
+          <div className="inline-input-row">
+            <input id="ds-path" value={path} required maxLength={500} disabled={busy}
+              placeholder="Paste a local path" onChange={(event) => setPath(event.target.value)} />
+            <button type="submit" className="btn btn-ghost" disabled={busy || !path.trim()}>
+              {pending && pending === path.trim() ? 'Checking…' : 'Add path'}
+            </button>
           </div>
-          <div className="field">
-            <label htmlFor="ds-provider">Format / Source</label>
-            <select
-              id="ds-provider"
-              value={provider}
-              onChange={(e) => setProvider(e.target.value as DataProvider)}
-            >
-              <option value="databento">Databento (.dbn / .dbn.zst / .parquet)</option>
-              <option value="local_parquet">Local Parquet</option>
-              <option value="local_csv">Local CSV</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="field">
-          <label htmlFor="ds-path">Local Folder or File Path</label>
-          <input
-            id="ds-path"
-            required
-            className="mono"
-            placeholder="e.g. ~/Documents/databento/glbx-mdp3"
-            value={path}
-            onChange={(e) => setPath(e.target.value)}
-          />
-          <span className="field-hint">
-            Absolute path or `~/` home path on this machine. The backend scans and verifies files immediately.
-          </span>
-        </div>
-
-        <div className="form-grid-2">
-          <div className="field">
-            <label htmlFor="ds-schema">Databento Schema</label>
-            <select id="ds-schema" value={schemaType} onChange={(e) => setSchemaType(e.target.value)}>
-              <option value="ohlcv-1m">ohlcv-1m (1-Minute Bars)</option>
-              <option value="ohlcv-1s">ohlcv-1s (1-Second Bars)</option>
-              <option value="ohlcv-1h">ohlcv-1h (1-Hour Bars)</option>
-              <option value="trades">trades (Tick Trades)</option>
-              <option value="mbp-1">mbp-1 (Top of Book)</option>
-              <option value="mbo">mbo (Market by Order)</option>
-              <option value="definition">Instrument definitions</option>
-              <option value="custom">Custom</option>
-            </select>
-          </div>
-          <div className="field">
-            <label>Add Custom Symbol</label>
-            <div className="inline-input-row">
-              <input
-                className="mono"
-                placeholder="e.g. ZN"
-                value={customSymbol}
-                onChange={(e) => setCustomSymbol(e.target.value.toUpperCase())}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    addCustomSymbol()
-                  }
-                }}
-              />
-              <button type="button" className="btn btn-ghost" onClick={addCustomSymbol}>
-                Add
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div className="field">
-          <label>Included Instruments</label>
-          <div className="chip-row">
-            {FUTURES_PRESETS.map((sym) => (
-              <button
-                key={sym}
-                type="button"
-                className={`mini-chip mono${symbols.includes(sym) ? ' mini-chip-active' : ''}`}
-                onClick={() => toggleSymbol(sym)}
-              >
-                {sym}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="modal-actions">
-          <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={busy}>
-            {busy ? 'Scanning…' : 'Connect & Verify Path'}
-          </button>
-        </div>
-      </form>
+          <p className="field-hint">DBN, CSV, or Parquet inside your configured data folders.</p>
+          {discovery?.roots.map((root) => <code key={root} className="field-hint dataset-root">{root}</code>)}
+        </form>
+      </div>
     </ModalFrame>
   )
 }

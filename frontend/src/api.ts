@@ -106,8 +106,11 @@ export const api = {
   deleteBot: (botId: string) =>
     request<DeskState>(`/api/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
 
+  discoverDataSources: (signal: AbortSignal) =>
+    request<{ roots: string[]; downloads: DataSourceCreatePayload[] }>('/api/data-sources/discover', { signal }),
+
   createDataSource: (payload: DataSourceCreatePayload) =>
-    request<DeskState>('/api/data-sources', { method: 'POST', body: JSON.stringify(payload) }),
+    request<DeskState>('/api/data-sources?check=true', { method: 'POST', body: JSON.stringify(payload) }),
 
   rescanDataSource: (sourceId: string) =>
     request<DeskState>(`/api/data-sources/${encodeURIComponent(sourceId)}/rescan`, {

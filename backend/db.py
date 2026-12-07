@@ -749,19 +749,28 @@ class DeskStore:
 
     # --- Data Sources ---
 
-    def create_data_source(self, payload: DataSourceCreate) -> DataSource:
+    def create_data_source(self, payload: DataSourceCreate, check: bool = False) -> DataSource:
         source_id = make_id("data")
         scan = self._scan(payload.path, payload.provider, payload.schemaType, payload.symbols)
+        if check and scan.status not in ("header_verified", "discovered"):
+            raise DomainError(422, "dataset_unusable", scan.detail)
+        symbols = payload.symbols or sorted(scan.symbols)
+        schema = scan.schema or payload.schemaType
         now = utc_now()
         with self._conn() as conn:
+            if check:
+                existing = conn.execute("SELECT * FROM data_sources WHERE path = ? AND schema_type = ?",
+                                        (str(scan.path), schema)).fetchone()
+                if existing is not None:
+                    raise DomainError(409, "dataset_exists", "This dataset is already on your desk. Use Rescan on its card.")
             conn.execute(
                 """INSERT INTO data_sources (
                     id, name, provider, path, symbols_json, schema_type, status,
                     file_count, total_bytes, detected_formats_json, sample_files_json,
                     scan_detail, last_scanned_at, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (source_id, payload.name, payload.provider, str(scan.path), json.dumps(payload.symbols),
-                 payload.schemaType, scan.status, scan.files, scan.size, json.dumps(sorted(scan.formats)),
+                (source_id, payload.name, payload.provider, str(scan.path), json.dumps(symbols),
+                 schema, scan.status, scan.files, scan.size, json.dumps(sorted(scan.formats)),
                  json.dumps(scan.samples), scan.detail, now, now, now),
             )
             self._log(conn, "INFO", "DATA", f"Dataset linked: {payload.name}", scan.detail, entity_id=source_id)
