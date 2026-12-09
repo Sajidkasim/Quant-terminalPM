@@ -211,14 +211,17 @@ export type OpeningSettings = {
   postExitMinutes: number
   sizingMode: SizingMode
   accountSizeUsd: number
+  buyingPowerUsd: number | null
   riskPercent: number
   shares: number
   feeCentsPerOrder: number
   slippageCentsPerSharePerSide: number
 }
 
+export type BacktestEngineId = 'primus-python' | 'lumibot' | 'lean'
+
 export type HistoricalRunRequest = {
-  engine: 'primus-python'
+  engine: BacktestEngineId
   strategy: string
   datasetId: string
   months: string[]
@@ -244,6 +247,7 @@ export type StrategyCatalogEntry = {
 }
 
 export type BacktestOptions = {
+  engines: { id: BacktestEngineId; name: string; available: boolean; detail: string }[]
   settings: OpeningSettings
   datasets: { id: string; label: string; months: { month: string; coverage: 'in-range' | 'partial' | 'outside-range' }[] }[]
   strategies: StrategyCatalogEntry[]

@@ -459,7 +459,9 @@ class FastApiRouteTests(unittest.TestCase):
         self.addCleanup(BACKTEST_JOBS.clear_drafts)
 
         # Options expose isolated strategy catalog and blueprint endpoint works
-        status, opts = asyncio.run(call_asgi("GET", "/api/backtests/options"))
+        from unittest.mock import patch
+        with patch("backend.backtest_jobs.lean_available", return_value=False):
+            status, opts = asyncio.run(call_asgi("GET", "/api/backtests/options"))
         self.assertEqual(status, 200)
         ids = {item["id"]: item for item in opts["strategies"]}
         self.assertIn("qqq-opening-structure-shift-v1", ids)
@@ -477,6 +479,19 @@ class FastApiRouteTests(unittest.TestCase):
         }))
         self.assertEqual(status, 422)
         self.assertEqual(bad["code"], "unknown_strategy")
+
+        self.assertEqual(
+            {engine["id"]: engine["available"] for engine in opts["engines"]},
+            {"primus-python": True, "lumibot": False, "lean": False},
+        )
+        for engine in ("lumibot", "lean"):
+            with self.subTest(engine=engine):
+                with patch("backend.backtest_jobs.lean_available", return_value=False):
+                    status, unavailable = asyncio.run(call_asgi("POST", "/api/backtests/jobs", {
+                        "engine": engine, "datasetId": "a" * 64, "months": ["2025-01"],
+                    }))
+                self.assertEqual(status, 422)
+                self.assertEqual(unavailable["code"], "backtest_engine_unavailable")
 
         # Seed two draft runs sharing a batch -> SQLite remains empty until explicit Save
         req = HistoricalRunRequest(datasetId="a" * 64, months=["2025-01", "2025-02"])

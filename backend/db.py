@@ -873,10 +873,13 @@ class DeskStore:
         if summary.settingsLabel is not None:
             return summary
         try:
-            params = json.loads(run_json).get("strategy", {}).get("parameters", {})
+            raw = json.loads(run_json)
+            params = raw.get("strategy", {}).get("parameters", {})
+            engine = (raw.get("historical") or {}).get("request", {}).get("engine")
         except (ValueError, AttributeError):
             params = {}
-        label = summarize_run_settings(params) if isinstance(params, dict) else None
+            engine = None
+        label = summarize_run_settings(params, engine=engine if isinstance(engine, str) else None) if isinstance(params, dict) else None
         return summary.model_copy(update={"settingsLabel": label}) if label else summary
 
     def list_backtests(self) -> list[RunSummary]:

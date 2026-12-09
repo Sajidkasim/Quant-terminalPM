@@ -1,6 +1,7 @@
 """Replay the QQQ opening reversal with a five-second trigger."""
 
 import argparse
+from os import stat_result
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -8,7 +9,7 @@ from decimal import Decimal, ROUND_FLOOR
 from pathlib import Path
 
 from databento_dbn import Metadata
-from typing import Callable, Iterator, Literal, Optional
+from typing import Callable, Iterator, Literal, Optional, Union
 
 from .backtests import (
     BacktestCreate, BacktestSession, ClosedTrade, ExitKind, HistoricalRunRequest, HistoricalRunSnapshot,
@@ -52,6 +53,14 @@ class Exit:
     price: int
     kind: ExitKind
     reason: str
+
+
+@dataclass(frozen=True)
+class PlannedTrade:
+    entry: Entry
+    shares: int
+    sizing_note: str
+    candles: dict[int, Bar]
 
 
 def aggregate(seconds: dict[int, Bar], interval: int) -> dict[int, Bar]:
@@ -211,17 +220,17 @@ def find_exit(seconds: dict[int, Bar], entry: Entry, settings: OpeningSettings =
     return Exit(outcome.second, outcome.price, outcome.kind, outcome.reason)
 
 
-def evaluate(day: date, seconds: dict[int, Bar],
-             settings: OpeningSettings = DEFAULT_SETTINGS) -> tuple[Optional[ClosedTrade], BacktestSession]:
+def plan_session(day: date, seconds: dict[int, Bar],
+                 settings: OpeningSettings) -> Union[PlannedTrade, BacktestSession]:
     minutes = aggregate(seconds, 60)
     stop_offset = opening_offset(settings.stopReference)
     cutoff = opening_offset(settings.timedExit)
     if any(offset not in minutes for offset in range(0, cutoff, 60)) or cutoff not in seconds:
-        return None, BacktestSession(date=day.isoformat(), outcome="unavailable",
+        return BacktestSession(date=day.isoformat(), outcome="unavailable",
                                      reason=f"Missing a required minute candle or the {settings.timedExit}:00 exit bar.")
     move = minutes[SIGNAL_START - 60].close - minutes[0].open
     if not move:
-        return None, BacktestSession(date=day.isoformat(), outcome="skipped", reason="Opening move was flat.")
+        return BacktestSession(date=day.isoformat(), outcome="skipped", reason="Opening move was flat.")
     or_high = max(minutes[m].high for m in range(0, SIGNAL_START, 60))
     or_low = min(minutes[m].low for m in range(0, SIGNAL_START, 60))
     or_range = or_high - or_low
@@ -230,7 +239,7 @@ def evaluate(day: date, seconds: dict[int, Bar],
         ratio = Decimal(abs(move)) / Decimal(or_range)
         if ratio > Decimal(str(settings.maxMoveToRange)):
             max_pct = round(settings.maxMoveToRange * 1000) / 10
-            return None, BacktestSession(
+            return BacktestSession(
                 date=day.isoformat(), outcome="skipped",
                 reason=f"Trend-drive open skipped (10-min move was {float(ratio) * 100:.0f}% of range, max {max_pct:g}%).",
             )
@@ -238,9 +247,9 @@ def evaluate(day: date, seconds: dict[int, Bar],
     side = -1 if move > 0 else 1
     or_target = compute_range_target(or_low, or_high, side, settings.targetRangePercent)
     if settings.direction == "long_only" and side < 0:
-        return None, BacktestSession(date=day.isoformat(), outcome="skipped", reason="Short fade skipped (direction is long only).")
+        return BacktestSession(date=day.isoformat(), outcome="skipped", reason="Short fade skipped (direction is long only).")
     if settings.direction == "short_only" and side > 0:
-        return None, BacktestSession(date=day.isoformat(), outcome="skipped", reason="Long fade skipped (direction is short only).")
+        return BacktestSession(date=day.isoformat(), outcome="skipped", reason="Long fade skipped (direction is short only).")
 
     interval = settings.triggerSeconds
     candles = aggregate(seconds, interval)
@@ -250,7 +259,7 @@ def evaluate(day: date, seconds: dict[int, Bar],
         opening_open=minutes[0].open, or_midpoint=or_target, or_range=or_range,
     )
     if entry is None:
-        return None, BacktestSession(date=day.isoformat(), outcome="skipped", reason=skip)
+        return BacktestSession(date=day.isoformat(), outcome="skipped", reason=skip)
 
     risk_per_share = (entry.price - entry.stop) * side
     if settings.sizingMode == "risk_percent":
@@ -259,7 +268,7 @@ def evaluate(day: date, seconds: dict[int, Bar],
         )
         trade_shares = int((risk_budget_cents * CENT_SCALE / Decimal(risk_per_share)).to_integral_value(rounding=ROUND_FLOOR))
         if trade_shares < 1:
-            return None, BacktestSession(
+            return BacktestSession(
                 date=day.isoformat(),
                 outcome="skipped",
                 reason=f"Stop risk (${risk_per_share / PRICE_SCALE:.2f}/sh) exceeded the ${float(risk_budget_cents) / 100:,.2f} risk budget.",
@@ -267,7 +276,36 @@ def evaluate(day: date, seconds: dict[int, Bar],
     else:
         trade_shares = settings.shares
 
-    close = find_exit(seconds, entry, settings)
+    sizing_note = ""
+    if settings.buyingPowerUsd is not None:
+        affordable_shares = settings.buyingPowerUsd * PRICE_SCALE // entry.price
+        if affordable_shares == 0:
+            return BacktestSession(
+                date=day.isoformat(), outcome="skipped",
+                reason=f"Buying power (${settings.buyingPowerUsd:,}) could not cover one QQQ share.",
+            )
+        if affordable_shares < trade_shares:
+            sizing_note = f" Buying power capped the position from {trade_shares:,} to {affordable_shares:,} shares."
+            trade_shares = affordable_shares
+
+    return PlannedTrade(entry, trade_shares, sizing_note, candles)
+
+
+def evaluate(day: date, seconds: dict[int, Bar],
+             settings: OpeningSettings = DEFAULT_SETTINGS) -> tuple[Optional[ClosedTrade], BacktestSession]:
+    planned = plan_session(day, seconds, settings)
+    if isinstance(planned, BacktestSession):
+        return None, planned
+    close = find_exit(seconds, planned.entry, settings)
+    return record_trade(day, planned, close, settings)
+
+
+def record_trade(day: date, planned: PlannedTrade,
+                 close: Exit, settings: OpeningSettings) -> tuple[ClosedTrade, BacktestSession]:
+    entry = planned.entry
+    trade_shares = planned.shares
+    side = entry.side
+    interval = settings.triggerSeconds
     opened_at = epoch(day, OPEN_MINUTE)
     entry_bucket = entry.second - entry.second % interval
     exit_bucket = close.second - close.second % interval
@@ -275,7 +313,7 @@ def evaluate(day: date, seconds: dict[int, Bar],
     direction = "Long" if side > 0 else "Short"
     relation = "above" if side > 0 else "below"
     reason = (f"{direction}: {interval}-second candle closed {relation} the confirmed swing at "
-              f"${entry.reference / PRICE_SCALE:.2f}. {close.reason}")
+              f"${entry.reference / PRICE_SCALE:.2f}. {close.reason}{planned.sizing_note}")
     gross = round(Decimal((close.price - entry.price) * side * trade_shares) / CENT_SCALE)
     cost = 2 * (settings.feeCentsPerOrder + settings.slippageCentsPerSharePerSide * trade_shares)
     trade = ClosedTrade(
@@ -290,7 +328,7 @@ def evaluate(day: date, seconds: dict[int, Bar],
             shares=trade_shares,
             bars=[ReplayBar(time=opened_at + offset, open=bar.open / PRICE_SCALE, high=bar.high / PRICE_SCALE,
                             low=bar.low / PRICE_SCALE, close=bar.close / PRICE_SCALE)
-                  for offset, bar in candles.items() if offset <= replay_end_bucket],
+                  for offset, bar in planned.candles.items() if offset <= replay_end_bucket],
         ),
     )
     return trade, BacktestSession(date=day.isoformat(), outcome="traded", reason=reason)
@@ -391,6 +429,12 @@ def build_month(path: Path, month: str, settings: OpeningSettings, trades: list[
         if settings.sizingMode == "risk_percent"
         else f"{settings.shares} fixed QQQ share(s) per trade."
     )
+    if settings.buyingPowerUsd is not None:
+        sizing_note += (
+            f" Maximum opening position value: ${settings.buyingPowerUsd:,} on either side. "
+            "Share count is capped at buying power divided by the modeled entry price, rounded down. "
+            "Costs and gaps are modeled separately."
+        )
     post_note = (
         f" Replay retains up to {settings.postExitMinutes} extra minute(s) of real post-exit candles for context."
         if settings.postExitMinutes > 0
@@ -448,6 +492,10 @@ def execute_months(path: Path, months: list[str], settings: OpeningSettings,
             for month in months]
 
 
+def archive_fingerprint(info: stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def run_request(path: Path, request: HistoricalRunRequest, batch_id: str,
                 progress: Callable[[int, int], None]) -> list[BacktestCreate]:
     before = path.stat()
@@ -457,10 +505,7 @@ def run_request(path: Path, request: HistoricalRunRequest, batch_id: str,
         for month in request.months
     }
     results = execute_months(path, request.months, request.settings, progress, snapshots)
-    after = path.stat()
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
-    ):
+    if archive_fingerprint(before) != archive_fingerprint(path.stat()):
         raise ValueError("The dataset changed during replay. Run it again after the archive is stable.")
     return results
 

@@ -428,6 +428,22 @@ class StructureShiftTests(unittest.TestCase):
         self.assertIn(600, bar_offsets)
         self.assertNotIn(660, bar_offsets)
 
+        capped_settings = OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint", timedExit="09:45",
+            sizingMode="risk_percent", buyingPowerUsd=100, slippageCentsPerSharePerSide=1,
+        )
+        for settings in (capped_settings, capped_settings.model_copy(update={"sizingMode": "fixed_shares", "shares": 100})):
+            with self.subTest(sizing_mode=settings.sizingMode):
+                capped, session = evaluate(day, seconds, settings)
+                self.assertEqual(session.outcome, "traded")
+                self.assertEqual(capped.replay.shares, 76)
+                self.assertEqual(capped.netPnlCents, 1368)
+                self.assertIn("Buying power capped", capped.reason)
+
+        _, no_buying_power = evaluate(day, seconds, capped_settings.model_copy(update={"buyingPowerUsd": 1}))
+        self.assertEqual(no_buying_power.outcome, "skipped")
+        self.assertIn("could not cover one QQQ share", no_buying_power.reason)
+
         # Tiny budget where floor(risk / stop) == 0 -> cleanly skipped
         _, too_wide = evaluate(day, seconds, OpeningSettings(
             stopMode="morning_extreme", targetMode="or_midpoint", timedExit="09:45",
@@ -436,10 +452,120 @@ class StructureShiftTests(unittest.TestCase):
         self.assertEqual(too_wide.outcome, "skipped")
         self.assertIn("risk budget", too_wide.reason)
 
-        # Summary label describes $500 risk (1% of $50k)
+        # Summary label describes $500 risk (1% of $50k), optional BP cap, and LEAN engine badge
         label = summarize_run_settings({
             "stopMode": "morning_extreme", "targetMode": "or_midpoint",
             "sizingMode": "risk_percent", "accountSizeUsd": 50_000, "riskPercent": 1.0,
             "slippageCentsPerSharePerSide": 1,
         })
         self.assertIn("$500 risk (1% of $50k)", label)
+        self.assertNotIn("BP ", label)
+
+        capped_lean_label = summarize_run_settings({
+            "stopMode": "morning_extreme", "targetMode": "or_midpoint",
+            "sizingMode": "risk_percent", "accountSizeUsd": 50_000, "riskPercent": 1.0,
+            "buyingPowerUsd": 50_000, "slippageCentsPerSharePerSide": 1,
+        }, engine="lean")
+        self.assertTrue(capped_lean_label.startswith("LEAN · "))
+        self.assertIn("BP $50k", capped_lean_label)
+
+    def test_lean_runner_serialization_validation_and_zero_trade_skip(self):
+        import json
+        import tempfile
+        from decimal import Decimal
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+
+        from backend.execution_model import CENT_SCALE
+        from backend.lean_runner import _encode_orders_json, run_lean
+
+        # Exact Decimal serialization preserves sub-cent precision without binary float drift
+        raw = _encode_orders_json("20250204", "20250204", 50_000, {
+            "20250204": {
+                "Entry": 621, "Cutoff": 900, "Shares": 100, "Side": 1,
+                "Price": 1_000_000_123_456, "Stop": 472_640_000_000,
+                "Target": 475_000_000_000, "BreakevenTrigger": None,
+            },
+        })
+        parsed = json.loads(raw, parse_float=Decimal)
+        self.assertEqual(parsed["Plans"]["20250204"]["Price"], Decimal("1000.000123456"))
+        self.assertEqual(parsed["Plans"]["20250204"]["Stop"], Decimal("472.64"))
+        self.assertEqual(parsed["Plans"]["20250204"]["Target"], 475)
+        self.assertIsNone(parsed["Plans"]["20250204"]["BreakevenTrigger"])
+
+        day = date(2025, 2, 4)
+        seconds = {m: Bar(200 * CENT_SCALE, 200 * CENT_SCALE, 100 * CENT_SCALE, 140 * CENT_SCALE) for m in range(0, 600, 60)}
+        seconds[600] = Bar(115 * CENT_SCALE, 120 * CENT_SCALE, 110 * CENT_SCALE, 118 * CENT_SCALE)
+        seconds[605] = Bar(118 * CENT_SCALE, 126 * CENT_SCALE, 116 * CENT_SCALE, 122 * CENT_SCALE)
+        seconds[610] = Bar(122 * CENT_SCALE, 124 * CENT_SCALE, 118 * CENT_SCALE, 120 * CENT_SCALE)
+        seconds[615] = Bar(121 * CENT_SCALE, 129 * CENT_SCALE, 120 * CENT_SCALE, 128 * CENT_SCALE)
+        seconds[621] = Bar(130 * CENT_SCALE, 132 * CENT_SCALE, 129 * CENT_SCALE, 131 * CENT_SCALE)
+        seconds[660] = Bar(131 * CENT_SCALE, 152 * CENT_SCALE, 130 * CENT_SCALE, 150 * CENT_SCALE)
+        for m in range(720, 960, 60):
+            seconds[m] = Bar(150 * CENT_SCALE, 151 * CENT_SCALE, 149 * CENT_SCALE, 150 * CENT_SCALE)
+
+        req = HistoricalRunRequest(
+            engine="lean",
+            datasetId="a" * 64,
+            months=["2025-02"],
+            settings=OpeningSettings(
+                stopMode="morning_extreme", targetMode="or_midpoint", timedExit="09:45",
+                sizingMode="risk_percent", accountSizeUsd=50_000, riskPercent=1.0,
+                buyingPowerUsd=100, breakevenAtR=0.5, slippageCentsPerSharePerSide=1,
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            archive = tmp_path / "qqq.dbn.zst"
+            archive.write_bytes(b"stub")
+            runtime = tmp_path / "lean-runtime"
+            runtime.mkdir()
+            (runtime / "version").write_text("rev1234\n")
+
+            good_fills = [
+                {"Date": "20250204", "Second": 621, "Kind": "entry", "Price": Decimal("1.30"), "Quantity": 76},
+                {"Date": "20250204", "Second": 660, "Kind": "target", "Price": Decimal("1.50"), "Quantity": -76},
+            ]
+            statuses: list[str] = []
+
+            def run_with_fills(fills, day_bars=seconds):
+                with (
+                    patch("backend.lean_runner.runtime_path", return_value=runtime),
+                    patch("backend.lean_runner.archive_header", return_value=MagicMock()),
+                    patch("backend.lean_runner.scheduled_days", return_value=[day]),
+                    patch("backend.lean_runner.read_sessions", return_value=iter([(day, day_bars, "")])),
+                    patch("backend.lean_runner.launch", return_value=fills) as mock_launch,
+                ):
+                    return run_lean(archive, req, "batch_1", lambda d, t: None, on_status=statuses.append), mock_launch
+
+            runs, mock_launch = run_with_fills(good_fills)
+            self.assertEqual(mock_launch.call_count, 1)
+            self.assertEqual(statuses, ["Running LEAN order replay…"])
+            self.assertEqual(len(runs), 1)
+            self.assertEqual(runs[0].trades[0].replay.shares, 76)
+            self.assertEqual(runs[0].trades[0].netPnlCents, 1368)
+            self.assertIn("LEAN rev1234", runs[0].executionNotes)
+
+            # Error paths: incomplete fills, entry mismatch, invalid exit kind/second
+            with self.assertRaisesRegex(ValueError, "incomplete fill report"):
+                run_with_fills([good_fills[0]])
+            with self.assertRaisesRegex(ValueError, "did not match the planned entry"):
+                run_with_fills([{**good_fills[0], "Quantity": 99}, good_fills[1]])
+            with self.assertRaisesRegex(ValueError, "invalid exit"):
+                run_with_fills([good_fills[0], {**good_fills[1], "Kind": "bogus"}])
+            with self.assertRaisesRegex(ValueError, "invalid exit"):
+                run_with_fills([good_fills[0], {**good_fills[1], "Second": 999}])
+
+            # 0-trade batch skips launch and never flashes "Running LEAN order replay…"
+            statuses.clear()
+            flat = {m: Bar(100 * CENT_SCALE, 100 * CENT_SCALE, 100 * CENT_SCALE, 100 * CENT_SCALE) for m in range(0, 960, 60)}
+            zero_runs, zero_launch = run_with_fills([], day_bars=flat)
+            self.assertEqual(zero_launch.call_count, 0)
+            self.assertEqual(statuses, [])
+            self.assertEqual(zero_runs[0].trades, [])
+
+            # Missing runtime version file raises ValueError (not misleading archive OSError)
+            (runtime / "version").unlink()
+            with self.assertRaisesRegex(ValueError, "LEAN runtime version"):
+                run_with_fills([], day_bars=flat)

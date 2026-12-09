@@ -12,6 +12,7 @@ from zstandard import ZstdError
 from .backtests import (
     BacktestCreate,
     BacktestDetail,
+    BacktestEngineId,
     BacktestModel,
     HistoricalJob,
     HistoricalRunRequest,
@@ -26,11 +27,13 @@ from .backtests import (
 from .datasets import discover_downloads
 from .db import DeskStore, DomainError, make_id, utc_now
 from .historical_bars import PRICE_SCALE, epoch
+from .lean_runner import lean_available, run_lean
 from .qqq_structure_shift import OPEN_MINUTE, SYMBOL, archive_header, scheduled_days
 from .strategy_registry import (
     DEFAULT_QQQ_SETTINGS,
     StrategyCatalogEntry,
     StrategyRegistration,
+    StrategyRunner,
     get_registration,
     list_catalog,
 )
@@ -52,7 +55,30 @@ class DatasetOption(BacktestModel):
     months: list[MonthCoverage]
 
 
+class EngineOption(BacktestModel):
+    id: BacktestEngineId
+    name: str
+    available: bool
+    detail: str
+
+
+def engine_options() -> list[EngineOption]:
+    lean_ready = lean_available()
+    return [
+        EngineOption(id="primus-python", name="Primus Python", available=True,
+                     detail="Local Databento replay with 1-second order fills."),
+        EngineOption(id="lumibot", name="LumiBot", available=False,
+                     detail="Reserved for future strategies using minute or daily bars."),
+        EngineOption(
+            id="lean", name="LEAN", available=lean_ready,
+            detail="Local LEAN order replay with the Primus bracket rules." if lean_ready else
+                   "Install the local LEAN runtime; see the project README.",
+        ),
+    ]
+
+
 class BacktestOptions(BacktestModel):
+    engines: list[EngineOption]
     datasets: list[DatasetOption]
     settings: OpeningSettings = DEFAULT_QQQ_SETTINGS
     strategies: list[StrategyCatalogEntry] = []
@@ -73,6 +99,7 @@ class DraftRun:
 
 def build_options(store: DeskStore) -> BacktestOptions:
     return BacktestOptions(
+        engines=engine_options(),
         datasets=[archive.option for archive in local_archives(store).values()],
         settings=DEFAULT_QQQ_SETTINGS,
         strategies=list_catalog(),
@@ -90,6 +117,19 @@ def require_runnable_strategy(strategy_id: str) -> StrategyRegistration:
             f"'{reg.entry.name}' is currently {reg.entry.status} and cannot be launched from the web runner.",
         )
     return reg
+
+
+def select_runner(request: HistoricalRunRequest) -> StrategyRunner:
+    strategy = require_runnable_strategy(request.strategy)
+    if request.engine == "primus-python":
+        assert strategy.runner is not None
+        return strategy.runner
+    engine = next(option for option in engine_options() if option.id == request.engine)
+    if engine.id == "lean" and engine.available and strategy.entry.id == "qqq-opening-structure-shift-v1":
+        return run_lean
+    if engine.available:
+        raise DomainError(422, "backtest_engine_incompatible", f"{engine.name} does not support this strategy.")
+    raise DomainError(422, "backtest_engine_unavailable", f"{engine.name} is unavailable. {engine.detail}")
 
 
 def read_blueprint_markdown() -> str:
@@ -286,15 +326,20 @@ class BacktestJobs:
 
     def execute(self, archive: LocalArchive, request: HistoricalRunRequest, job_id: str) -> None:
         def progress(done: int, total: int) -> None:
-            self._set(job_id, status="running", sessionsRead=done, totalSessions=total,
-                      message=f"Checked {done} of {total} scheduled sessions." if done else
-                              "Reading the archive up to the first selected session…")
+            message = (f"Checked {done} of {total} scheduled sessions." if done else
+                       "Reading the archive up to the first selected session…")
+            self._set(job_id, status="running", sessionsRead=done, totalSessions=total, message=message)
 
         try:
-            registration = require_runnable_strategy(request.strategy)
-            assert registration.runner is not None
+            runner = select_runner(request)
             self._set(job_id, status="running", message="Reading archive metadata…")
-            runs = registration.runner(archive.path, request, job_id, progress)
+            if runner is run_lean:
+                runs = run_lean(
+                    archive.path, request, job_id, progress,
+                    on_status=lambda msg: self._set(job_id, status="running", message=msg),
+                )
+            else:
+                runs = runner(archive.path, request, job_id, progress)
             self._set(job_id, message="Preparing unsaved preview…")
             drafts = self._store_drafts(runs)
             self._set(

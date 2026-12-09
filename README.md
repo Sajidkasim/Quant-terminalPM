@@ -41,14 +41,20 @@ pnpm --dir frontend build
 
 ## Backtests
 
-Open **Backtests → Backtest Settings** to run the QQQ Opening Reversal locally. Choose an auto-detected or registered Databento XNAS.ITCH QQQ `.dbn.zst` archive with 1-second bars, select up to 12 months, and edit the entry window, stop reference, time exit, share count, and costs. Defaults reproduce the January 2025 baseline. Session times use New York time.
+Open **Backtests → Backtest Settings** to run the QQQ Opening Reversal locally. Choose an auto-detected or registered Databento XNAS.ITCH QQQ `.dbn.zst` archive with 1-second bars, select up to 12 months, and edit the entry window, stop reference, time exit, share count, and costs. Session times use New York time. By default, percent-risk sizing targets the configured stop-risk budget with whole shares. Set **Buying power** to apply a separate limit to the opening position value. The cap applies to longs, shorts and fixed-share sizing. It models entry notional. Fees, slippage and stop gaps can increase the realized loss.
 
 The month picker estimates coverage from the archive header. The replay reports missing required market windows or cutoffs as unavailable and records covered sessions with no trade as skipped. Open a row in **Monthly comparison**, then use **Trades & replay** or **Rules & data** to inspect that month. Fees are charged per order and slippage per share per side. Both are deducted from gross P&L without changing the signal or displayed fill prices.
 
-- `GET /api/backtests/options` returns available archives, nominal month coverage, registered strategies, and strategy defaults.
+- `GET /api/backtests/options` returns engine availability, available archives, nominal month coverage, registered strategies, and strategy defaults. Primus Python and a configured LEAN runtime can run the QQQ strategy. LumiBot is reserved for strategies using minute or daily bars.
 - `GET /api/backtests/blueprint` returns the strategy architecture log and copy-paste spec from [docs/strategy-engine-log.md](docs/strategy-engine-log.md). Read that file before adding any new strategy so each strategy stays in its own isolated module and reuses `backend/execution_model.py`.
-- `POST /api/backtests/jobs` takes `datasetId`, `months` (such as `["2025-01", "2025-02"]`), `engine` (`primus-python`), `strategy` (e.g. `qqq-opening-structure-shift-v1`), and optional `settings`. It returns a job with status `queued`. See `/docs` for the settings schema and units.
+- `POST /api/backtests/jobs` takes `datasetId`, `months` (such as `["2025-01", "2025-02"]`), `engine` (`primus-python` or `lean` when configured), `strategy` (e.g. `qqq-opening-structure-shift-v1`), and optional `settings`. It returns a job with status `queued`. If `settings.buyingPowerUsd` is omitted or null, no position-value cap is applied. Older saved runs retain their original sizing assumptions. See `/docs` for the settings schema and units.
 - `GET /api/backtests/jobs/{id}` returns job progress, a failure message, or completed **unsaved draft** summaries. Runs are held in memory under `/api/backtests/drafts` until you explicitly click **Save run** (`POST /api/backtests/drafts/{id}/save`) or **Save all** (`POST /api/backtests/drafts/batch/{batchId}/save`). The local server runs one job at a time. Job status and unsaved drafts stay in memory, so a server restart clears unsaved runs.
+
+### Run the QQQ strategy in LEAN
+
+Install the .NET 10 SDK for your machine into `data/lean-runtime/dotnet` and run `sh backend/lean/build-runtime.sh` from the checkout. The helper builds the pinned upstream engine with the desk's C# algorithm. Initial setup requires GitHub and NuGet access. The backtest uses local data with no QuantConnect credentials. Set `QT_LEAN_RUNTIME` to use a different absolute runtime directory.
+
+Choose **LEAN** in **Backtest Settings** once the runtime is available. The adapter reuses Primus's signal and sizing rules. LEAN replays the local one-second bars and fills orders using the same custom bracket assumptions. Compare this run with Primus Python using the same dates and settings. The execution notes record the LEAN revision. LumiBot's documented local Pandas feed accepts minute and daily bars, so it stays unavailable for this strategy.
 
 ### Import or rerun the original baseline
 

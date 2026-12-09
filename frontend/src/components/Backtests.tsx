@@ -804,6 +804,11 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
   const riskBudgetUsd = accountSizeUsd !== null && riskPercent !== null
     ? (accountSizeUsd * riskPercent) / 100
     : null
+  const stopRisks = run.trades.flatMap(({ replay }) => replay?.shares
+    ? [Math.abs(replay.entryPrice - replay.stopPrice) * replay.shares]
+    : [])
+  const minStopRisk = stopRisks.length > 0 ? Math.min(...stopRisks) : null
+  const maxStopRisk = stopRisks.length > 0 ? Math.max(...stopRisks) : null
   const endingBalanceUsd = accountSizeUsd !== null ? accountSizeUsd + summary.netPnlCents / 100 : null
   const returnPct = accountSizeUsd !== null ? ((summary.netPnlCents / 100) / accountSizeUsd) * 100 : null
   const ddPct = accountSizeUsd !== null ? ((summary.maxDrawdownCents / 100) / accountSizeUsd) * 100 : null
@@ -885,8 +890,13 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
             <dt>Ending balance</dt>
             <dd className="mono">{formatUsd(endingBalanceUsd)}</dd>
             <span className="metric-sub mono">
-              ${riskBudgetUsd.toLocaleString('en-US', { maximumFractionDigits: 0 })} risk/trade ({riskPercent}%)
+              {formatUsd(riskBudgetUsd)} risk budget ({riskPercent}%)
             </span>
+            {minStopRisk !== null && maxStopRisk !== null && <span className="metric-sub mono">
+              {Math.abs(maxStopRisk - minStopRisk) < 0.005
+                ? `${formatUsd(minStopRisk)} sized stop risk`
+                : `${formatUsd(minStopRisk)} to ${formatUsd(maxStopRisk)} sized stop risk`}
+            </span>}
           </div>
         ) : null}
         <div>
@@ -1074,6 +1084,9 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
               <div><dt>Position size</dt><dd className="mono">
                 {selectedReplay.shares ? `${selectedReplay.shares.toLocaleString('en-US')} sh ($${selectedRisk.toFixed(2)}/sh stop)` : `${selectedMult ?? '—'} sh`}
               </dd></div>
+              {selectedReplay.shares && <div><dt>Opening position value</dt><dd className="mono">
+                {formatUsd(selectedReplay.entryPrice * selectedReplay.shares)}
+              </dd></div>}
               <div><dt>Gross P&amp;L</dt><dd className="mono">{trade.grossPnlCents !== null ? dollars(trade.grossPnlCents) : '—'}</dd></div>
               <div><dt>Costs deducted</dt><dd className="mono">{selectedCostCents !== null ? dollars(-selectedCostCents) : '—'}</dd></div>
             </dl>
@@ -1230,7 +1243,7 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
         <div className="panel-header"><h2>Strategy &amp; settings</h2></div>
         <dl className="run-settings">
           <div><dt>Strategy version</dt><dd>{strategy.version}</dd></div>
-          {run.historical && <div><dt>Engine</dt><dd>{run.historical.request.engine === 'primus-python' ? 'Local Python' : run.historical.request.engine}</dd></div>}
+          {run.historical && <div><dt>Engine</dt><dd>{({ 'primus-python': 'Primus Python', lumibot: 'LumiBot', lean: 'LEAN' } as Record<string, string>)[run.historical.request.engine] ?? run.historical.request.engine}</dd></div>}
           <div><dt>Data and contracts</dt><dd>{run.dataset}</dd></div>
           <div><dt>Rules</dt><dd>{strategy.rules}</dd></div>
           <div><dt>Execution and costs</dt><dd>{run.executionNotes}</dd></div>

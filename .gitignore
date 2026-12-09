@@ -7,3 +7,5 @@ dist/
 data/*.db
 data/*.db-*
 *.sqlite3
+
+data/lean-runtime

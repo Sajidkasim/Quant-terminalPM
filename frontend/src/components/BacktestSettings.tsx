@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent, type MouseEvent } from 'react'
 import { api, ApiError } from '../api'
 import type {
+  BacktestEngineId,
   BacktestOptions,
   BacktestSummary,
   DirectionFilter,
@@ -31,6 +32,10 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 const optionalNumber = (raw: string): number | null => {
   const trimmed = raw.trim()
   return trimmed ? Number(trimmed) : null
+}
+const optionalInt = (raw: string): number | null => {
+  const trimmed = raw.trim()
+  return trimmed ? Math.round(Number(trimmed)) : null
 }
 const ratioToPct = (ratio: number | null): string =>
   ratio !== null ? String(Math.round(ratio * 1000) / 10) : ''
@@ -63,6 +68,7 @@ export function BacktestSettings({
   onComplete: (results: BacktestSummary[]) => void
 }) {
   const [hydratedStrategy, setHydratedStrategy] = useState('')
+  const [engineId, setEngineId] = useState<BacktestEngineId>('primus-python')
   const [datasetId, setDatasetId] = useState('')
   const [months, setMonths] = useState<string[]>([])
   const [activeYear, setActiveYear] = useState('2025')
@@ -87,6 +93,7 @@ export function BacktestSettings({
   const [sizingMode, setSizingMode] = useState<SizingMode>('risk_percent')
   const [accountSizeUsd, setAccountSizeUsd] = useState('50000')
   const [riskPercent, setRiskPercent] = useState('1')
+  const [buyingPowerUsd, setBuyingPowerUsd] = useState('')
   const [shares, setShares] = useState('1')
   const [feeUsd, setFeeUsd] = useState('0')
   const [slippage, setSlippage] = useState('1')
@@ -94,6 +101,7 @@ export function BacktestSettings({
   const [job, setJob] = useState<HistoricalJob>()
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState('')
+  const engine = options?.engines.find((item) => item.id === engineId)
   const dataset = options?.datasets.find((item) => item.id === datasetId)
   const busy = starting || Boolean(jobId)
 
@@ -213,6 +221,7 @@ export function BacktestSettings({
     setPostExitMinutes(String(defaults.postExitMinutes))
     setSizingMode(defaults.sizingMode)
     setAccountSizeUsd(String(defaults.accountSizeUsd))
+    setBuyingPowerUsd(defaults.buyingPowerUsd == null ? '' : String(defaults.buyingPowerUsd))
     setRiskPercent(String(defaults.riskPercent))
     setShares(String(defaults.shares))
     setFeeUsd(String(defaults.feeCentsPerOrder / 100))
@@ -320,12 +329,12 @@ export function BacktestSettings({
 
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || !datasetId || !months.length || !strategy?.runnable) return
+    if (busy || !engine?.available || !datasetId || !months.length || !strategy?.runnable) return
     setStarting(true)
     setError('')
     try {
       const current = await api.launchBacktest({
-        engine: 'primus-python',
+        engine: engineId,
         strategy: strategy.id,
         datasetId,
         months,
@@ -349,6 +358,7 @@ export function BacktestSettings({
           postExitMinutes: Number(postExitMinutes || 0),
           sizingMode,
           accountSizeUsd: Math.round(Number(accountSizeUsd || 50000)),
+          buyingPowerUsd: optionalInt(buyingPowerUsd),
           riskPercent: Number(riskPercent || 1),
           shares: Number(shares || 1),
           feeCentsPerOrder: Math.round(Number(feeUsd || 0) * 100),
@@ -403,7 +413,7 @@ export function BacktestSettings({
       <div>
         <h2>Run Backtest · {strategy?.shortName ?? 'Strategy'}</h2>
         <p className="panel-sub">
-          <span className="mono">{strategy?.id ?? '—'}</span> · {triggerSeconds}s Structure Shift · Local Python · Preview only (nothing saved until you click Save)
+          <span className="mono">{strategy?.id ?? '—'}</span> · {triggerSeconds}s Structure Shift · {engine?.name ?? 'Engine'} · Preview only (nothing saved until you click Save)
         </p>
       </div>
       <div className="row-actions" role="group" aria-label="Rule presets">
@@ -439,11 +449,22 @@ export function BacktestSettings({
               {months.length} / {MAX_MONTHS} selected{months.length >= MAX_MONTHS ? ' (max)' : ''}
             </span>
           </div>
-          <div className="field">
-            <label htmlFor="runner-dataset">Local {strategy.symbol} archive</label>
-            <select id="runner-dataset" value={datasetId} onChange={(event) => selectDataset(options.datasets.find((item) => item.id === event.target.value))}>
-              {options.datasets.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-            </select>
+          <div className="runner-grid">
+            <label className="field">
+              Engine
+              <select id="runner-engine" value={engineId} onChange={(event) => setEngineId(event.target.value as BacktestEngineId)}>
+                {options.engines.map((item) => <option key={item.id} value={item.id}>
+                  {item.name}{item.available ? '' : ' (unavailable)'}
+                </option>)}
+              </select>
+              <span className="field-hint">{engine?.detail}</span>
+            </label>
+            <label className="field">
+              Local {strategy.symbol} archive
+              <select id="runner-dataset" value={datasetId} onChange={(event) => selectDataset(options.datasets.find((item) => item.id === event.target.value))}>
+                {options.datasets.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+              </select>
+            </label>
           </div>
 
           {years.length > 0 && (
@@ -576,13 +597,19 @@ export function BacktestSettings({
               </button>
             </div>
           </div>
-          {sizingMode === 'risk_percent' ? (
-            <div className="runner-grid">
+          <div className="runner-grid">
+            {sizingMode === 'risk_percent' ? <>
               <label className="field">
                 Account size (USD)
                 <input name="accountSizeUsd" type="number" min="100" max="100000000" step="1"
                   value={accountSizeUsd} onChange={(e) => setAccountSizeUsd(e.target.value)} required />
-                <span className="field-hint">Reference account (default $50,000)</span>
+                <span className="field-hint">Reference balance for sizing</span>
+              </label>
+              <label className="field">
+                Buying power (USD)
+                <input name="buyingPowerUsd" type="number" min="1" max="100000000" step="1"
+                  value={buyingPowerUsd} onChange={(e) => setBuyingPowerUsd(e.target.value)} placeholder="Off" />
+                <span className="field-hint">Optional maximum opening position value.</span>
               </label>
               <label className="field">
                 Risk per trade (%)
@@ -591,23 +618,27 @@ export function BacktestSettings({
                 <span className="field-hint">Whole shares = floor(risk $ ÷ stop width)</span>
               </label>
               <div className="field">
-                <label>Planned risk / trade</label>
+                <label>Risk budget / trade</label>
                 <div className="risk-preview-pill mono">
                   ${((Number(accountSizeUsd || 0) * Number(riskPercent || 0)) / 100).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} / trade
                 </div>
-                <span className="field-hint">1R target profit ≈ same amount (before slip)</span>
+                <span className="field-hint">At the initial stop, before costs and gaps</span>
               </div>
-            </div>
-          ) : (
-            <div className="runner-grid">
+            </> : <>
               <label className="field">
                 Fixed shares per trade
                 <input name="shares" type="number" min="1" max="100000" step="1"
                   value={shares} onChange={(e) => setShares(e.target.value)} required />
-                <span className="field-hint">Same share count regardless of stop distance</span>
+                <span className="field-hint">Requested shares, subject to buying power</span>
               </label>
-            </div>
-          )}
+              <label className="field">
+                Buying power (USD)
+                <input name="buyingPowerUsd" type="number" min="1" max="100000000" step="1"
+                  value={buyingPowerUsd} onChange={(e) => setBuyingPowerUsd(e.target.value)} placeholder="Off" />
+                <span className="field-hint">Optional maximum opening position value.</span>
+              </label>
+            </>}
+          </div>
         </div>
 
         <div className="runner-section">
@@ -750,7 +781,7 @@ export function BacktestSettings({
         </details>
       </fieldset>
       <div className="runner-footer">
-        <button type="submit" className="btn btn-primary" disabled={busy || !months.length}>
+        <button type="submit" className="btn btn-primary" disabled={busy || !engine?.available || !months.length}>
           {busy ? 'Running…' : months.length > 1 ? `Run backtest (${months.length} months)` : 'Run backtest'}
         </button>
         {!busy && <span className="panel-sub">Results open as an <strong>unsaved draft</strong> — click <strong>Save run</strong> to keep them.</span>}

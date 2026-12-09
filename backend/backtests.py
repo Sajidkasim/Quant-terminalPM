@@ -64,6 +64,7 @@ class OpeningSettings(BacktestModel):
     postExitMinutes: int = Field(default=10, ge=0, le=60)
     sizingMode: SizingMode = "fixed_shares"
     accountSizeUsd: int = Field(default=50_000, ge=100, le=100_000_000)
+    buyingPowerUsd: Optional[int] = Field(default=None, ge=1, le=100_000_000)
     riskPercent: float = Field(default=1.0, gt=0.0, le=25.0)
     shares: int = Field(default=1, ge=1, le=100_000)
     feeCentsPerOrder: int = Field(default=0, ge=0, le=100_000)
@@ -82,8 +83,11 @@ class OpeningSettings(BacktestModel):
         return self
 
 
+BacktestEngineId = Literal["primus-python", "lumibot", "lean"]
+
+
 class HistoricalRunRequest(BacktestModel):
-    engine: Literal["primus-python"] = "primus-python"
+    engine: BacktestEngineId = "primus-python"
     strategy: str = Field(default="qqq-opening-structure-shift-v1", min_length=1, max_length=80)
     datasetId: str = Field(pattern=r"^[a-f0-9]{64}$")
     months: list[Month] = Field(min_length=1, max_length=12)
@@ -241,10 +245,17 @@ class RunSummary(BacktestModel):
     saved: bool = True
 
 
-def summarize_run_settings(parameters: dict[str, object]) -> Optional[str]:
-    if not parameters:
+def summarize_run_settings(
+    parameters: dict[str, object],
+    engine: Optional[str] = None,
+) -> Optional[str]:
+    if not parameters and engine not in ("lean", "lumibot"):
         return None
     parts: list[str] = []
+    if engine == "lean":
+        parts.append("LEAN")
+    elif engine == "lumibot":
+        parts.append("LumiBot")
     trigger = parameters.get("triggerSeconds")
     if isinstance(trigger, int) and not isinstance(trigger, bool) and trigger != 5:
         parts.append(f"{trigger}s trigger")
@@ -323,6 +334,10 @@ def summarize_run_settings(parameters: dict[str, object]) -> Optional[str]:
         shares = parameters.get("shares")
         if isinstance(shares, int) and not isinstance(shares, bool) and shares > 1:
             parts.append(f"{shares} sh")
+    bp = parameters.get("buyingPowerUsd")
+    if isinstance(bp, int) and not isinstance(bp, bool) and bp > 0:
+        bp_str = f"${bp / 1000:g}k" if bp >= 1000 and bp % 1000 == 0 else f"${bp:,}"
+        parts.append(f"BP {bp_str}")
 
     return " · ".join(parts) if parts else None
 
@@ -441,7 +456,10 @@ def build_backtest_detail(
         wins=metrics.wins,
         coveredSessions=metrics.coveredSessions if run.sessions else None,
         unavailableSessions=metrics.unavailableSessions if run.sessions else None,
-        settingsLabel=summarize_run_settings(run.strategy.parameters),
+        settingsLabel=summarize_run_settings(
+            run.strategy.parameters,
+            engine=run.historical.request.engine if run.historical else None,
+        ),
         saved=saved,
     )
     detail = BacktestDetail(**run.model_dump(), summary=summary, metrics=metrics)

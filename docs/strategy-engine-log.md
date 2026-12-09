@@ -6,6 +6,12 @@ This file is the **source-of-truth architectural log** for adding new trading st
 
 ## 1. Architecture Decision Log
 
+### `2026-12-09` — Account risk sizing, optional buying-power cap, LEAN adapter & LumiBot engine slot
+- **Account & risk sizing:** Default QQQ settings target `1%` of a `$50,000` reference account (`$500` initial stop risk per trade) via `whole shares = floor(risk budget / stop distance per share)`. Every trade stores its actual `replay.shares` count and up to `10` extra minutes of real post-exit replay bars (`postExitMinutes=10`).
+- **Optional buying-power cap (`buyingPowerUsd`):** When omitted/blank (`None`), **no** position-value cap is applied. When set, share count is capped at `floor(buyingPowerUsd / entry_price)` across longs, shorts, and fixed-share sizing.
+- **LEAN adapter (`backend/lean_runner.py` + `backend/lean/PrimusReplay.cs`):** Optional local .NET 10 LEAN runner (`data/lean-runtime`, gitignored, verified via `adapter-sha256` against `PrimusReplay.cs`). **Verification scope:** Primus Python computes signals and share counts, exports only the entry-to-cutoff 1-second windows, and `PrimusReplay.cs` replays the bracket exit loop using `NullBuyingPowerModel`, `ConstantFeeModel(0)`, and `PrimusFillModel` (tag-driven fills). Matching results verify local LEAN runtime plumbing and exit-loop parity — *not* independent signal detection or native LEAN `StopMarketOrder`/`LimitOrder` matching. *(Next time `sh backend/lean/build-runtime.sh` is re-run, consider updating `PrimusReplay.cs` to make `ReplayPlan.Target` nullable `decimal?` for targetless strategies and pass `CultureInfo.InvariantCulture` on `ToString("yyyyMMdd")`.)*
+- **LumiBot reservation:** Exposed in `/api/backtests/options` as `available=False` and rejected with HTTP `422` for 1-second QQQ runs — reserved cleanly for future strategies operating on minute or daily bars.
+
 ### `2026-12-08` — Draft-first backtests (explicit save only)
 - **Rule:** Running a backtest NEVER auto-saves into `data/quant_terminal.db`.
 - **Implementation:** `BacktestJobs` (`backend/backtest_jobs.py`) stores completed monthly runs in memory as temporary `draft_*` entries (`summary.saved = False`, capped at 48 drafts in memory).

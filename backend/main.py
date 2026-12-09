@@ -18,7 +18,7 @@ from .backtest_jobs import (
     build_options,
     pick_archive,
     read_blueprint_markdown,
-    require_runnable_strategy,
+    select_runner,
 )
 from .db import DeskStore, DomainError
 from .datasets import discover_downloads
@@ -253,7 +253,7 @@ def backtest_blueprint() -> dict[str, str]:
 @app.post("/api/backtests/jobs", response_model=HistoricalJob, status_code=202)
 def launch_backtest(request: Request, payload: HistoricalRunRequest, background: BackgroundTasks) -> HistoricalJob:
     store = _store(request)
-    require_runnable_strategy(payload.strategy)
+    select_runner(payload)
     archive = pick_archive(store, payload)
     job = BACKTEST_JOBS.enqueue()
     background.add_task(BACKTEST_JOBS.execute, archive, payload, job.id)
