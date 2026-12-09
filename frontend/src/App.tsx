@@ -4,12 +4,10 @@ import { Backtests } from './components/Backtests'
 import {
   IconChart,
   IconCpu,
-  IconDatabase,
   IconGrid,
   IconLayers,
   IconMoon,
   IconPlus,
-  IconRefresh,
   IconShieldAlert,
   IconSun,
   IconTerminal,
@@ -19,7 +17,6 @@ import {
 import {
   AddAccountModal,
   AddBotModal,
-  AddDataSourceModal,
   AddStrategyModal,
   ConfirmModal,
 } from './components/Modals'
@@ -29,7 +26,6 @@ import {
   CATEGORY_LABELS,
   DIRECTION_LABELS,
   DRAWDOWN_LABELS,
-  formatBytes,
   formatUsd,
   formatUtcDateTime,
   formatUtcTime,
@@ -42,9 +38,6 @@ import type {
   BacktestSummary,
   Bot,
   BotCreatePayload,
-  DataSource,
-  DataSourceStatus,
-  DataSourceCreatePayload,
   DeskState,
   EventCategory,
   NavSection,
@@ -57,7 +50,6 @@ type ActiveModal =
   | { kind: 'add-account'; account?: Account }
   | { kind: 'add-strategy' }
   | { kind: 'add-bot'; source?: Bot }
-  | { kind: 'add-data' }
   | {
       kind: 'confirm'
       title: string
@@ -66,12 +58,6 @@ type ActiveModal =
       danger: boolean
       action: () => Promise<DeskState>
     }
-
-const DATA_STATUS: Record<DataSourceStatus, string> = {
-  discovered: 'Discovered', header_verified: 'DBN headers verified', path_missing: 'Path missing',
-  empty: 'No supported files', invalid: 'Validation failed', scan_incomplete: 'Scan incomplete',
-  disconnected: 'Disconnected',
-}
 
 function useUtcClock() {
   const [now, setNow] = useState(() => new Date())
@@ -269,17 +255,6 @@ export default function App() {
     })
   }
 
-  function promptDisconnectDataset(ds: DataSource) {
-    openModal({
-      kind: 'confirm',
-      title: `Disconnect Dataset`,
-      message: `Unlink "${ds.name}" (${ds.path}) from the terminal? Your local Databento files on disk will NOT be modified or deleted.`,
-      confirmLabel: 'Disconnect Dataset',
-      danger: true,
-      action: () => api.deleteDataSource(ds.id),
-    })
-  }
-
   function promptGlobalEmergencyStop() {
     const accCount = desk?.accounts.length ?? 0
     const botCount = desk?.bots.length ?? 0
@@ -319,23 +294,17 @@ export default function App() {
     { id: 'overview', label: 'Overview', icon: <IconGrid /> },
     { id: 'backtests', label: 'Backtests', icon: <IconChart /> },
     { id: 'strategies', label: 'Strategies', icon: <IconLayers /> },
-    { id: 'data', label: 'Market Data', icon: <IconDatabase /> },
   ]
   const deskNav: Array<{ id: NavSection; label: string; icon: ReactNode }> = [
     { id: 'accounts', label: 'Accounts', icon: <IconVault /> },
     { id: 'bots', label: 'Bots', icon: <IconCpu /> },
     { id: 'audit', label: 'Activity', icon: <IconTerminal /> },
   ]
-  const usableData = Boolean(desk?.dataSources.some((source) =>
-    source.schemaType !== 'definition' && ['header_verified', 'discovered'].includes(source.status)
-  ))
-  const nextStep = !usableData
-    ? { title: 'Add historical data', description: 'Start with the prices your strategy will be tested on.', label: 'Add Data', action: () => openModal({ kind: 'add-data' }) }
+  const nextStep = !runCount
+    ? { title: 'Run a backtest', description: 'Test your NQ / MNQ opening reversal rules on local 1-second archives.', label: 'Open Backtests', action: () => openBacktests() }
     : !desk?.strategies.length
       ? { title: 'Add a strategy', description: 'Record the markets, rules, and settings you want to test.', label: 'Add Strategy', action: () => openModal({ kind: 'add-strategy' }) }
-      : !runCount
-        ? { title: 'Review a backtest', description: 'Import a completed run and check its trades, rules, and drawdown.', label: 'Open Backtests', action: () => openBacktests() }
-        : !desk.accounts.length
+      : !desk.accounts.length
           ? { title: 'Add an account profile', description: 'Set up the account and limits you want a bot to use.', label: 'Add Account', action: () => openModal({ kind: 'add-account' }) }
           : !desk.bots.length
             ? { title: 'Set up a bot', description: 'Choose an account and a strategy after reviewing its results.', label: 'Open Bot Setup', action: () => goToSection('bots') }
@@ -498,10 +467,10 @@ export default function App() {
                       <span className="kpi-value mono">{runCount ?? '—'}</span>
                       <span className="kpi-meta">Inspect runs &amp; 5s replay</span>
                     </button>
-                    <button type="button" className="kpi-card kpi-card-btn" onClick={() => goToSection('data')}>
-                      <span className="kpi-label">DATA ARCHIVES</span>
-                      <span className="kpi-value mono">{desk.summary.connectedDataSources}</span>
-                      <span className="kpi-meta">{desk.summary.totalDataFiles} files linked</span>
+                    <button type="button" className="kpi-card kpi-card-btn" onClick={() => goToSection('strategies')}>
+                      <span className="kpi-label">STRATEGIES</span>
+                      <span className="kpi-value mono">{desk.summary.totalStrategies}</span>
+                      <span className="kpi-meta">Registered rule profiles</span>
                     </button>
                     <button type="button" className="kpi-card kpi-card-btn" onClick={() => goToSection('accounts')}>
                       <span className="kpi-label">ACCOUNTS</span>
@@ -1119,101 +1088,6 @@ export default function App() {
                 </div>
               )}
 
-              {/* 05 DATA & BACKTEST */}
-              {section === 'data' && (
-                <div className="view-stack">
-                  <div className="view-header">
-                    <div>
-                      <h1>Historical Data</h1>
-                    </div>
-                    <div className="header-actions">
-                      {usableData && <button type="button" className="btn btn-ghost" onClick={() => openBacktests()}>Open Backtests</button>}
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        onClick={() => openModal({ kind: 'add-data' })}
-                      >
-                        <IconPlus size={14} />
-                        <span>Add Data</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Connected Datasets */}
-                  {desk.dataSources.length === 0 ? (
-                    <section className="panel empty-panel">
-                      <h3>No datasets added</h3>
-                      <p>
-                        Point to your local directory or file containing Databento futures data (<code>.dbn.zst</code>, <code>.dbn</code>, <code>.parquet</code>, <code>.csv</code>). Linking is read-only and you can disconnect anytime.
-                      </p>
-                    </section>
-                  ) : (
-                    <div className="entity-grid">
-                      {desk.dataSources.map((ds) => (
-                        <article
-                          key={ds.id}
-                          className={`entity-card${['invalid', 'path_missing', 'scan_incomplete'].includes(ds.status) ? ' entity-card-warn' : ''}`}
-                        >
-                          <div className="entity-card-top">
-                            <div>
-                              <div className="entity-badges">
-                                <span
-                                  className={`tag ${
-                                    ds.status === 'header_verified' ? 'tag-ok' : 'tag-warn'
-                                  }`}
-                                >
-                                  {DATA_STATUS[ds.status]}
-                                </span>
-                                <span className="tag tag-amber mono">
-                                  {ds.provider.toUpperCase()}
-                                </span>
-                                <span className="tag tag-muted mono">{ds.schemaType}</span>
-                              </div>
-                              <h3 className="entity-title">{ds.name}</h3>
-                              {ds.scanDetail && <p className="muted">{ds.scanDetail}</p>}
-                            </div>
-                            <div className="row-actions">
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost"
-                                disabled={busy}
-                                onClick={() => runAction(() => api.rescanDataSource(ds.id))}
-                                title="Re-scan filesystem path"
-                              >
-                                <IconRefresh size={13} />
-                                <span>Re-scan</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost-danger"
-                                disabled={busy}
-                                onClick={() => promptDisconnectDataset(ds)}
-                              >
-                                <IconUnplug size={13} />
-                                <span>Disconnect</span>
-                              </button>
-                            </div>
-                          </div>
-
-                          {ds.symbols.length > 0 && <p className="cell-sub">{ds.symbols.join(' · ')}</p>}
-                          <details className="desk-details">
-                            <summary>File details</summary>
-                            <p className="path-pill mono">{ds.path}</p>
-                            <p className="cell-sub">{ds.fileCount.toLocaleString()} files · {formatBytes(ds.totalBytes)}
-                              {ds.detectedFormats.length > 0 && ` · ${ds.detectedFormats.join(', ')}`}</p>
-                            {ds.lastScannedAt && <p className="cell-sub">Last scan {formatUtcTime(ds.lastScannedAt)}</p>}
-                            {ds.sampleFiles.length > 0 && <ul className="sample-files mono">
-                              {ds.sampleFiles.map((file) => <li key={file}>{file}</li>)}
-                            </ul>}
-                          </details>
-                        </article>
-                      ))}
-                    </div>
-                  )}
-
-                </div>
-              )}
-
               {/* 06 AUDIT LOG */}
               {section === 'audit' && (
                 <div className="view-stack">
@@ -1337,18 +1211,6 @@ export default function App() {
           error={modalError}
           onSubmit={(payload: BotCreatePayload) =>
             runAction(() => api.createBot(payload), { closeModal: true, forModal: true })
-          }
-          onClose={closeModal}
-        />
-      )}
-
-      {modal?.kind === 'add-data' && (
-        <AddDataSourceModal
-          sources={desk?.dataSources ?? []}
-          busy={busy}
-          error={modalError}
-          onSubmit={(payload: DataSourceCreatePayload) =>
-            runAction(() => api.createDataSource(payload), { closeModal: true, forModal: true })
           }
           onClose={closeModal}
         />

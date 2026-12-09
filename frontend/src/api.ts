@@ -8,6 +8,7 @@ import type {
   SavedBacktest,
   SimulationRequest,
   SimulationResult,
+  TradeReplay,
   BotCreatePayload,
   DataSourceCreatePayload,
   DeskState,
@@ -137,12 +138,31 @@ export const api = {
     request<HistoricalJob>('/api/backtests/jobs', { method: 'POST', body: JSON.stringify(payload) }),
   backtestJob: (id: string, signal: AbortSignal) =>
     request<HistoricalJob>(`/api/backtests/jobs/${encodeURIComponent(id)}`, { signal }),
-  getBacktest: (id: string, signal: AbortSignal) =>
-    request<SavedBacktest>(`/api/backtests/${encodeURIComponent(id)}`, { signal }),
-  getBacktestDraft: (id: string, signal: AbortSignal) =>
-    request<SavedBacktest>(`/api/backtests/drafts/${encodeURIComponent(id)}`, { signal }),
-  saveBacktestDraft: (id: string) =>
-    request<SavedBacktest>(`/api/backtests/drafts/${encodeURIComponent(id)}/save`, { method: 'POST' }),
+  getBacktest: (id: string, signal?: AbortSignal, includeReplay = false) =>
+    request<SavedBacktest>(
+      `/api/backtests/${encodeURIComponent(id)}?includeReplay=${includeReplay ? 'true' : 'false'}`,
+      { signal },
+    ),
+  getBacktestTradeReplay: (id: string, tradeIndex: number, signal?: AbortSignal) =>
+    request<TradeReplay>(
+      `/api/backtests/${encodeURIComponent(id)}/trades/${tradeIndex}/replay`,
+      { signal },
+    ),
+  getBacktestDraft: (id: string, signal?: AbortSignal, includeReplay = false) =>
+    request<SavedBacktest>(
+      `/api/backtests/drafts/${encodeURIComponent(id)}?includeReplay=${includeReplay ? 'true' : 'false'}`,
+      { signal },
+    ),
+  getBacktestDraftTradeReplay: (id: string, tradeIndex: number, signal?: AbortSignal) =>
+    request<TradeReplay>(
+      `/api/backtests/drafts/${encodeURIComponent(id)}/trades/${tradeIndex}/replay`,
+      { signal },
+    ),
+  saveBacktestDraft: (id: string, includeReplay = false) =>
+    request<SavedBacktest>(
+      `/api/backtests/drafts/${encodeURIComponent(id)}/save?includeReplay=${includeReplay ? 'true' : 'false'}`,
+      { method: 'POST' },
+    ),
   saveBacktestDraftBatch: (batchId: string) =>
     request<SavedBacktest[]>(`/api/backtests/drafts/batch/${encodeURIComponent(batchId)}/save`, { method: 'POST' }),
   discardBacktestDraft: (id: string) =>

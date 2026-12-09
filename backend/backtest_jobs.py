@@ -20,6 +20,7 @@ from .backtests import (
     RunSummary,
     SimulationRequest,
     SimulationResult,
+    TradeReplay,
     build_backtest_detail,
     month_range,
     simulate_backtest,
@@ -28,9 +29,17 @@ from .datasets import discover_downloads
 from .db import DeskStore, DomainError, make_id, utc_now
 from .historical_bars import PRICE_SCALE, epoch
 from .lean_runner import lean_available, run_lean
-from .qqq_structure_shift import OPEN_MINUTE, SYMBOL, archive_header, scheduled_days
+from .nq_structure_shift import (
+    OPEN_MINUTE,
+    SUPPORTED_CONTINUOUS,
+    SUPPORTED_PARENTS,
+    archive_header,
+    load_degraded_dates,
+    resolve_contract_for_day,
+    scheduled_days,
+)
 from .strategy_registry import (
-    DEFAULT_QQQ_SETTINGS,
+    DEFAULT_NQ_SETTINGS,
     StrategyCatalogEntry,
     StrategyRegistration,
     StrategyRunner,
@@ -82,7 +91,7 @@ def engine_options() -> list[EngineOption]:
 class BacktestOptions(BacktestModel):
     engines: list[EngineOption]
     datasets: list[DatasetOption]
-    settings: OpeningSettings = DEFAULT_QQQ_SETTINGS
+    settings: OpeningSettings = DEFAULT_NQ_SETTINGS
     strategies: list[StrategyCatalogEntry] = []
     blueprintPath: str = "docs/strategy-engine-log.md"
 
@@ -103,7 +112,7 @@ def build_options(store: DeskStore) -> BacktestOptions:
     return BacktestOptions(
         engines=engine_options(),
         datasets=[archive.option for archive in local_archives(store).values()],
-        settings=DEFAULT_QQQ_SETTINGS,
+        settings=DEFAULT_NQ_SETTINGS,
         strategies=list_catalog(),
     )
 
@@ -127,7 +136,7 @@ def select_runner(request: HistoricalRunRequest) -> StrategyRunner:
         assert strategy.runner is not None
         return strategy.runner
     engine = next(option for option in engine_options() if option.id == request.engine)
-    if engine.id == "lean" and engine.available and strategy.entry.id == "qqq-opening-structure-shift-v1":
+    if engine.id == "lean" and engine.available and strategy.entry.id == "nq-opening-structure-shift-v1":
         return run_lean
     if engine.available:
         raise DomainError(422, "backtest_engine_incompatible", f"{engine.name} does not support this strategy.")
@@ -142,7 +151,12 @@ def read_blueprint_markdown() -> str:
 
 def local_archives(store: DeskStore) -> dict[str, LocalArchive]:
     discovered = discover_downloads(store.data_roots)
-    inputs = {Path(item["path"]) for item in discovered if item["schemaType"] == "ohlcv-1s" and SYMBOL in item["symbols"]}
+    supported_syms = set(SUPPORTED_PARENTS) | set(SUPPORTED_CONTINUOUS)
+    inputs = {
+        Path(item["path"])
+        for item in discovered
+        if item["schemaType"] == "ohlcv-1s" and supported_syms.intersection(item["symbols"])
+    }
     inputs.update(Path(source.path) for source in store.get_state().dataSources if source.provider == "databento")
     files: set[Path] = set()
     for path in sorted(inputs):
@@ -156,40 +170,50 @@ def local_archives(store: DeskStore) -> dict[str, LocalArchive]:
         except (OSError, RuntimeError):
             continue
 
-    archives: dict[str, LocalArchive] = {}
+    candidates: list[tuple[tuple[int, int, str], LocalArchive]] = []
     for path in sorted(files):
         try:
             if path.resolve() != path or not path.is_file():
                 continue
             header = archive_header(path)
+            degraded_dates = load_degraded_dates(path)
             # Metadata bounds are nominal. Only replay can establish actual bar coverage.
             start = datetime.fromtimestamp(header.start // PRICE_SCALE, timezone.utc).date()
             end = datetime.fromtimestamp((header.end - 1) // PRICE_SCALE, timezone.utc).date()
             month = max(start.replace(day=1), month_range("2000-01")[0])
             months = []
-            mappings = header.mappings[SYMBOL]
             while month <= end and month.year < 2100:
                 key = month.isoformat()[:7]
                 sessions = scheduled_days(key)
-                count = sum(
-                    header.start <= epoch(day, OPEN_MINUTE) * PRICE_SCALE < header.end
-                    and any(mapping["start_date"] <= day < mapping["end_date"] for mapping in mappings)
-                    for day in sessions
-                )
+                count = 0
+                for day in sessions:
+                    if not (header.start <= epoch(day, OPEN_MINUTE) * PRICE_SCALE < header.end):
+                        continue
+                    if day.isoformat() in degraded_dates:
+                        continue
+                    _, inst_id, err = resolve_contract_for_day(header, day)
+                    if not err and inst_id is not None:
+                        count += 1
                 coverage = "outside-range" if not count else "in-range" if count == len(sessions) else "partial"
                 months.append(MonthCoverage(month=key, coverage=coverage))
                 _, month = month_range(key)
-            if not any(month.coverage != "outside-range" for month in months):
+            covered_months = sum(1 for item in months if item.coverage != "outside-range")
+            if not covered_months:
                 continue
             dataset_id = sha256(str(path).encode()).hexdigest()
             info = path.stat()
-            archives[dataset_id] = LocalArchive(path, DatasetOption(
-                id=dataset_id, label=path.name, months=months,
-                archiveSizeBytes=info.st_size, archiveModifiedAt=str(info.st_mtime_ns),
+            is_merged = 0 if ("merged" in path.parent.name.lower() or "outrights" in path.name.lower()) else 1
+            candidates.append((
+                (is_merged, -covered_months, path.name),
+                LocalArchive(path, DatasetOption(
+                    id=dataset_id, label=path.name, months=months,
+                    archiveSizeBytes=info.st_size, archiveModifiedAt=str(info.st_mtime_ns),
+                )),
             ))
         except (OSError, OverflowError, TypeError, ValueError, RuntimeError, ZstdError):
             continue
-    return archives
+    candidates.sort(key=lambda item: item[0])
+    return {archive.option.id: archive for _, archive in candidates}
 
 
 class BacktestJobs:
@@ -249,6 +273,15 @@ class BacktestJobs:
         if draft is None:
             raise DomainError(404, "draft_not_found", "This unsaved draft is no longer in memory (it may have been saved, discarded, or cleared by a server restart).")
         return draft.detail
+
+    def get_draft_trade_replay(self, draft_id: str, trade_index: int) -> TradeReplay:
+        detail = self.get_draft(draft_id)
+        if trade_index < 0 or trade_index >= len(detail.trades):
+            raise DomainError(404, "trade_replay_not_found", "This trade replay could not be found.")
+        replay = detail.trades[trade_index].replay
+        if replay is None:
+            raise DomainError(404, "trade_replay_not_found", "This trade has no saved candle replay.")
+        return replay
 
     def discard_draft(self, draft_id: str) -> list[RunSummary]:
         with self._lock:
@@ -367,7 +400,7 @@ class BacktestJobs:
 def pick_archive(store: DeskStore, request: HistoricalRunRequest) -> LocalArchive:
     archive = local_archives(store).get(request.datasetId)
     if archive is None:
-        raise DomainError(404, "backtest_dataset_missing", "The selected QQQ archive is no longer available.")
+        raise DomainError(404, "backtest_dataset_missing", "The selected NQ archive is no longer available.")
     eligible = {month.month for month in archive.option.months if month.coverage != "outside-range"}
     if any(month not in eligible for month in request.months):
         raise DomainError(422, "backtest_month_unavailable", "Select months within the archive's available date range.")

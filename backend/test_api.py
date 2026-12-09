@@ -422,7 +422,7 @@ class FastApiRouteTests(unittest.TestCase):
 
     def test_delete_and_clear_backtests(self):
         payload = {
-            "strategy": {"name": "QQQ Test", "version": "v1", "parameters": {}, "rules": "Test rules"},
+            "strategy": {"name": "NQ Test", "version": "v1", "parameters": {}, "rules": "Test rules"},
             "dataset": "Test dataset",
             "periodStart": "2025-01-01",
             "periodEnd": "2025-01-31",
@@ -464,9 +464,9 @@ class FastApiRouteTests(unittest.TestCase):
             status, opts = asyncio.run(call_asgi("GET", "/api/backtests/options"))
         self.assertEqual(status, 200)
         ids = {item["id"]: item for item in opts["strategies"]}
-        self.assertIn("qqq-opening-structure-shift-v1", ids)
-        self.assertTrue(ids["qqq-opening-structure-shift-v1"]["runnable"])
-        self.assertNotIn("nq-opening-reversal-v1", ids)
+        self.assertIn("nq-opening-structure-shift-v1", ids)
+        self.assertTrue(ids["nq-opening-structure-shift-v1"]["runnable"])
+        self.assertNotIn("qqq-opening-structure-shift-v1", ids)
 
         status, bp = asyncio.run(call_asgi("GET", "/api/backtests/blueprint"))
         self.assertEqual(status, 200)
@@ -496,7 +496,7 @@ class FastApiRouteTests(unittest.TestCase):
         # Seed two draft runs sharing a batch -> SQLite remains empty until explicit Save
         req = HistoricalRunRequest(datasetId="a" * 64, months=["2025-01", "2025-02"])
         p1 = BacktestCreate(
-            strategy={"name": "QQQ Test", "version": "qqq-opening-structure-shift-v1", "parameters": {}, "rules": "Rules"},
+            strategy={"name": "NQ Test", "version": "nq-opening-structure-shift-v1", "parameters": {}, "rules": "Rules"},
             dataset="Test archive", periodStart="2025-01-01", periodEnd="2025-01-31", executionNotes="Notes",
             pnlBasis="net",
             historical=HistoricalRunSnapshot(batchId="batch_demo", month="2025-01", request=req, archiveSizeBytes=10, archiveModifiedAt="1"),

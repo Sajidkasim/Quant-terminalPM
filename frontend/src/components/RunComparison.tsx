@@ -12,7 +12,7 @@ function metrics(run: SavedBacktest): string[] {
     daily.set(day, (daily.get(day) ?? 0) + trade.netPnlCents)
     const replay = trade.replay
     if (!replay?.shares) continue
-    const risk = Math.abs(replay.entryPrice - replay.stopPrice) * replay.shares
+    const risk = Math.abs(replay.entryPrice - replay.stopPrice) * replay.shares * (replay.pointMultiplier ?? 1)
     if (risk <= 0) continue
     measured += 1
     sumR += trade.netPnlCents / 100 / risk

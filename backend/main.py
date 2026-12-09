@@ -9,7 +9,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .backtests import (
-    BacktestCreate, BacktestDetail, BacktestImport, HistoricalJob, HistoricalRunRequest, RunSummary, SimulationRequest, SimulationResult,
+    BacktestCreate, BacktestDetail, BacktestImport, HistoricalJob, HistoricalRunRequest, RunSummary,
+    SimulationRequest, SimulationResult, TradeReplay,
     parse_trade_csv, simulate_backtest,
 )
 from .backtest_jobs import (
@@ -280,14 +281,29 @@ def save_backtest_draft_batch(request: Request, batch_id: str) -> list[BacktestD
     return BACKTEST_JOBS.save_batch(_store(request), batch_id)
 
 
-@app.get("/api/backtests/drafts/{draft_id}", response_model=BacktestDetail)
-def read_backtest_draft(draft_id: str) -> BacktestDetail:
-    return BACKTEST_JOBS.get_draft(draft_id)
+def _serialize_detail(detail: BacktestDetail, include_replay: bool) -> object:
+    if include_replay:
+        return detail
+    data = detail.model_dump(mode="json")
+    for trade in data.get("trades", []):
+        if trade.get("replay") is not None:
+            trade["replay"]["bars"] = []
+    return JSONResponse(content=data)
 
 
-@app.post("/api/backtests/drafts/{draft_id}/save", response_model=BacktestDetail, status_code=201)
-def save_backtest_draft(request: Request, draft_id: str) -> BacktestDetail:
-    return BACKTEST_JOBS.save_draft(_store(request), draft_id)
+@app.get("/api/backtests/drafts/{draft_id}")
+def read_backtest_draft(draft_id: str, includeReplay: bool = True):
+    return _serialize_detail(BACKTEST_JOBS.get_draft(draft_id), includeReplay)
+
+
+@app.get("/api/backtests/drafts/{draft_id}/trades/{trade_index}/replay", response_model=TradeReplay)
+def read_draft_trade_replay(draft_id: str, trade_index: int) -> TradeReplay:
+    return BACKTEST_JOBS.get_draft_trade_replay(draft_id, trade_index)
+
+
+@app.post("/api/backtests/drafts/{draft_id}/save", status_code=201)
+def save_backtest_draft(request: Request, draft_id: str, includeReplay: bool = True):
+    return _serialize_detail(BACKTEST_JOBS.save_draft(_store(request), draft_id), includeReplay)
 
 
 @app.delete("/api/backtests/drafts/{draft_id}", response_model=list[RunSummary])
@@ -305,9 +321,14 @@ def monte_carlo_draft(draft_id: str, settings: SimulationRequest) -> SimulationR
         SIMULATION_SLOT.release()
 
 
-@app.get("/api/backtests/{run_id}", response_model=BacktestDetail)
-def read_backtest(request: Request, run_id: str) -> BacktestDetail:
-    return _store(request).get_backtest(run_id)
+@app.get("/api/backtests/{run_id}")
+def read_backtest(request: Request, run_id: str, includeReplay: bool = True):
+    return _serialize_detail(_store(request).get_backtest(run_id), includeReplay)
+
+
+@app.get("/api/backtests/{run_id}/trades/{trade_index}/replay", response_model=TradeReplay)
+def read_backtest_trade_replay(request: Request, run_id: str, trade_index: int) -> TradeReplay:
+    return _store(request).get_backtest_trade_replay(run_id, trade_index)
 
 
 @app.delete("/api/backtests/{run_id}", response_model=list[RunSummary])

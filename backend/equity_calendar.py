@@ -36,6 +36,8 @@ def closures(year: int) -> frozenset[date]:
         weekday_in_month(date(year, 9, 1), 0),
         weekday_in_month(date(year, 11, 1), 3, 4),
         observed(date(year, 12, 25)),
+        date(2012, 10, 29),  # Hurricane Sandy (NYSE/NASDAQ closed)
+        date(2012, 10, 30),  # Hurricane Sandy (NYSE/NASDAQ closed)
         date(2018, 12, 5),
         date(2025, 1, 9),
     }

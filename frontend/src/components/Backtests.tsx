@@ -8,11 +8,12 @@ import type {
   SimulationMethod,
   SavedBacktest,
   Strategy,
-  StrategyCatalogEntry,
   StrategySnapshot,
+  TradeReplay,
 } from '../types'
 import { ConfirmModal, ModalFrame } from './Modals'
 import { ChartCredit, EquityChart, TradeChart, exitLabels } from './BacktestCharts'
+import { MonteCarloCharts } from './MonteCarloCharts'
 import { RunComparison } from './RunComparison'
 import { BacktestSettings, monthLabel } from './BacktestSettings'
 
@@ -32,24 +33,63 @@ function tradeUnitMultiplier(
   parameters: StrategySnapshot['parameters'],
   symbol: string,
   replayShares?: number | null,
+  replayPointMultiplier?: number | null,
 ): number | null {
-  if (typeof replayShares === 'number' && replayShares > 0) return replayShares
-  const shares = typeof parameters.shares === 'number' ? parameters.shares : null
+  const mult = typeof replayPointMultiplier === 'number' && replayPointMultiplier > 0
+    ? replayPointMultiplier
+    : typeof parameters.pointMultiplier === 'number'
+      ? parameters.pointMultiplier
+      : typeof parameters.pointValue === 'number'
+        ? parameters.pointValue
+        : (symbol.startsWith('MNQ') ? 2 : symbol.startsWith('NQ') ? 20 : 1)
+  if (typeof replayShares === 'number' && replayShares > 0) return replayShares * mult
   const contracts = typeof parameters.contracts === 'number' ? parameters.contracts : null
-  const pointValue = typeof parameters.pointValue === 'number'
-    ? parameters.pointValue
-    : (symbol.startsWith('NQ') ? 20 : null)
-  return shares ?? (contracts && pointValue ? contracts * pointValue : null)
+  const shares = typeof parameters.shares === 'number' ? parameters.shares : null
+  return contracts ? contracts * mult : shares
 }
 
 const dollars = (cents: number) => formatUsd(cents / 100)
-const errorText = (error: unknown) => error instanceof Error ? error.message : 'The request could not be completed.'
-const categoryLabels: Record<StrategyCatalogEntry['category'], string> = {
-  mean_reversion: 'Mean Reversion',
-  momentum: 'Momentum',
-  breakout: 'Breakout',
-  custom: 'Custom',
+const shortMonthFmt = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' })
+const shortMonth = (ym: string) => shortMonthFmt.format(new Date(`${ym}-01T00:00:00Z`))
+
+function formatPeriodSpan(start: string, end: string): { label: string; months: number; shortSpan: string } {
+  const sYm = start.slice(0, 7)
+  const eYm = end.slice(0, 7)
+  if (sYm === eYm) return { label: monthLabel(sYm), months: 1, shortSpan: '1 mo' }
+  const [sy, sm] = sYm.split('-').map(Number)
+  const [ey, em] = eYm.split('-').map(Number)
+  const count = Math.max(1, (ey - sy) * 12 + (em - sm) + 1)
+  const shortSpan = count >= 24 ? `${(count / 12).toFixed(count % 12 === 0 ? 0 : 1)} yrs` : `${count} mo`
+  return { label: `${shortMonth(sYm)} – ${shortMonth(eYm)}`, months: count, shortSpan }
 }
+
+function calcMaxDrawdownCents(pnls: number[]): number {
+  let equity = 0
+  let peak = 0
+  let dd = 0
+  for (const p of pnls) {
+    equity += p
+    if (equity > peak) peak = equity
+    if (peak - equity > dd) dd = peak - equity
+  }
+  return dd
+}
+
+function compactSettingTags(label: string | null): string[] {
+  if (!label) return []
+  return label
+    .split(' · ')
+    .filter((tag) => !tag.endsWith('/side') && !tag.endsWith(' slip') && !tag.includes('risk ('))
+    .map((tag) =>
+      tag
+        .replace(' ($2/pt)', '')
+        .replace(' ($20/pt)', '')
+        .replace(' trigger', '')
+        .replace(' target', ''),
+    )
+}
+
+const errorText = (error: unknown) => error instanceof Error ? error.message : 'The request could not be completed.'
 
 function extractChatGptPrompt(markdown: string): string {
   const marker = '```text\n'
@@ -73,7 +113,8 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
   const [savedRuns, setSavedRuns] = useState<BacktestSummary[]>()
   const [draftRuns, setDraftRuns] = useState<BacktestSummary[]>([])
   const [strategyFilter, setStrategyFilter] = useState<string>('all')
-  const [runnerStrategyId, setRunnerStrategyId] = useState('qqq-opening-structure-shift-v1')
+  const [listFilter, setListFilter] = useState<'all' | 'drafts' | 'saved'>('all')
+  const [runnerStrategyId, setRunnerStrategyId] = useState('nq-opening-structure-shift-v1')
   const [selected, setSelected] = useState(initialRunId ?? '')
   const [compareOpen, setCompareOpen] = useState(false)
   const [preset, setPreset] = useState<NonNullable<SavedBacktest['historical']>>()
@@ -89,6 +130,7 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
   const [confirmClear, setConfirmClear] = useState<'one' | 'all' | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
+  const [editingRunId, setEditingRunId] = useState('')
 
   const catalog = options?.strategies ?? []
   const activeRunnerStrategy = useMemo(
@@ -97,24 +139,34 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
   )
 
   const allRuns = useMemo(() => [...draftRuns, ...(savedRuns ?? [])], [draftRuns, savedRuns])
+  const runStrategies = useMemo(() => {
+    const map = new Map<string, { id: string; label: string; count: number }>()
+    for (const item of allRuns) {
+      const key = item.strategyVersion || item.strategyName
+      const existing = map.get(key)
+      if (existing) existing.count += 1
+      else {
+        const cat = catalog.find((c) => c.id === item.strategyVersion)
+        map.set(key, { id: key, label: cat?.name ?? item.strategyName, count: 1 })
+      }
+    }
+    return Array.from(map.values())
+  }, [allRuns, catalog])
   const filteredDrafts = useMemo(
-    () => (strategyFilter === 'all' ? draftRuns : draftRuns.filter((item) => item.strategyVersion === strategyFilter)),
+    () => (strategyFilter === 'all' ? draftRuns : draftRuns.filter((item) => (item.strategyVersion || item.strategyName) === strategyFilter)),
     [draftRuns, strategyFilter],
   )
   const filteredSaved = useMemo(
-    () => (strategyFilter === 'all' ? (savedRuns ?? []) : (savedRuns ?? []).filter((item) => item.strategyVersion === strategyFilter)),
+    () => (strategyFilter === 'all' ? (savedRuns ?? []) : (savedRuns ?? []).filter((item) => (item.strategyVersion || item.strategyName) === strategyFilter)),
     [savedRuns, strategyFilter],
   )
   const visibleRuns = useMemo(() => [...filteredDrafts, ...filteredSaved], [filteredDrafts, filteredSaved])
+  const listedRuns = useMemo(
+    () => (listFilter === 'drafts' ? filteredDrafts : listFilter === 'saved' ? filteredSaved : visibleRuns),
+    [listFilter, filteredDrafts, filteredSaved, visibleRuns],
+  )
   const selectedSummary = allRuns.find((item) => item.id === selected)
   const isDraftSelected = selectedSummary ? !selectedSummary.saved : selected.startsWith('draft_')
-  const batchId = selectedSummary?.batchId
-  const months = useMemo(
-    () => (batchId ? allRuns.filter((item) => item.batchId === batchId)
-      .sort((a, b) => a.periodStart.localeCompare(b.periodStart)) : []),
-    [allRuns, batchId],
-  )
-  const unsavedBatchMonths = useMemo(() => months.filter((item) => !item.saved), [months])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -188,6 +240,11 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
     setImportOpen(false)
   }
 
+  function closeSettings() {
+    setSettingsOpen(false)
+    setPreset(undefined)
+  }
+
   function openRunnerForStrategy(strategyId: string) {
     setPreset(undefined)
     setRunnerStrategyId(strategyId)
@@ -195,6 +252,44 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
     window.requestAnimationFrame(() => {
       document.getElementById('backtest-settings')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     })
+  }
+
+  async function editRunFromList(item: BacktestSummary) {
+    setActionError('')
+    setDetailError('')
+    setSelected(item.id)
+    if (run?.summary.id === item.id) {
+      if (!run.historical) {
+        setActionError('This run was imported without editable strategy settings.')
+        return
+      }
+      setPreset({ ...run.historical })
+      setRunnerStrategyId(run.historical.request.strategy)
+      setSettingsOpen(true)
+      window.requestAnimationFrame(() => {
+        document.getElementById('backtest-settings')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      })
+      return
+    }
+    setEditingRunId(item.id)
+    try {
+      const fetched = item.saved ? await api.getBacktest(item.id) : await api.getBacktestDraft(item.id)
+      setRun(fetched)
+      if (!fetched.historical) {
+        setActionError('This run was imported without editable strategy settings.')
+        return
+      }
+      setPreset({ ...fetched.historical })
+      setRunnerStrategyId(fetched.historical.request.strategy)
+      setSettingsOpen(true)
+      window.requestAnimationFrame(() => {
+        document.getElementById('backtest-settings')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      })
+    } catch (error) {
+      setActionError(errorText(error))
+    } finally {
+      setEditingRunId('')
+    }
   }
 
   async function saveDraft(draftId: string) {
@@ -207,31 +302,6 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
       if (selected === draftId) {
         setRun(saved)
         setSelected(saved.summary.id)
-      }
-    } catch (error) {
-      setActionError(errorText(error))
-    } finally {
-      setSavingId('')
-    }
-  }
-
-  async function saveDraftBatch(targetBatchId: string) {
-    setSavingId(`batch:${targetBatchId}`)
-    setActionError('')
-    try {
-      const savedList = await api.saveBacktestDraftBatch(targetBatchId)
-      const savedSummaries = savedList.map((item) => item.summary)
-      setDraftRuns((items) => items.filter((item) => item.batchId !== targetBatchId))
-      setSavedRuns((items) => [
-        ...savedSummaries,
-        ...(items ?? []).filter((item) => !savedSummaries.some((s) => s.id === item.id)),
-      ])
-      if (selectedSummary && !selectedSummary.saved && selectedSummary.batchId === targetBatchId) {
-        const matched = savedList.find((item) => item.summary.periodStart === selectedSummary.periodStart) ?? savedList[0]
-        if (matched) {
-          setRun(matched)
-          setSelected(matched.summary.id)
-        }
       }
     } catch (error) {
       setActionError(errorText(error))
@@ -309,14 +379,13 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
     URL.revokeObjectURL(url)
   }
 
-  const busyAction = Boolean(savingId) || deleting
+  const busyAction = Boolean(savingId) || deleting || Boolean(editingRunId)
 
   return (
     <div className="view-stack backtests">
       <div className="view-header">
         <div>
           <h1>Backtests</h1>
-          <p className="view-sub">Each strategy runs in its own Python module. Runs stay as unsaved drafts until you click Save.</p>
         </div>
         <div className="row-actions">
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setBlueprintOpen(true)}>Strategy spec</button>
@@ -326,90 +395,66 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
             className="btn btn-primary"
             aria-expanded={settingsOpen}
             aria-controls="backtest-settings"
-            onClick={() => setSettingsOpen(!settingsOpen)}
+            onClick={() => {
+              if (settingsOpen) closeSettings()
+              else openRunnerForStrategy(activeRunnerStrategy?.id ?? 'nq-opening-structure-shift-v1')
+            }}
           >
-            {settingsOpen ? 'Hide Settings' : 'Run Backtest'}
+            {settingsOpen ? 'Close' : 'Run backtest'}
           </button>
         </div>
       </div>
 
-      <section className="panel" aria-label="Registered backtest strategies">
-        <div className="panel-header">
-          <div>
-            <h2>Strategy engines ({catalog.length})</h2>
-            <p className="panel-sub">
-              Pick a strategy to run its own isolated bracket rules, or click <strong>Strategy spec</strong> when creating a new algo.
-            </p>
-          </div>
-          {strategyFilter !== 'all' && (
-            <button type="button" className="mini-chip mini-chip-active" onClick={() => setStrategyFilter('all')}>
-              Showing: {catalog.find((s) => s.id === strategyFilter)?.shortName ?? strategyFilter} ×
-            </button>
-          )}
+      {optionsError && (
+        <div className="alert-strip alert-danger" role="alert">
+          <span>{optionsError}</span>
+          <button type="button" className="btn-link" onClick={() => setOptionsReload((v) => v + 1)}>Retry</button>
         </div>
-        {optionsError && (
-          <p className="form-error" role="alert">
-            {optionsError}{' '}
-            <button type="button" className="btn-link" onClick={() => setOptionsReload((v) => v + 1)}>Retry</button>
-          </p>
-        )}
-        {!options && !optionsError && <p className="panel-sub" role="status">Loading registered strategies…</p>}
-        {catalog.length > 0 && (
-          <div className="strategy-catalog-list">
-            {catalog.map((item) => {
-              const savedCount = (savedRuns ?? []).filter((r) => r.strategyVersion === item.id).length
-              const draftCount = draftRuns.filter((r) => r.strategyVersion === item.id).length
-              const isFiltered = strategyFilter === item.id
-              const isRunningTarget = settingsOpen && activeRunnerStrategy?.id === item.id
-              return (
-                <article key={item.id} className={`strategy-catalog-row${isRunningTarget ? ' strategy-catalog-row-active' : ''}`}>
-                  <div className="strategy-catalog-main">
-                    <div className="strategy-catalog-top">
-                      <strong>{item.name}</strong>
-                      <span className="status-pill status-pill-neutral">{categoryLabels[item.category]}</span>
-                      <span className={`status-pill ${item.runnable ? 'status-pill-saved' : 'status-pill-muted'}`}>
-                        {item.runnable ? 'Ready' : 'CLI script'}
-                      </span>
-                      <span className="mono panel-sub">{item.symbol}</span>
-                    </div>
-                    <p className="panel-sub">{item.summary}</p>
-                    <dl className="strategy-rules-mini">
-                      <div><dt>Entry</dt><dd>{item.entryModel}</dd></div>
-                      <div><dt>Stop</dt><dd>{item.stopModel}</dd></div>
-                      <div><dt>Target</dt><dd>{item.targetModel}</dd></div>
-                    </dl>
-                    <p className="strategy-catalog-meta mono">
-                      {item.modulePath} · {item.datasetRequirement} · {savedCount} saved{draftCount ? ` · ${draftCount} unsaved draft${draftCount > 1 ? 's' : ''}` : ''}
-                    </p>
-                  </div>
-                  <div className="strategy-catalog-actions">
-                    {item.runnable ? (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => openRunnerForStrategy(item.id)}
-                      >
-                        Run backtest
-                      </button>
-                    ) : (
-                      <span className="panel-sub mono">CLI only</span>
-                    )}
+      )}
+
+      {catalog.length > 0 && (
+        <section className="strategy-strip-list" aria-label="Registered backtest strategies">
+          {catalog.map((item) => {
+            const savedCount = (savedRuns ?? []).filter((r) => r.strategyVersion === item.id).length
+            const draftCount = draftRuns.filter((r) => r.strategyVersion === item.id).length
+            const isFiltered = strategyFilter === item.id
+            const isFreshOpen = settingsOpen && !preset && activeRunnerStrategy?.id === item.id
+            return (
+              <div key={item.id} className={`strategy-strip${isFreshOpen ? ' strategy-strip-active' : ''}`}>
+                <div className="strategy-strip-left">
+                  <strong>{item.name}</strong>
+                  <span className={`status-pill ${item.runnable ? 'status-pill-saved' : 'status-pill-muted'}`}>
+                    {item.runnable ? 'Ready' : 'CLI'}
+                  </span>
+                  <span className="mono panel-sub">{item.symbol} · {savedCount} saved{draftCount ? ` · ${draftCount} draft` : ''}</span>
+                </div>
+                {catalog.length > 1 && (
+                  <div className="row-actions">
                     {(savedCount > 0 || draftCount > 0) && (
                       <button
                         type="button"
                         className={`btn btn-xs ${isFiltered ? 'btn-primary' : 'btn-ghost'}`}
                         onClick={() => setStrategyFilter(isFiltered ? 'all' : item.id)}
                       >
-                        {isFiltered ? 'Show all runs' : `Filter (${savedCount + draftCount})`}
+                        {isFiltered ? 'All runs' : `Filter (${savedCount + draftCount})`}
+                      </button>
+                    )}
+                    {item.runnable && (
+                      <button
+                        type="button"
+                        className={`btn ${isFreshOpen ? 'btn-ghost' : 'btn-primary'} btn-xs`}
+                        onClick={() => isFreshOpen ? closeSettings() : openRunnerForStrategy(item.id)}
+                      >
+                        {isFreshOpen ? 'Close' : 'Run backtest'}
                       </button>
                     )}
                   </div>
-                </article>
-              )
-            })}
-          </div>
-        )}
-      </section>
+                )}
+              </div>
+            )
+          })}
+        </section>
+      )}
 
       <BacktestSettings
         preset={preset}
@@ -418,7 +463,7 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
         options={options}
         optionsError={optionsError}
         onRetryOptions={() => setOptionsReload((v) => v + 1)}
-        onClose={() => setSettingsOpen(false)}
+        onClose={closeSettings}
         onComplete={completed}
       />
 
@@ -431,163 +476,161 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
 
       {savedRuns && allRuns.length === 0 && <section className="panel empty-panel">
         <h2>No backtests yet</h2>
-        <p>Click <strong>Run backtest</strong> on a strategy above to preview a draft run, or import a historical trade CSV.</p>
+        <p>Click <strong>Run backtest</strong> above to preview a draft run, or import a CSV.</p>
         <button type="button" className="btn btn-primary" onClick={() => setImportOpen(true)}>Import results</button>
       </section>}
 
       {savedRuns && allRuns.length > 0 && (
         <>
-          <div className="backtest-toolbar">
-            <div className="field backtest-selector">
-              <label htmlFor="saved-run">
-                Run log ({filteredDrafts.length ? `${filteredDrafts.length} draft · ` : ''}{filteredSaved.length} saved)
-              </label>
-              <select id="saved-run" value={selected} onChange={(event) => { setDetailError(''); setActionError(''); setSelected(event.target.value) }}>
-                {filteredDrafts.length > 0 && (
-                  <optgroup label={`Unsaved drafts (${filteredDrafts.length})`}>
-                    {filteredDrafts.map((item) => <option key={item.id} value={item.id}>
-                      [DRAFT] {item.strategyName} · {item.periodStart} → {item.periodEnd}{item.settingsLabel ? ` · ${item.settingsLabel}` : ''} · {item.tradeCount} tr · {dollars(item.netPnlCents)}
-                    </option>)}
-                  </optgroup>
+          <section className="panel runs-library" aria-label="Backtest runs">
+            <div className="panel-header runs-library-head">
+              <h2>Backtest runs</h2>
+              <div className="row-actions">
+                {runStrategies.length > 1 && (
+                  <select
+                    className="compact-select"
+                    aria-label="Filter by strategy"
+                    value={strategyFilter}
+                    onChange={(event) => setStrategyFilter(event.target.value)}
+                  >
+                    <option value="all">All strategies ({allRuns.length})</option>
+                    {runStrategies.map((s) => (
+                      <option key={s.id} value={s.id}>{s.label} ({s.count})</option>
+                    ))}
+                  </select>
                 )}
-                {filteredSaved.length > 0 && (
-                  <optgroup label={`Saved runs (${filteredSaved.length})`}>
-                    {filteredSaved.map((item) => <option key={item.id} value={item.id}>
-                      {item.strategyName} · {item.periodStart} → {item.periodEnd}{item.settingsLabel ? ` · ${item.settingsLabel}` : ''} · {item.tradeCount} tr · {dollars(item.netPnlCents)}
-                    </option>)}
-                  </optgroup>
+                <div className="seg-control" role="group" aria-label="Filter runs">
+                  <button type="button" className={`seg-btn${listFilter === 'all' ? ' seg-btn-active' : ''}`}
+                    onClick={() => setListFilter('all')}>All ({visibleRuns.length})</button>
+                  {filteredDrafts.length > 0 && (
+                    <button type="button" className={`seg-btn${listFilter === 'drafts' ? ' seg-btn-active' : ''}`}
+                      onClick={() => setListFilter('drafts')}>Drafts ({filteredDrafts.length})</button>
+                  )}
+                  <button type="button" className={`seg-btn${listFilter === 'saved' ? ' seg-btn-active' : ''}`}
+                    onClick={() => setListFilter('saved')}>Saved ({filteredSaved.length})</button>
+                </div>
+                {draftRuns.length > 1 && (
+                  <button type="button" className="btn btn-ghost-danger btn-xs" disabled={busyAction}
+                    onClick={() => void clearAllDrafts()}>Discard drafts</button>
                 )}
-              </select>
-            </div>
-            <div className="row-actions">
-              {isDraftSelected && selectedSummary && (
-                <button type="button" className="btn btn-primary btn-sm" disabled={busyAction}
-                  onClick={() => void saveDraft(selectedSummary.id)}>
-                  {savingId === selectedSummary.id ? 'Saving…' : 'Save run'}
-                </button>
-              )}
-              {run?.summary.id === selected && run.trades.length > 0 && (
-                <button type="button" className="btn btn-ghost btn-sm" onClick={exportCsv}>Export CSV</button>
-              )}
-              {isDraftSelected && selectedSummary ? (
-                <>
-                  <button type="button" className="btn btn-ghost-danger btn-sm" disabled={busyAction}
-                    onClick={() => void discardDraft(selectedSummary.id)}>Discard</button>
-                  {draftRuns.length > 1 && (
-                    <button type="button" className="btn btn-ghost-danger btn-sm" disabled={busyAction}
-                      onClick={() => void clearAllDrafts()}>Discard all ({draftRuns.length})</button>
-                  )}
-                </>
-              ) : (
-                <>
-                  <button type="button" className="btn btn-ghost-danger btn-sm" disabled={busyAction}
-                    onClick={() => { setDeleteError(''); setConfirmClear('one') }}>Delete run</button>
-                  {savedRuns.length > 1 && (
-                    <button type="button" className="btn btn-ghost-danger btn-sm" disabled={busyAction}
-                      onClick={() => { setDeleteError(''); setConfirmClear('all') }}>Clear saved ({savedRuns.length})</button>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-
-          {!!months.length && <section className="panel" aria-label="Monthly comparison">
-            <div className="panel-header">
-              <div>
-                <h2>Monthly comparison</h2>
-                <p className="panel-sub">Same settings across these months. Drawdown uses closed trades after costs.</p>
+                {savedRuns.length > 1 && (
+                  <button type="button" className="btn btn-ghost-danger btn-xs" disabled={busyAction}
+                    onClick={() => { setDeleteError(''); setConfirmClear('all') }}>Clear saved</button>
+                )}
               </div>
-              {unsavedBatchMonths.length > 0 && batchId && (
-                <button type="button" className="btn btn-primary btn-sm" disabled={busyAction}
-                  onClick={() => void saveDraftBatch(batchId)}>
-                  {savingId === `batch:${batchId}` ? 'Saving…' : `Save all unsaved (${unsavedBatchMonths.length})`}
-                </button>
-              )}
             </div>
-            <div className="table-wrap"><table className="data-table">
-              <thead><tr>
-                <th scope="col">Month</th>
-                <th scope="col">Status</th>
-                <th scope="col">Trades</th>
-                <th scope="col">Win rate</th>
-                <th scope="col">Gross P&amp;L</th>
-                <th scope="col">Net P&amp;L</th>
-                <th scope="col">Net drawdown</th>
-                <th scope="col">Coverage</th>
-                {unsavedBatchMonths.length > 0 && <th scope="col" className="right">Action</th>}
-              </tr></thead>
-              <tbody>{months.map((item) => {
-                const complete = (item.coveredSessions ?? 0) > 0
-                return <tr key={item.id}>
-                  <td><button type="button" className="btn-link" aria-pressed={item.id === selected}
-                    onClick={() => setSelected(item.id)}>{monthLabel(item.periodStart.slice(0, 7))}</button></td>
-                  <td>
-                    <span className={`status-pill ${item.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>
-                      {item.saved ? 'Saved' : 'Draft'}
-                    </span>
-                  </td>
-                  <td>{item.tradeCount}</td>
-                  <td>{item.tradeCount && item.wins !== null ? `${(100 * item.wins / item.tradeCount).toFixed(1)}%` : '—'}</td>
-                  <td>{complete ? moneyOrDash(item.grossPnlCents) : '—'}</td>
-                  <td>{complete ? dollars(item.netPnlCents) : '—'}</td>
-                  <td>{complete ? dollars(item.maxDrawdownCents) : '—'}</td>
-                  <td>{item.coveredSessions ?? 0} covered{item.unavailableSessions ? ` · ${item.unavailableSessions} unavailable` : ''}</td>
-                  {unsavedBatchMonths.length > 0 && (
-                    <td className="right">
-                      {!item.saved ? (
-                        <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction}
-                          onClick={() => void saveDraft(item.id)}>
-                          {savingId === item.id ? 'Saving…' : 'Save'}
-                        </button>
-                      ) : <span className="panel-sub">—</span>}
-                    </td>
-                  )}
-                </tr>
-              })}</tbody>
-              {months.length > 1 && (() => {
-                const totTrades = months.reduce((s, m) => s + m.tradeCount, 0)
-                const totWins = months.reduce((s, m) => s + (m.wins ?? 0), 0)
-                const hasGross = months.some((m) => m.grossPnlCents !== null)
-                const totGross = months.reduce((s, m) => s + (m.grossPnlCents ?? 0), 0)
-                const totNet = months.reduce((s, m) => s + m.netPnlCents, 0)
-                const totCov = months.reduce((s, m) => s + (m.coveredSessions ?? 0), 0)
-                const totUnav = months.reduce((s, m) => s + (m.unavailableSessions ?? 0), 0)
-                const worstDd = Math.max(0, ...months.map((m) => m.maxDrawdownCents))
-                return (
-                  <tfoot>
-                    <tr className="batch-total-row">
-                      <td><strong>Total ({months.length} mo)</strong></td>
-                      <td>—</td>
-                      <td className="mono"><strong>{totTrades}</strong></td>
-                      <td className="mono"><strong>{totTrades ? `${(100 * totWins / totTrades).toFixed(1)}%` : '—'}</strong></td>
-                      <td className="mono"><strong>{hasGross ? dollars(totGross) : '—'}</strong></td>
-                      <td className={`mono ${totNet > 0 ? 'tone-green' : totNet < 0 ? 'tone-red' : ''}`}><strong>{dollars(totNet)}</strong></td>
-                      <td className="mono"><strong>{dollars(worstDd)} peak mo</strong></td>
-                      <td>{totCov} covered{totUnav ? ` · ${totUnav} unav` : ''}</td>
-                      {unsavedBatchMonths.length > 0 && <td />}
-                    </tr>
-                  </tfoot>
-                )
-              })()}
-            </table></div>
-          </section>}
+
+            {listedRuns.length === 0 ? (
+              <p className="panel-sub">No runs match this filter.</p>
+            ) : (
+              <div className="runs-list" role="listbox" aria-label="Select a backtest run">
+                {listedRuns.map((item) => {
+                  const isActive = item.id === selected
+                  const span = formatPeriodSpan(item.periodStart, item.periodEnd)
+                  const tags = compactSettingTags(item.settingsLabel)
+                  const wr = item.tradeCount && item.wins !== null ? `${(100 * item.wins / item.tradeCount).toFixed(1)}%` : '—'
+                  return (
+                    <div
+                      key={item.id}
+                      role="option"
+                      tabIndex={0}
+                      aria-selected={isActive}
+                      className={`run-card-row${isActive ? ' run-card-row-active' : ''}`}
+                      onClick={() => { setDetailError(''); setActionError(''); setSelected(item.id) }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          setDetailError('')
+                          setActionError('')
+                          setSelected(item.id)
+                        }
+                      }}
+                    >
+                      <div className="run-card-main">
+                        <div className="run-card-top">
+                          <span className={`status-pill ${item.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>
+                            {item.saved ? 'Saved' : 'Draft'}
+                          </span>
+                          <strong className="run-card-strategy">{item.strategyName}</strong>
+                          <span className="run-card-sep" aria-hidden="true">·</span>
+                          <span className="run-card-period">{span.label}</span>
+                          <span className="run-card-span mono">{span.shortSpan}</span>
+                        </div>
+                        {tags.length > 0 && (
+                          <div className="run-tag-strip mono">
+                            {tags.map((tag, idx) => <span key={idx} className="run-tag">{tag}</span>)}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="run-card-metrics mono">
+                        <div className="run-card-stat">
+                          <span className="run-card-stat-label">NET P&amp;L</span>
+                          <strong className={item.netPnlCents > 0 ? 'tone-green' : item.netPnlCents < 0 ? 'tone-red' : ''}>
+                            {dollars(item.netPnlCents)}
+                          </strong>
+                        </div>
+                        <div className="run-card-stat">
+                          <span className="run-card-stat-label">MAX DD</span>
+                          <strong>{dollars(item.maxDrawdownCents)}</strong>
+                        </div>
+                        <div className="run-card-stat">
+                          <span className="run-card-stat-label">WIN RATE</span>
+                          <strong>{wr} <span className="muted">({item.tradeCount})</span></strong>
+                        </div>
+                      </div>
+
+                      <div className="run-card-actions run-card-actions-stack" onClick={(event) => event.stopPropagation()}>
+                        {!item.saved ? (
+                          <>
+                            <button type="button" className="btn btn-primary btn-xs" disabled={busyAction}
+                              onClick={() => void saveDraft(item.id)}>
+                              {savingId === item.id ? 'Saving…' : 'Save'}
+                            </button>
+                            <div className="run-card-actions-row">
+                              <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction}
+                                onClick={() => void editRunFromList(item)}>
+                                {editingRunId === item.id ? '…' : 'Edit'}
+                              </button>
+                              <button type="button" className="btn btn-ghost-danger btn-xs" disabled={busyAction}
+                                onClick={() => void discardDraft(item.id)}>Discard</button>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <button type="button" className="btn btn-ghost-danger btn-xs" disabled={busyAction}
+                              onClick={() => {
+                                setSelected(item.id)
+                                setDeleteError('')
+                                setConfirmClear('one')
+                              }}>Delete</button>
+                            <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction}
+                              onClick={() => void editRunFromList(item)}>
+                              {editingRunId === item.id ? 'Loading…' : 'Edit'}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
 
           {run?.summary.id === selected ? (
             <>
-              <div className="row-actions">
-                <button type="button" className="btn btn-ghost" aria-expanded={compareOpen}
-                  onClick={() => setCompareOpen(!compareOpen)}>Compare runs</button>
-                {run.summary.saved && run.historical && <button type="button" className="btn btn-ghost"
-                  onClick={() => {
-                    if (!run.historical) return
-                    setPreset({ ...run.historical })
-                    setRunnerStrategyId(run.historical.request.strategy)
-                    setSettingsOpen(true)
-                    requestAnimationFrame(() => document.querySelector('#backtest-settings')?.scrollIntoView())
-                  }}>Load saved settings</button>}
-              </div>
               {compareOpen && <RunComparison key={selected} run={run} runs={allRuns} />}
-              <RunDetails key={selected} run={run} onPlanBot={() => onPlanBot(run.summary)} />
+              <RunDetails
+                key={selected}
+                run={run}
+                compareOpen={compareOpen}
+                onToggleCompare={() => setCompareOpen((v) => !v)}
+                onExportCsv={run.trades.length > 0 ? exportCsv : undefined}
+                onSaveDraft={!run.summary.saved ? () => void saveDraft(run.summary.id) : undefined}
+                savingDraft={savingId === run.summary.id}
+                onPlanBot={() => onPlanBot(run.summary)}
+              />
             </>
           ) : !detailError && <p role="status">Loading run…</p>}
         </>
@@ -789,39 +832,310 @@ type RunTab = typeof tabs[number][0]
 const moneyOrDash = (value: number | null) => value === null ? '—' : dollars(value)
 const ratio = (value: number | null) => value === null ? '—' : value.toFixed(2)
 
-function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => void }) {
+function RunDetails({
+  run,
+  compareOpen,
+  onToggleCompare,
+  onExportCsv,
+  onSaveDraft,
+  savingDraft,
+  onPlanBot,
+}: {
+  run: SavedBacktest
+  compareOpen: boolean
+  onToggleCompare: () => void
+  onExportCsv?: () => void
+  onSaveDraft?: () => void
+  savingDraft?: boolean
+  onPlanBot: () => void
+}) {
   const [tab, setTab] = useState<RunTab>('performance')
+  const [activeYear, setActiveYear] = useState<string | null>(null)
+  const [activeMonth, setActiveMonth] = useState<string | null>(null)
+  const [breakdownMode, setBreakdownMode] = useState<'year' | 'month'>('year')
+  const [curveDate, setCurveDate] = useState<string | null>(null)
+  const [tradeOutcome, setTradeOutcome] = useState<'all' | 'wins' | 'losses'>('all')
+  const [tradeSide, setTradeSide] = useState<'all' | 'long' | 'short'>('all')
+  const [tradeExit, setTradeExit] = useState<string>('all')
+  const [tradeSort, setTradeSort] = useState<'date_asc' | 'date_desc' | 'pnl_desc' | 'pnl_asc' | 'r_desc' | 'r_asc'>('date_asc')
+  const [tradeQuery, setTradeQuery] = useState('')
+  const [sessionFilter, setSessionFilter] = useState<'all' | 'traded' | 'skipped' | 'unavailable'>('all')
   const [latest, setLatest] = useState(run.simulation)
   const [method, setMethod] = useState<SimulationMethod>(run.simulation?.method ?? 'trade-order-shuffle-v1')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [visible, setVisible] = useState(50)
+  const [visible, setVisible] = useState(200)
   const [selectedTrade, setSelectedTrade] = useState(() => run.trades.findIndex((trade) => trade.replay))
+  const [replayCache, setReplayCache] = useState<Record<number, TradeReplay>>({})
+  const [replayLoading, setReplayLoading] = useState(false)
+  const [replayLoadError, setReplayLoadError] = useState('')
   const [phase, setPhase] = useState({ entered: true, exited: true })
   const handlePhase = useCallback((next: { entered: boolean; exited: boolean }) => {
     setPhase((prev) => (prev.entered === next.entered && prev.exited === next.exited ? prev : next))
   }, [])
+
+  const monthlyRows = useMemo(() => {
+    const map = new Map<string, {
+      month: string
+      trades: number
+      wins: number
+      losses: number
+      grossCents: number
+      hasGross: boolean
+      netCents: number
+      pnls: number[]
+      covered: number
+      skipped: number
+      unavailable: number
+    }>()
+    const ensure = (ym: string) => {
+      let row = map.get(ym)
+      if (!row) {
+        row = { month: ym, trades: 0, wins: 0, losses: 0, grossCents: 0, hasGross: false, netCents: 0, pnls: [], covered: 0, skipped: 0, unavailable: 0 }
+        map.set(ym, row)
+      }
+      return row
+    }
+    for (const s of run.sessions) {
+      const row = ensure(s.date.slice(0, 7))
+      if (s.outcome === 'unavailable') row.unavailable += 1
+      else {
+        row.covered += 1
+        if (s.outcome === 'skipped') row.skipped += 1
+      }
+    }
+    for (const t of run.trades) {
+      const row = ensure(t.closedAt.slice(0, 7))
+      row.trades += 1
+      if (t.netPnlCents > 0) row.wins += 1
+      else if (t.netPnlCents < 0) row.losses += 1
+      row.netCents += t.netPnlCents
+      row.pnls.push(t.netPnlCents)
+      if (t.grossPnlCents != null) {
+        row.hasGross = true
+        row.grossCents += t.grossPnlCents
+      }
+    }
+    return Array.from(map.values())
+      .sort((a, b) => a.month.localeCompare(b.month))
+      .map((row) => ({ ...row, maxDrawdownCents: calcMaxDrawdownCents(row.pnls) }))
+  }, [run.trades, run.sessions])
+
+  const yearlyRows = useMemo(() => {
+    const map = new Map<string, {
+      year: string
+      monthsCount: number
+      trades: number
+      wins: number
+      losses: number
+      grossCents: number
+      hasGross: boolean
+      netCents: number
+      pnls: number[]
+      covered: number
+      skipped: number
+      unavailable: number
+    }>()
+    for (const m of monthlyRows) {
+      const year = m.month.slice(0, 4)
+      let row = map.get(year)
+      if (!row) {
+        row = { year, monthsCount: 0, trades: 0, wins: 0, losses: 0, grossCents: 0, hasGross: false, netCents: 0, pnls: [], covered: 0, skipped: 0, unavailable: 0 }
+        map.set(year, row)
+      }
+      row.monthsCount += 1
+      row.trades += m.trades
+      row.wins += m.wins
+      row.losses += m.losses
+      row.netCents += m.netCents
+      row.pnls.push(...m.pnls)
+      if (m.hasGross) {
+        row.hasGross = true
+        row.grossCents += m.grossCents
+      }
+      row.covered += m.covered
+      row.skipped += m.skipped
+      row.unavailable += m.unavailable
+    }
+    return Array.from(map.values())
+      .sort((a, b) => a.year.localeCompare(b.year))
+      .map((row) => ({ ...row, maxDrawdownCents: calcMaxDrawdownCents(row.pnls) }))
+  }, [monthlyRows])
+
+  const isMultiYear = yearlyRows.length > 1
+  const yearMonths = useMemo(
+    () => (activeYear ? monthlyRows.filter((m) => m.month.startsWith(`${activeYear}-`)) : monthlyRows),
+    [monthlyRows, activeYear],
+  )
+
+  const scopedIndexedTrades = useMemo(() => {
+    const out: Array<{ trade: SavedBacktest['trades'][number]; runIndex: number }> = []
+    for (let i = 0; i < run.trades.length; i++) {
+      const t = run.trades[i]
+      if (activeMonth) {
+        if (t.closedAt.slice(0, 7) !== activeMonth) continue
+      } else if (activeYear) {
+        if (t.closedAt.slice(0, 4) !== activeYear) continue
+      }
+      out.push({ trade: t, runIndex: i })
+    }
+    return out
+  }, [run.trades, activeYear, activeMonth])
+
+  const scopedTrades = useMemo(() => scopedIndexedTrades.map((entry) => entry.trade), [scopedIndexedTrades])
+  const scopedSessions = useMemo(
+    () => (activeMonth
+      ? run.sessions.filter((s) => s.date.slice(0, 7) === activeMonth)
+      : activeYear
+        ? run.sessions.filter((s) => s.date.slice(0, 4) === activeYear)
+        : run.sessions),
+    [run.sessions, activeYear, activeMonth],
+  )
+
   const dailyTotals = useMemo(() => {
     const totals = new Map<string, { count: number; cents: number }>()
-    for (const trade of run.trades) {
+    for (const trade of scopedTrades) {
       const date = trade.closedAt.slice(0, 10)
       const daily = totals.get(date) ?? { count: 0, cents: 0 }
       totals.set(date, { count: daily.count + 1, cents: daily.cents + trade.netPnlCents })
     }
     return totals
-  }, [run.trades])
+  }, [scopedTrades])
+
+  function focusYear(year: string | null, openTab?: RunTab) {
+    setActiveYear(year)
+    setActiveMonth(null)
+    setCurveDate(null)
+    setVisible(200)
+    const targetTrades = year ? run.trades.filter((t) => t.closedAt.slice(0, 4) === year) : run.trades
+    setSelectedTrade(targetTrades.findIndex((t) => t.replay))
+    setPhase({ entered: true, exited: true })
+    if (openTab) setTab(openTab)
+  }
+
+  function focusMonth(ym: string | null, openTab?: RunTab) {
+    setActiveMonth(ym)
+    if (ym) setActiveYear(ym.slice(0, 4))
+    else if (!isMultiYear) setActiveYear(null)
+    setCurveDate(null)
+    setVisible(200)
+    const targetTrades = ym
+      ? run.trades.filter((t) => t.closedAt.slice(0, 7) === ym)
+      : activeYear
+        ? run.trades.filter((t) => t.closedAt.slice(0, 4) === activeYear)
+        : run.trades
+    setSelectedTrade(targetTrades.findIndex((t) => t.replay))
+    setPhase({ entered: true, exited: true })
+    if (openTab) setTab(openTab)
+  }
+
+  function openTradeReplayFromCurve(tradeIndex: number) {
+    setSelectedTrade(tradeIndex)
+    setPhase({ entered: true, exited: true })
+    setTab('trades')
+    window.requestAnimationFrame(() => {
+      document.getElementById('trade-replay-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+  }
+
   const simulation = latest?.method === method ? latest : null
   const { summary, strategy, metrics } = run
-  const trade = run.trades[selectedTrade]
+  const periodSpan = formatPeriodSpan(summary.periodStart, summary.periodEnd)
+  const compactSummaryLine = compactSettingTags(summary.settingsLabel).join(' · ')
+
+  const scopedStats = useMemo(() => {
+    if (!activeMonth && !activeYear) {
+      return {
+        tradeCount: summary.tradeCount,
+        netPnlCents: summary.netPnlCents,
+        maxDrawdownCents: summary.maxDrawdownCents,
+        wins: metrics.wins,
+        losses: metrics.losses,
+        breakeven: metrics.breakeven,
+        positivePnlCents: metrics.positivePnlCents,
+        negativePnlCents: metrics.negativePnlCents,
+        profitFactor: metrics.profitFactor,
+        averageTradeCents: metrics.averageTradeCents,
+        averageWinCents: metrics.averageWinCents,
+        averageLossCents: metrics.averageLossCents,
+        bestTradeCents: metrics.bestTradeCents,
+        worstTradeCents: metrics.worstTradeCents,
+        coveredSessions: metrics.coveredSessions,
+        skippedSessions: metrics.skippedSessions,
+        unavailableSessions: metrics.unavailableSessions,
+        sharpe: metrics.sharpe,
+        sortino: metrics.sortino,
+      }
+    }
+    const pnls = scopedTrades.map((t) => t.netPnlCents)
+    const winsArr = pnls.filter((p) => p > 0)
+    const lossesArr = pnls.filter((p) => p < 0)
+    const pos = winsArr.reduce((a, b) => a + b, 0)
+    const neg = lossesArr.reduce((a, b) => a + Math.abs(b), 0)
+    const net = pnls.reduce((a, b) => a + b, 0)
+    const covered = scopedSessions.filter((s) => s.outcome !== 'unavailable').length
+    const skipped = scopedSessions.filter((s) => s.outcome === 'skipped').length
+    const unavailable = scopedSessions.filter((s) => s.outcome === 'unavailable').length
+    return {
+      tradeCount: scopedTrades.length,
+      netPnlCents: net,
+      maxDrawdownCents: calcMaxDrawdownCents(pnls),
+      wins: winsArr.length,
+      losses: lossesArr.length,
+      breakeven: pnls.filter((p) => p === 0).length,
+      positivePnlCents: pos,
+      negativePnlCents: neg,
+      profitFactor: neg > 0 ? pos / neg : null,
+      averageTradeCents: pnls.length ? net / pnls.length : null,
+      averageWinCents: winsArr.length ? pos / winsArr.length : null,
+      averageLossCents: lossesArr.length ? -neg / lossesArr.length : null,
+      bestTradeCents: pnls.length ? Math.max(...pnls) : null,
+      worstTradeCents: pnls.length ? Math.min(...pnls) : null,
+      coveredSessions: covered,
+      skippedSessions: skipped,
+      unavailableSessions: unavailable,
+      sharpe: null as number | null,
+      sortino: null as number | null,
+    }
+  }, [activeMonth, activeYear, summary, metrics, scopedTrades, scopedSessions])
+
+  const trade = scopedTrades[selectedTrade]
+  const selectedRunIndex = scopedIndexedTrades[selectedTrade]?.runIndex ?? -1
   const pnlLabel = run.pnlBasis === 'gross' ? 'Gross P&L' : run.pnlBasis === 'net' ? 'Net P&L' : 'Reported P&L'
-  const winRate = summary.tradeCount ? `${(100 * metrics.wins / summary.tradeCount).toFixed(1)}%` : '—'
-  const replayOptions = run.trades.flatMap((item, index) => item.replay ? [{ item, index }] : [])
+  const winRate = scopedStats.tradeCount ? `${(100 * scopedStats.wins / scopedStats.tradeCount).toFixed(1)}%` : '—'
+  const replayOptions = scopedTrades.flatMap((item, index) => item.replay ? [{ item, index }] : [])
   const replayPosition = replayOptions.findIndex((opt) => opt.index === selectedTrade)
-  const selectedReplay = trade?.replay ?? null
+  const rawReplay = trade?.replay ?? null
+  const selectedReplay = (selectedRunIndex >= 0 ? replayCache[selectedRunIndex] : undefined) ?? rawReplay
+
+  useEffect(() => {
+    if (tab !== 'trades' || selectedRunIndex < 0 || !rawReplay) return
+    if (rawReplay.bars.length > 0 || replayCache[selectedRunIndex]?.bars.length) {
+      setReplayLoading(false)
+      setReplayLoadError('')
+      return
+    }
+    const controller = new AbortController()
+    setReplayLoading(true)
+    setReplayLoadError('')
+    const fetchReplay = summary.saved ? api.getBacktestTradeReplay : api.getBacktestDraftTradeReplay
+    void fetchReplay(summary.id, selectedRunIndex, controller.signal)
+      .then((loaded) => {
+        if (controller.signal.aborted) return
+        setReplayCache((prev) => ({ ...prev, [selectedRunIndex]: loaded }))
+      })
+      .catch((failure: unknown) => {
+        if (!controller.signal.aborted) setReplayLoadError(errorText(failure))
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setReplayLoading(false)
+      })
+    return () => controller.abort()
+  }, [tab, selectedRunIndex, rawReplay, replayCache, summary.id, summary.saved])
   const selectedRisk = selectedReplay ? Math.abs(selectedReplay.entryPrice - selectedReplay.stopPrice) : 0
   const selectedReward = selectedReplay?.targetPrice != null ? Math.abs(selectedReplay.targetPrice - selectedReplay.entryPrice) : null
   const selectedPlannedR = selectedReward !== null && selectedRisk > 0 ? selectedReward / selectedRisk : null
-  const selectedMult = trade ? tradeUnitMultiplier(strategy.parameters, trade.symbol, selectedReplay?.shares) : null
+  const selectedMult = trade ? tradeUnitMultiplier(strategy.parameters, trade.symbol, selectedReplay?.shares, selectedReplay?.pointMultiplier) : null
   const selectedTotalRisk = selectedMult && selectedRisk > 0 ? selectedRisk * selectedMult : null
   const selectedNetR = trade && selectedTotalRisk ? (trade.netPnlCents / 100) / selectedTotalRisk : null
   const selectedCostCents = trade && trade.grossPnlCents !== null ? trade.grossPnlCents - trade.netPnlCents : null
@@ -835,14 +1149,14 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
   const riskBudgetUsd = accountSizeUsd !== null && riskPercent !== null
     ? (accountSizeUsd * riskPercent) / 100
     : null
-  const stopRisks = run.trades.flatMap(({ replay }) => replay?.shares
-    ? [Math.abs(replay.entryPrice - replay.stopPrice) * replay.shares]
+  const stopRisks = scopedTrades.flatMap(({ replay }) => replay?.shares
+    ? [Math.abs(replay.entryPrice - replay.stopPrice) * replay.shares * (replay.pointMultiplier ?? 1)]
     : [])
   const minStopRisk = stopRisks.length > 0 ? Math.min(...stopRisks) : null
   const maxStopRisk = stopRisks.length > 0 ? Math.max(...stopRisks) : null
-  const endingBalanceUsd = accountSizeUsd !== null ? accountSizeUsd + summary.netPnlCents / 100 : null
-  const returnPct = accountSizeUsd !== null ? ((summary.netPnlCents / 100) / accountSizeUsd) * 100 : null
-  const ddPct = accountSizeUsd !== null ? ((summary.maxDrawdownCents / 100) / accountSizeUsd) * 100 : null
+  const endingBalanceUsd = accountSizeUsd !== null ? accountSizeUsd + scopedStats.netPnlCents / 100 : null
+  const returnPct = accountSizeUsd !== null ? ((scopedStats.netPnlCents / 100) / accountSizeUsd) * 100 : null
+  const ddPct = accountSizeUsd !== null ? ((scopedStats.maxDrawdownCents / 100) / accountSizeUsd) * 100 : null
 
   function inspectTrade(index: number, scroll = true) {
     setSelectedTrade(index)
@@ -854,13 +1168,134 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
     }
   }
   const statPairs: Array<[[string, string, string?], [string, string, string?]]> = [
-    [['Win rate', winRate], ['W / L / Flat', `${metrics.wins} / ${metrics.losses} / ${metrics.breakeven}`]],
-    [['Profit factor', ratio(metrics.profitFactor)], ['Average trade', moneyOrDash(metrics.averageTradeCents), metrics.averageTradeCents !== null ? (metrics.averageTradeCents > 0 ? 'tone-green' : metrics.averageTradeCents < 0 ? 'tone-red' : '') : '']],
-    [['Average win', moneyOrDash(metrics.averageWinCents), 'tone-green'], ['Average loss', moneyOrDash(metrics.averageLossCents), 'tone-red']],
-    [['Best trade', moneyOrDash(metrics.bestTradeCents), 'tone-green'], ['Worst trade', moneyOrDash(metrics.worstTradeCents), 'tone-red']],
-    [['Sharpe', ratio(metrics.sharpe)], ['Sortino', ratio(metrics.sortino)]],
-    [['Gross gains', dollars(metrics.positivePnlCents), 'tone-green'], ['Trade losses', dollars(-metrics.negativePnlCents), metrics.negativePnlCents > 0 ? 'tone-red' : '']],
+    [['Win rate', winRate], ['W / L / Flat', `${scopedStats.wins} / ${scopedStats.losses} / ${scopedStats.breakeven}`]],
+    [['Profit factor', ratio(scopedStats.profitFactor)], ['Average trade', moneyOrDash(scopedStats.averageTradeCents), scopedStats.averageTradeCents !== null ? (scopedStats.averageTradeCents > 0 ? 'tone-green' : scopedStats.averageTradeCents < 0 ? 'tone-red' : '') : '']],
+    [['Average win', moneyOrDash(scopedStats.averageWinCents), 'tone-green'], ['Average loss', moneyOrDash(scopedStats.averageLossCents), 'tone-red']],
+    [['Best trade', moneyOrDash(scopedStats.bestTradeCents), 'tone-green'], ['Worst trade', moneyOrDash(scopedStats.worstTradeCents), 'tone-red']],
+    [['Sharpe', ratio(scopedStats.sharpe)], ['Sortino', ratio(scopedStats.sortino)]],
+    [['Gross gains', dollars(scopedStats.positivePnlCents), 'tone-green'], ['Trade losses', dollars(-scopedStats.negativePnlCents), scopedStats.negativePnlCents > 0 ? 'tone-red' : '']],
   ]
+  const maxAbsMonthNet = Math.max(1, ...yearMonths.map((row) => Math.abs(row.netCents)))
+  const maxAbsYearNet = Math.max(1, ...yearlyRows.map((row) => Math.abs(row.netCents)))
+  const activeScopeLabel = activeMonth
+    ? monthLabel(activeMonth)
+    : activeYear
+      ? activeYear
+      : `${periodSpan.label} · ${periodSpan.shortSpan}`
+
+  const enrichedTrades = useMemo(() => scopedTrades.map((item, index) => {
+    const rep = item.replay
+    const unitMultiplier = tradeUnitMultiplier(strategy.parameters, item.symbol, rep?.shares, rep?.pointMultiplier)
+    const riskPerUnit = rep ? Math.abs(rep.entryPrice - rep.stopPrice) : 0
+    const totalRiskUsd = unitMultiplier && riskPerUnit > 0 ? riskPerUnit * unitMultiplier : null
+    const netR = totalRiskUsd ? (item.netPnlCents / 100) / totalRiskUsd : null
+    const exitKind = rep?.exitKind ?? 'other'
+    const exitLabel = rep ? exitLabels[rep.exitKind] : 'Closed'
+    const sizeLabel = rep?.shares
+      ? `${rep.shares.toLocaleString('en-US')} ${rep.pointMultiplier ? 'ct' : 'sh'}`
+      : unitMultiplier ? `${unitMultiplier}` : '—'
+    return {
+      index,
+      item,
+      rep,
+      side: rep?.side ?? null,
+      exitKind,
+      exitLabel,
+      riskPerUnit,
+      totalRiskUsd,
+      netR,
+      sizeLabel,
+      date: item.closedAt.slice(0, 10),
+    }
+  }), [scopedTrades, strategy.parameters])
+
+  const curveIndex = useMemo(() => {
+    const dates: string[] = []
+    const byDate = new Map<string, {
+      trades: typeof enrichedTrades
+      dayPnlCents: number
+      endingCumCents: number
+      endingDdCents: number
+    }>()
+    let cum = 0
+    let peak = 0
+    for (const row of enrichedTrades) {
+      cum += row.item.netPnlCents
+      peak = Math.max(peak, cum)
+      const dd = peak - cum
+      let bucket = byDate.get(row.date)
+      if (!bucket) {
+        bucket = { trades: [], dayPnlCents: 0, endingCumCents: cum, endingDdCents: dd }
+        byDate.set(row.date, bucket)
+        dates.push(row.date)
+      }
+      bucket.trades.push(row)
+      bucket.dayPnlCents += row.item.netPnlCents
+      bucket.endingCumCents = cum
+      bucket.endingDdCents = dd
+    }
+    return { dates, byDate }
+  }, [enrichedTrades])
+
+  const activeCurveDay = curveDate ? curveIndex.byDate.get(curveDate) ?? null : null
+  const activeCurvePos = curveDate ? curveIndex.dates.indexOf(curveDate) : -1
+
+  const tradeCounts = useMemo(() => {
+    let wins = 0
+    let losses = 0
+    let longs = 0
+    let shorts = 0
+    const exits = new Map<string, { label: string; count: number }>()
+    for (const row of enrichedTrades) {
+      if (row.item.netPnlCents > 0) wins += 1
+      else if (row.item.netPnlCents < 0) losses += 1
+      if (row.side === 'long') longs += 1
+      else if (row.side === 'short') shorts += 1
+      if (row.rep) {
+        const cur = exits.get(row.exitKind)
+        if (cur) cur.count += 1
+        else exits.set(row.exitKind, { label: row.exitLabel, count: 1 })
+      }
+    }
+    return { wins, losses, longs, shorts, exits: Array.from(exits.entries()) }
+  }, [enrichedTrades])
+
+  const filteredTrades = useMemo(() => {
+    const q = tradeQuery.trim().toLowerCase()
+    const list = enrichedTrades.filter((row) => {
+      if (tradeOutcome === 'wins' && row.item.netPnlCents <= 0) return false
+      if (tradeOutcome === 'losses' && row.item.netPnlCents >= 0) return false
+      if (tradeSide !== 'all' && row.side !== tradeSide) return false
+      if (tradeExit !== 'all' && row.exitKind !== tradeExit) return false
+      if (q) {
+        const hay = `${row.date} ${row.item.symbol} ${row.side ?? ''} ${row.exitLabel} ${row.item.reason}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+    if (tradeSort === 'date_asc') return list
+    const sorted = [...list]
+    if (tradeSort === 'date_desc') sorted.reverse()
+    else if (tradeSort === 'pnl_desc') sorted.sort((a, b) => b.item.netPnlCents - a.item.netPnlCents)
+    else if (tradeSort === 'pnl_asc') sorted.sort((a, b) => a.item.netPnlCents - b.item.netPnlCents)
+    else if (tradeSort === 'r_desc') sorted.sort((a, b) => (b.netR ?? -999) - (a.netR ?? -999))
+    else if (tradeSort === 'r_asc') sorted.sort((a, b) => (a.netR ?? 999) - (b.netR ?? 999))
+    return sorted
+  }, [enrichedTrades, tradeOutcome, tradeSide, tradeExit, tradeQuery, tradeSort])
+
+  const hasTradeFilter = tradeOutcome !== 'all' || tradeSide !== 'all' || tradeExit !== 'all' || tradeQuery.trim() !== '' || tradeSort !== 'date_asc'
+  const filteredNetCents = useMemo(
+    () => filteredTrades.reduce((sum, row) => sum + row.item.netPnlCents, 0),
+    [filteredTrades],
+  )
+
+  function resetTradeFilters() {
+    setTradeOutcome('all')
+    setTradeSide('all')
+    setTradeExit('all')
+    setTradeSort('date_asc')
+    setTradeQuery('')
+  }
 
   async function simulate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -882,38 +1317,139 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
   }
 
   return <>
-    <section className="panel backtest-summary" aria-label="Run results">
+    <section className="panel backtest-summary backtest-summary-compact" aria-label="Run results">
       <div className="panel-header">
         <div>
           <div className="strategy-catalog-top">
-            <h2>{strategy.name}</h2>
+            <h2>{summary.strategyName}</h2>
             <span className={`status-pill ${summary.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>
               {summary.saved ? 'Saved' : 'Draft'}
             </span>
+            <span className="run-card-span mono">
+              {activeScopeLabel} · {scopedStats.tradeCount} trades
+            </span>
           </div>
-          <p className="panel-sub">
-            {summary.periodStart} to {summary.periodEnd} · {summary.tradeCount} closed trades
-            {summary.settingsLabel ? ` · ${summary.settingsLabel}` : ''}
+          <p className="panel-sub mono">
+            {compactSummaryLine || strategy.name}
+            {scopedSessions.length > 0 && ` · ${scopedStats.coveredSessions} sessions`}
           </p>
         </div>
-        <button
-          type="button"
-          className="btn btn-ghost"
-          disabled={!summary.saved}
-          title={summary.saved ? undefined : 'Save this run first before planning a bot setup'}
-          onClick={onPlanBot}
-        >
-          Plan Bot Setup
-        </button>
+        <div className="row-actions">
+          {onSaveDraft && (
+            <button type="button" className="btn btn-primary btn-xs" disabled={savingDraft} onClick={onSaveDraft}>
+              {savingDraft ? 'Saving…' : 'Save run'}
+            </button>
+          )}
+          <button type="button" className="btn btn-ghost btn-xs" aria-expanded={compareOpen} onClick={onToggleCompare}>
+            {compareOpen ? 'Hide compare' : 'Compare'}
+          </button>
+          {onExportCsv && (
+            <button type="button" className="btn btn-ghost btn-xs" onClick={onExportCsv}>CSV</button>
+          )}
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            disabled={!summary.saved}
+            title={summary.saved ? undefined : 'Save this run first before planning a bot setup'}
+            onClick={onPlanBot}
+          >
+            Plan Bot
+          </button>
+        </div>
       </div>
-      {run.historical?.request.strategy === 'qqq-opening-structure-shift-v1' &&
-        <p className="panel-sub">QQQ research proxy · U.S. equity shares · simulated QQQ fills and costs</p>}
+
+      {isMultiYear ? (
+        <div className="scope-stack">
+          <div className="month-scope-bar" role="group" aria-label="Filter run by year">
+            <button
+              type="button"
+              className={`month-scope-pill${activeYear === null ? ' month-scope-pill-active' : ''}`}
+              aria-pressed={activeYear === null}
+              onClick={() => focusYear(null)}
+            >
+              <strong>All {yearlyRows.length} yrs</strong>
+              <span className={`mono ${summary.netPnlCents > 0 ? 'tone-green' : summary.netPnlCents < 0 ? 'tone-red' : ''}`}>
+                {dollars(summary.netPnlCents)}
+              </span>
+            </button>
+            {yearlyRows.map((row) => (
+              <button
+                key={row.year}
+                type="button"
+                className={`month-scope-pill${activeYear === row.year ? ' month-scope-pill-active' : ''}`}
+                aria-pressed={activeYear === row.year}
+                onClick={() => focusYear(activeYear === row.year ? null : row.year)}
+              >
+                <span>{row.year}</span>
+                <span className={`mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
+                  {row.netCents >= 0 ? '+' : ''}{dollars(row.netCents)}
+                </span>
+              </button>
+            ))}
+          </div>
+          {activeYear && yearMonths.length > 1 && (
+            <div className="month-scope-bar month-scope-subbar" role="group" aria-label={`Months in ${activeYear}`}>
+              <button
+                type="button"
+                className={`month-scope-pill${activeMonth === null ? ' month-scope-pill-active' : ''}`}
+                aria-pressed={activeMonth === null}
+                onClick={() => focusYear(activeYear)}
+              >
+                <strong>All {activeYear}</strong>
+              </button>
+              {yearMonths.map((row) => (
+                <button
+                  key={row.month}
+                  type="button"
+                  className={`month-scope-pill${activeMonth === row.month ? ' month-scope-pill-active' : ''}`}
+                  aria-pressed={activeMonth === row.month}
+                  onClick={() => focusMonth(activeMonth === row.month ? null : row.month)}
+                >
+                  <span>{shortMonth(row.month).slice(0, 3)}</span>
+                  <span className={`mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
+                    {row.netCents >= 0 ? '+' : ''}{dollars(row.netCents)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : monthlyRows.length > 1 && (
+        <div className="month-scope-bar" role="group" aria-label="Filter run by month">
+          <button
+            type="button"
+            className={`month-scope-pill${activeMonth === null ? ' month-scope-pill-active' : ''}`}
+            aria-pressed={activeMonth === null}
+            onClick={() => focusMonth(null)}
+          >
+            <strong>All {monthlyRows.length} mo</strong>
+            <span className={`mono ${summary.netPnlCents > 0 ? 'tone-green' : summary.netPnlCents < 0 ? 'tone-red' : ''}`}>
+              {dollars(summary.netPnlCents)}
+            </span>
+          </button>
+          {monthlyRows.map((row) => (
+            <button
+              key={row.month}
+              type="button"
+              className={`month-scope-pill${activeMonth === row.month ? ' month-scope-pill-active' : ''}`}
+              aria-pressed={activeMonth === row.month}
+              onClick={() => focusMonth(activeMonth === row.month ? null : row.month)}
+            >
+              <span>{shortMonth(row.month)}</span>
+              <span className={`mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
+                {row.netCents >= 0 ? '+' : ''}{dollars(row.netCents)}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {run.pnlBasis === 'gross' && <p className="backtest-basis">Before fees and slippage</p>}
       <dl className="backtest-metrics backtest-key-metrics">
         <div>
-          <dt>{pnlLabel}</dt>
-          <dd className={summary.netPnlCents < 0 ? 'tone-red' : summary.netPnlCents > 0 ? 'tone-green' : ''}>
-            {dollars(summary.netPnlCents)}
+          <dt>{activeMonth ? `${shortMonth(activeMonth)} ${pnlLabel}` : activeYear ? `${activeYear} ${pnlLabel}` : pnlLabel}</dt>
+          <dd className={scopedStats.netPnlCents < 0 ? 'tone-red' : scopedStats.netPnlCents > 0 ? 'tone-green' : ''}>
+            {dollars(scopedStats.netPnlCents)}
           </dd>
           {returnPct !== null && (
             <span className={`metric-sub mono ${returnPct > 0 ? 'tone-green' : returnPct < 0 ? 'tone-red' : ''}`}>
@@ -926,58 +1462,342 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
             <dt>Ending balance</dt>
             <dd className="mono">{formatUsd(endingBalanceUsd)}</dd>
             <span className="metric-sub mono">
-              {formatUsd(riskBudgetUsd)} risk budget ({riskPercent}%)
+              {riskPercent}% risk{minStopRisk !== null && maxStopRisk !== null
+                ? Math.abs(maxStopRisk - minStopRisk) < 0.005
+                  ? ` · ${formatUsd(minStopRisk)}/tr`
+                  : ` · ${formatUsd(minStopRisk)}–${formatUsd(maxStopRisk)}`
+                : ''}
             </span>
-            {minStopRisk !== null && maxStopRisk !== null && <span className="metric-sub mono">
-              {Math.abs(maxStopRisk - minStopRisk) < 0.005
-                ? `${formatUsd(minStopRisk)} sized stop risk`
-                : `${formatUsd(minStopRisk)} to ${formatUsd(maxStopRisk)} sized stop risk`}
-            </span>}
           </div>
         ) : null}
         <div>
-          <dt>Max closed-trade drawdown</dt>
-          <dd>{dollars(summary.maxDrawdownCents)}</dd>
+          <dt>Max drawdown</dt>
+          <dd>{dollars(scopedStats.maxDrawdownCents)}</dd>
           {ddPct !== null && <span className="metric-sub mono">{ddPct.toFixed(2)}% of account</span>}
         </div>
         <div>
           <dt>Win rate</dt>
           <dd>{winRate}</dd>
           {accountSizeUsd !== null && (
-            <span className="metric-sub mono">{metrics.wins}W / {metrics.losses}L · Sharpe {ratio(metrics.sharpe)}</span>
+            <span className="metric-sub mono">
+              {scopedStats.wins}W / {scopedStats.losses}L{scopedStats.sharpe !== null ? ` · Sharpe ${ratio(scopedStats.sharpe)}` : ''}
+            </span>
           )}
         </div>
-        {accountSizeUsd === null && <div><dt>Sharpe</dt><dd>{ratio(metrics.sharpe)}</dd></div>}
+        {accountSizeUsd === null && <div><dt>Sharpe</dt><dd>{ratio(scopedStats.sharpe)}</dd></div>}
       </dl>
-      <p className="panel-sub">
-        {run.sessions.length ? `${metrics.coveredSessions} covered sessions · ${metrics.skippedSessions} valid skips · ${metrics.unavailableSessions} unavailable`
-          : 'Session coverage unavailable. Daily risk ratios require a coverage log.'}
-      </p>
     </section>
 
     <div className="filter-bar research-tabs" role="group" aria-label="Run view">
       {tabs.map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key}
         className={`filter-pill${tab === key ? ' filter-pill-active' : ''}`} onClick={() => setTab(key)}>{label}</button>)}
+      {(activeMonth || activeYear) && (
+        <button type="button" className="mini-chip mini-chip-active" onClick={() => focusYear(null)}>
+          ← Back to full run ({isMultiYear ? `${yearlyRows.length} yrs` : `${monthlyRows.length} mo`})
+        </button>
+      )}
     </div>
 
     {tab === 'performance' && <>
       <div className="chart-workbench">
-        <EquityChart trades={run.trades} startingBalanceUsd={accountSizeUsd} />
-        <aside className="telemetry-rail" aria-label="Trade statistics">
-          {statPairs.map(([left, right], idx) => (
-            <div className="telemetry-tile" key={idx}>
-              <div>
-                <span className="telemetry-label">{left[0]}</span>
-                <span className={`telemetry-val mono ${left[2] ?? ''}`}>{left[1]}</span>
+        <EquityChart
+          trades={scopedTrades}
+          startingBalanceUsd={accountSizeUsd}
+          selectedDate={curveDate}
+          onSelectDate={setCurveDate}
+          subtitle={activeMonth
+            ? `${monthLabel(activeMonth)} · ${scopedTrades.length} closed trades · UTC`
+            : activeYear
+              ? `${activeYear} · ${scopedTrades.length} closed trades · UTC`
+              : `${periodSpan.label} (${periodSpan.shortSpan}) · ${scopedTrades.length} closed trades · UTC`}
+        />
+        <aside className="telemetry-rail" aria-label={activeCurveDay ? 'Selected day trades' : 'Trade statistics'}>
+          {activeCurveDay && curveDate ? (
+            <section className="day-inspector-card" aria-label={`Trades on ${curveDate}`}>
+              <div className="day-inspector-head">
+                <div>
+                  <span className="day-inspector-eyebrow mono">SELECTED DAY</span>
+                  <div className="day-inspector-title-row">
+                    <strong className="mono">{curveDate}</strong>
+                    <span className={`mono day-inspector-pnl ${activeCurveDay.dayPnlCents > 0 ? 'tone-green' : activeCurveDay.dayPnlCents < 0 ? 'tone-red' : ''}`}>
+                      {activeCurveDay.dayPnlCents >= 0 ? '+' : ''}{dollars(activeCurveDay.dayPnlCents)}
+                    </span>
+                  </div>
+                </div>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    aria-label="Previous traded day"
+                    disabled={activeCurvePos <= 0}
+                    onClick={() => setCurveDate(curveIndex.dates[activeCurvePos - 1])}
+                  >←</button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    aria-label="Next traded day"
+                    disabled={activeCurvePos < 0 || activeCurvePos >= curveIndex.dates.length - 1}
+                    onClick={() => setCurveDate(curveIndex.dates[activeCurvePos + 1])}
+                  >→</button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    aria-label="Back to overall statistics"
+                    onClick={() => setCurveDate(null)}
+                  >Stats ×</button>
+                </div>
               </div>
-              <div>
-                <span className="telemetry-label">{right[0]}</span>
-                <span className={`telemetry-val mono ${right[2] ?? ''}`}>{right[1]}</span>
+
+              <div className="day-inspector-list">
+                {activeCurveDay.trades.map((row) => (
+                  <div key={row.index} className="day-trade-card">
+                    <div className="day-trade-top">
+                      <div className="day-trade-badges">
+                        {row.side && (
+                          <span className={`side-pill ${row.side === 'long' ? 'side-pill-long' : 'side-pill-short'}`}>
+                            {row.side.toUpperCase()}
+                          </span>
+                        )}
+                        <strong className="mono">{row.item.symbol || '—'}</strong>
+                        {row.sizeLabel !== '—' && <span className="mono muted">{row.sizeLabel}</span>}
+                      </div>
+                      <span className={`exit-pill exit-pill-${row.exitKind}`}>{row.exitLabel}</span>
+                    </div>
+
+                    <dl className="day-trade-grid mono">
+                      <div>
+                        <dt>Net P&amp;L</dt>
+                        <dd className={row.item.netPnlCents > 0 ? 'tone-green' : row.item.netPnlCents < 0 ? 'tone-red' : ''}>
+                          {row.item.netPnlCents >= 0 ? '+' : ''}{dollars(row.item.netPnlCents)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Net R</dt>
+                        <dd className={row.netR !== null ? (row.netR > 0 ? 'tone-green' : row.netR < 0 ? 'tone-red' : '') : 'muted'}>
+                          {row.netR !== null ? `${row.netR >= 0 ? '+' : ''}${row.netR.toFixed(2)}R` : '—'}
+                        </dd>
+                      </div>
+                      {row.rep && (
+                        <>
+                          <div>
+                            <dt>Entry → Exit</dt>
+                            <dd>{row.rep.entryPrice.toFixed(2)} → {row.rep.exitPrice.toFixed(2)}</dd>
+                          </div>
+                          <div>
+                            <dt>Stop / Risk</dt>
+                            <dd>{row.rep.stopPrice.toFixed(2)}{row.totalRiskUsd ? ` (${formatUsd(row.totalRiskUsd)})` : ''}</dd>
+                          </div>
+                        </>
+                      )}
+                    </dl>
+
+                    {row.item.reason && (
+                      <p className="day-trade-reason" title={row.item.reason}>{row.item.reason}</p>
+                    )}
+
+                    {row.rep && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs day-trade-replay-btn"
+                        onClick={() => openTradeReplayFromCurve(row.index)}
+                      >
+                        Open candle replay →
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
-            </div>
-          ))}
+
+              <div className="day-inspector-foot mono">
+                <span>Day {activeCurvePos + 1} / {curveIndex.dates.length}</span>
+                <span>
+                  {accountSizeUsd !== null
+                    ? `Bal ${formatUsd(accountSizeUsd + activeCurveDay.endingCumCents / 100)}`
+                    : `Net ${dollars(activeCurveDay.endingCumCents)}`}
+                  {activeCurveDay.endingDdCents > 0 ? ` · DD ${dollars(activeCurveDay.endingDdCents)}` : ''}
+                </span>
+              </div>
+            </section>
+          ) : (
+            statPairs.map(([left, right], idx) => (
+              <div className="telemetry-tile" key={idx}>
+                <div>
+                  <span className="telemetry-label">{left[0]}</span>
+                  <span className={`telemetry-val mono ${left[2] ?? ''}`}>{left[1]}</span>
+                </div>
+                <div>
+                  <span className="telemetry-label">{right[0]}</span>
+                  <span className={`telemetry-val mono ${right[2] ?? ''}`}>{right[1]}</span>
+                </div>
+              </div>
+            ))
+          )}
         </aside>
       </div>
+
+      {monthlyRows.length > 1 && (
+        <section className="panel" aria-label={isMultiYear && !activeYear && breakdownMode === 'year' ? 'Yearly breakdown' : 'Monthly breakdown'}>
+          <div className="panel-header">
+            <h2>
+              {isMultiYear && !activeYear && breakdownMode === 'year'
+                ? `Yearly breakdown (${yearlyRows.length} years)`
+                : activeYear
+                  ? `Monthly breakdown · ${activeYear} (${yearMonths.length} mo)`
+                  : `Monthly breakdown (${monthlyRows.length} months)`}
+            </h2>
+            <div className="row-actions">
+              {isMultiYear && !activeYear && (
+                <div className="seg-control" role="group" aria-label="Breakdown granularity">
+                  <button type="button" className={`seg-btn${breakdownMode === 'year' ? ' seg-btn-active' : ''}`}
+                    onClick={() => setBreakdownMode('year')}>By year</button>
+                  <button type="button" className={`seg-btn${breakdownMode === 'month' ? ' seg-btn-active' : ''}`}
+                    onClick={() => setBreakdownMode('month')}>By month</button>
+                </div>
+              )}
+              {(activeMonth || activeYear) && (
+                <button type="button" className="btn btn-ghost btn-xs" onClick={() => focusYear(null)}>
+                  Full run
+                </button>
+              )}
+            </div>
+          </div>
+          {isMultiYear && !activeYear && breakdownMode === 'year' ? (
+            <div className="table-wrap"><table className="data-table">
+              <thead><tr>
+                <th scope="col">Year</th>
+                <th scope="col" className="num">Months</th>
+                <th scope="col" className="num">Trades</th>
+                <th scope="col" className="num">Win rate</th>
+                <th scope="col" className="num">Gross P&amp;L</th>
+                <th scope="col" className="num">Net P&amp;L</th>
+                <th scope="col">Visual</th>
+                <th scope="col" className="num">Year DD</th>
+                <th scope="col">Coverage</th>
+                <th scope="col" className="right">Drill-down</th>
+              </tr></thead>
+              <tbody>{yearlyRows.map((row) => {
+                const barPct = Math.max(4, Math.round((Math.abs(row.netCents) / maxAbsYearNet) * 100))
+                return (
+                  <tr
+                    key={row.year}
+                    className="trade-row-clickable"
+                    onClick={() => focusYear(row.year)}
+                  >
+                    <td><strong className="mono">{row.year}</strong></td>
+                    <td className="num mono">{row.monthsCount}</td>
+                    <td className="num mono">{row.trades}</td>
+                    <td className="num mono">{row.trades ? `${(100 * row.wins / row.trades).toFixed(1)}%` : '—'}</td>
+                    <td className="num mono">{row.hasGross ? dollars(row.grossCents) : '—'}</td>
+                    <td className={`num mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
+                      <strong>{dollars(row.netCents)}</strong>
+                    </td>
+                    <td className="month-bar-cell">
+                      <div className="month-mini-bar">
+                        <span
+                          className={`month-mini-fill ${row.netCents >= 0 ? 'month-mini-pos' : 'month-mini-neg'}`}
+                          style={{ width: `${barPct}%` }}
+                        />
+                      </div>
+                    </td>
+                    <td className="num mono">{dollars(row.maxDrawdownCents)}</td>
+                    <td className="panel-sub">{row.covered} covered{row.unavailable ? ` · ${row.unavailable} unav` : ''}</td>
+                    <td className="right" onClick={(event) => event.stopPropagation()}>
+                      <button type="button" className="btn btn-ghost btn-xs"
+                        onClick={() => focusYear(row.year)}>
+                        Months →
+                      </button>
+                    </td>
+                  </tr>
+                )
+              })}</tbody>
+              <tfoot>
+                <tr className="batch-total-row">
+                  <td><strong>Full run ({yearlyRows.length} yrs)</strong></td>
+                  <td className="num mono"><strong>{monthlyRows.length}</strong></td>
+                  <td className="num mono"><strong>{summary.tradeCount}</strong></td>
+                  <td className="num mono"><strong>{summary.tradeCount ? `${(100 * metrics.wins / summary.tradeCount).toFixed(1)}%` : '—'}</strong></td>
+                  <td className="num mono"><strong>{summary.grossPnlCents != null ? dollars(summary.grossPnlCents) : '—'}</strong></td>
+                  <td className={`num mono ${summary.netPnlCents > 0 ? 'tone-green' : summary.netPnlCents < 0 ? 'tone-red' : ''}`}>
+                    <strong>{dollars(summary.netPnlCents)}</strong>
+                  </td>
+                  <td />
+                  <td className="num mono"><strong>{dollars(summary.maxDrawdownCents)}</strong></td>
+                  <td>{metrics.coveredSessions} covered{metrics.unavailableSessions ? ` · ${metrics.unavailableSessions} unav` : ''}</td>
+                  <td />
+                </tr>
+              </tfoot>
+            </table></div>
+          ) : (
+          <div className={`table-wrap${yearMonths.length > 18 ? ' trades-scroll-wrap' : ''}`}><table className="data-table">
+            <thead><tr>
+              <th scope="col">Month</th>
+              <th scope="col" className="num">Trades</th>
+              <th scope="col" className="num">Win rate</th>
+              <th scope="col" className="num">Gross P&amp;L</th>
+              <th scope="col" className="num">Net P&amp;L</th>
+              <th scope="col">Visual</th>
+              <th scope="col" className="num">Month DD</th>
+              <th scope="col">Coverage</th>
+              <th scope="col" className="right">Drill-down</th>
+            </tr></thead>
+            <tbody>{yearMonths.map((row) => {
+              const isFocused = activeMonth === row.month
+              const barPct = Math.max(4, Math.round((Math.abs(row.netCents) / maxAbsMonthNet) * 100))
+              return (
+                <tr
+                  key={row.month}
+                  className={`trade-row-clickable${isFocused ? ' trade-row-active' : ''}`}
+                  onClick={() => focusMonth(isFocused ? null : row.month)}
+                >
+                  <td><strong>{monthLabel(row.month)}</strong></td>
+                  <td className="num mono">{row.trades}</td>
+                  <td className="num mono">{row.trades ? `${(100 * row.wins / row.trades).toFixed(1)}%` : '—'}</td>
+                  <td className="num mono">{row.hasGross ? dollars(row.grossCents) : '—'}</td>
+                  <td className={`num mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
+                    <strong>{dollars(row.netCents)}</strong>
+                  </td>
+                  <td className="month-bar-cell">
+                    <div className="month-mini-bar">
+                      <span
+                        className={`month-mini-fill ${row.netCents >= 0 ? 'month-mini-pos' : 'month-mini-neg'}`}
+                        style={{ width: `${barPct}%` }}
+                      />
+                    </div>
+                  </td>
+                  <td className="num mono">{dollars(row.maxDrawdownCents)}</td>
+                  <td className="panel-sub">{row.covered} covered{row.unavailable ? ` · ${row.unavailable} unav` : ''}</td>
+                  <td className="right" onClick={(event) => event.stopPropagation()}>
+                    <button type="button" className="btn btn-ghost btn-xs"
+                      onClick={() => focusMonth(row.month, 'trades')}>
+                      Replay →
+                    </button>
+                  </td>
+                </tr>
+              )
+            })}</tbody>
+            <tfoot>
+              <tr className="batch-total-row">
+                <td><strong>{activeYear ? `${activeYear} (${yearMonths.length} mo)` : `Full run (${monthlyRows.length} mo)`}</strong></td>
+                <td className="num mono"><strong>{scopedStats.tradeCount}</strong></td>
+                <td className="num mono"><strong>{winRate}</strong></td>
+                <td className="num mono"><strong>{!activeYear && !activeMonth && summary.grossPnlCents != null ? dollars(summary.grossPnlCents) : '—'}</strong></td>
+                <td className={`num mono ${scopedStats.netPnlCents > 0 ? 'tone-green' : scopedStats.netPnlCents < 0 ? 'tone-red' : ''}`}>
+                  <strong>{dollars(scopedStats.netPnlCents)}</strong>
+                </td>
+                <td />
+                <td className="num mono"><strong>{dollars(scopedStats.maxDrawdownCents)}</strong></td>
+                <td>{scopedStats.coveredSessions} covered{scopedStats.unavailableSessions ? ` · ${scopedStats.unavailableSessions} unav` : ''}</td>
+                <td className="right">
+                  {(activeMonth || activeYear) && (
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => focusYear(null)}>All</button>
+                  )}
+                </td>
+              </tr>
+            </tfoot>
+          </table></div>
+          )}
+        </section>
+      )}
       <details className="desk-details">
         <summary>How metrics are calculated</summary>
         <p className="panel-sub">Sharpe and Sortino use daily closed-trade P&amp;L at a fixed capital basis, a zero benchmark, and annualization by the square root of 252. Covered no-trade dates count as zero. Dates with unavailable data are excluded. A short sample can make both ratios unstable.</p>
@@ -1030,7 +1850,22 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
                 </div>
               </div>
             </div>
-            <TradeChart key={`${summary.id}-${selectedTrade}`} replay={selectedReplay} onPlaybackPhase={handlePhase} />
+            {selectedReplay.bars.length > 0 ? (
+              <TradeChart
+                key={`${summary.id}-${selectedRunIndex}`}
+                replay={selectedReplay}
+                netPnlCents={trade.netPnlCents}
+                onPlaybackPhase={handlePhase}
+              />
+            ) : (
+              <div className="replay-loading-box mono" role="status">
+                {replayLoadError
+                  ? <span className="tone-red">{replayLoadError}</span>
+                  : replayLoading
+                    ? 'Loading candle replay…'
+                    : 'Preparing candle replay…'}
+              </div>
+            )}
             {selectedReplay.modeledEntryAt != null && <p className="panel-sub">
               Markers align to candles. Exact times in New York time.
               {phase.entered && selectedReplay.signalConfirmedAt != null && ` Signal confirmed ${nyClock.format(selectedReplay.signalConfirmedAt * 1000)}.`}
@@ -1058,24 +1893,24 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
             <div className="telemetry-tile">
               <div>
                 <span className="telemetry-label">Entry price</span>
-                <span className="telemetry-val mono">{phase.entered ? `$${selectedReplay.entryPrice.toFixed(2)}` : '—'}</span>
+                <span className="telemetry-val mono">{phase.entered ? (selectedReplay.pointMultiplier ? selectedReplay.entryPrice.toFixed(2) : `$${selectedReplay.entryPrice.toFixed(2)}`) : '—'}</span>
               </div>
               <div>
                 <span className="telemetry-label">Exit price</span>
-                <span className="telemetry-val mono">{phase.exited ? `$${selectedReplay.exitPrice.toFixed(2)}` : '—'}</span>
+                <span className="telemetry-val mono">{phase.exited ? (selectedReplay.pointMultiplier ? selectedReplay.exitPrice.toFixed(2) : `$${selectedReplay.exitPrice.toFixed(2)}`) : '—'}</span>
               </div>
             </div>
             <div className="telemetry-tile">
               <div>
                 <span className="telemetry-label">Stop loss</span>
-                <span className="telemetry-val mono tone-red">{phase.entered ? `$${selectedReplay.stopPrice.toFixed(2)}` : '—'}</span>
+                <span className="telemetry-val mono tone-red">{phase.entered ? (selectedReplay.pointMultiplier ? selectedReplay.stopPrice.toFixed(2) : `$${selectedReplay.stopPrice.toFixed(2)}`) : '—'}</span>
               </div>
               <div>
-                <span className="telemetry-label">{selectedTotalRisk !== null && selectedReplay.shares ? 'Planned risk' : 'Risk / share'}</span>
+                <span className="telemetry-label">{selectedTotalRisk !== null && selectedReplay.shares ? 'Planned risk' : 'Risk / unit'}</span>
                 <span className="telemetry-val mono">
                   {selectedTotalRisk !== null && selectedReplay.shares
                     ? formatUsd(selectedTotalRisk)
-                    : `$${selectedRisk.toFixed(2)}`}
+                    : `${selectedRisk.toFixed(2)} pt`}
                 </span>
               </div>
             </div>
@@ -1083,7 +1918,7 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
               <div>
                 <span className="telemetry-label">Target</span>
                 <span className="telemetry-val mono tone-green">
-                  {selectedReplay.targetPrice != null ? (phase.entered ? `$${selectedReplay.targetPrice.toFixed(2)}` : '—') : 'None'}
+                  {selectedReplay.targetPrice != null ? (phase.entered ? (selectedReplay.pointMultiplier ? selectedReplay.targetPrice.toFixed(2) : `$${selectedReplay.targetPrice.toFixed(2)}`) : '—') : 'None'}
                 </span>
               </div>
               <div>
@@ -1126,10 +1961,14 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
             <dl className="sequence-kv">
               <div><dt>Session date</dt><dd className="mono">{trade.closedAt.slice(0, 10)}</dd></div>
               <div><dt>Position size</dt><dd className="mono">
-                {selectedReplay.shares ? `${selectedReplay.shares.toLocaleString('en-US')} sh ($${selectedRisk.toFixed(2)}/sh stop)` : `${selectedMult ?? '—'} sh`}
+                {selectedReplay.shares
+                  ? selectedReplay.pointMultiplier
+                    ? `${selectedReplay.shares.toLocaleString('en-US')} ct (${selectedRisk.toFixed(2)} pts · $${selectedReplay.pointMultiplier}/pt)`
+                    : `${selectedReplay.shares.toLocaleString('en-US')} sh ($${selectedRisk.toFixed(2)}/sh stop)`
+                  : `${selectedMult ?? '—'}`}
               </dd></div>
-              {selectedReplay.shares && <div><dt>Opening position value</dt><dd className="mono">
-                {formatUsd(selectedReplay.entryPrice * selectedReplay.shares)}
+              {selectedReplay.shares && <div><dt>{selectedReplay.pointMultiplier ? 'Opening notional' : 'Opening position value'}</dt><dd className="mono">
+                {formatUsd(selectedReplay.entryPrice * selectedReplay.shares * (selectedReplay.pointMultiplier ?? 1))}
               </dd></div>}
               <div><dt>Gross P&amp;L</dt><dd className="mono">{trade.grossPnlCents !== null ? dollars(trade.grossPnlCents) : '—'}</dd></div>
               <div><dt>Costs deducted</dt><dd className="mono">{selectedCostCents !== null ? dollars(-selectedCostCents) : '—'}</dd></div>
@@ -1148,103 +1987,185 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
               <li>
                 <span className="seq-tag seq-tag-entry">ENTRY</span>
                 <span className="mono">{nyClock.format(selectedReplay.entryTime * 1000)} NY</span>
-                <span>{selectedReplay.side === 'long' ? 'Long' : 'Short'} next-bar open @ ${selectedReplay.entryPrice.toFixed(2)} (stop ${selectedReplay.stopPrice.toFixed(2)})</span>
+                <span>{selectedReplay.side === 'long' ? 'Long' : 'Short'} next-bar open @ {selectedReplay.pointMultiplier ? selectedReplay.entryPrice.toFixed(2) : `$${selectedReplay.entryPrice.toFixed(2)}`} (stop {selectedReplay.pointMultiplier ? selectedReplay.stopPrice.toFixed(2) : `$${selectedReplay.stopPrice.toFixed(2)}`})</span>
               </li>
               <li>
                 <span className="seq-tag seq-tag-exit">EXIT</span>
                 <span className="mono">{nyClock.format(selectedReplay.exitTime * 1000)} NY</span>
-                <span>{exitLabels[selectedReplay.exitKind]} @ ${selectedReplay.exitPrice.toFixed(2)} · {dollars(trade.netPnlCents)}</span>
+                <span>{exitLabels[selectedReplay.exitKind]} @ {selectedReplay.pointMultiplier ? selectedReplay.exitPrice.toFixed(2) : `$${selectedReplay.exitPrice.toFixed(2)}`} · {dollars(trade.netPnlCents)}</span>
               </li>
             </ol>
             {trade.reason && <p className="trade-focus-reason">{trade.reason}</p>}
           </section>
         </div>
       </>}
-      <section className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Closed trades ({run.trades.length})</h2>
-            {!!replayOptions.length && <p className="panel-sub">Click any trade row to load it in the replay chart above.</p>}
+      <section className="panel trades-ledger-panel">
+        <div className="panel-header trades-ledger-head">
+          <div className="strategy-catalog-top">
+            <h2>Closed trades ({scopedTrades.length}){activeMonth ? ` · ${monthLabel(activeMonth)}` : ''}</h2>
+            {hasTradeFilter && (
+              <span className={`run-card-span mono ${filteredNetCents > 0 ? 'tone-green' : filteredNetCents < 0 ? 'tone-red' : ''}`}>
+                Showing {filteredTrades.length} · {filteredNetCents >= 0 ? '+' : ''}{dollars(filteredNetCents)}
+              </span>
+            )}
           </div>
+          {hasTradeFilter && (
+            <button type="button" className="btn btn-ghost btn-xs" onClick={resetTradeFilters}>Reset filters</button>
+          )}
         </div>
-        {run.trades.length ? <>
-          {!replayOptions.length && <p className="panel-sub">This run has a trade log. Candle replay requires saved market bars and fill prices.</p>}
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th scope="col">Closed (UTC)</th>
-                  <th scope="col">Symbol</th>
-                  {!!replayOptions.length && <th scope="col" className="num">Size</th>}
-                  {!!replayOptions.length && <th scope="col" className="num">Entry → Exit</th>}
-                  {!!replayOptions.length && <th scope="col" className="num">Stop / Risk</th>}
-                  {!!replayOptions.length && <th scope="col" className="num">Net R</th>}
-                  <th scope="col" className="num">{pnlLabel}</th>
-                  <th scope="col">Reason</th>
-                  {!!replayOptions.length && <th scope="col" className="right">Replay</th>}
-                </tr>
-              </thead>
-              <tbody>{run.trades.slice(0, visible).map((item, index) => {
-                const rep = item.replay
-                const unitMultiplier = tradeUnitMultiplier(strategy.parameters, item.symbol, rep?.shares)
-                const riskPerUnit = rep ? Math.abs(rep.entryPrice - rep.stopPrice) : 0
-                const totalRiskUsd = unitMultiplier && riskPerUnit > 0 ? riskPerUnit * unitMultiplier : null
-                const netR = totalRiskUsd ? (item.netPnlCents / 100) / totalRiskUsd : null
-                const isSelected = Boolean(rep) && index === selectedTrade
-                return <tr
-                  key={index}
-                  className={rep ? `trade-row-clickable${isSelected ? ' trade-row-active' : ''}` : undefined}
-                  tabIndex={rep ? 0 : undefined}
-                  aria-selected={rep ? isSelected : undefined}
-                  onClick={rep ? () => inspectTrade(index) : undefined}
-                  onKeyDown={rep ? (event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault()
-                      inspectTrade(index)
-                    }
-                  } : undefined}
-                >
-                  <td className="mono nowrap"><time dateTime={item.closedAt}>{formatUtcDateTime(item.closedAt)}</time></td>
-                  <td className="mono nowrap">
-                    {item.symbol || '—'}
-                    {rep && <span className={`cell-sub ${rep.side === 'long' ? 'tone-green' : 'tone-red'}`}> {rep.side.toUpperCase()}</span>}
-                  </td>
-                  {!!replayOptions.length && <td className="num mono nowrap">
-                    {rep?.shares ? `${rep.shares.toLocaleString('en-US')} sh` : unitMultiplier ? `${unitMultiplier} sh` : '—'}
-                  </td>}
-                  {!!replayOptions.length && <td className="num mono nowrap">
-                    {rep ? `${rep.entryPrice.toFixed(2)} → ${rep.exitPrice.toFixed(2)}` : '—'}
-                  </td>}
-                  {!!replayOptions.length && <td className="num mono nowrap">
-                    {rep
-                      ? totalRiskUsd && (rep.shares ?? 0) > 1
-                        ? `${rep.stopPrice.toFixed(2)} (${formatUsd(totalRiskUsd)})`
-                        : `${rep.stopPrice.toFixed(2)} ($${riskPerUnit.toFixed(2)})`
-                      : '—'}
-                  </td>}
-                  {!!replayOptions.length && <td className={`num mono nowrap ${netR !== null ? (netR > 0 ? 'tone-green' : netR < 0 ? 'tone-red' : '') : 'muted'}`}>
-                    {netR !== null ? `${netR >= 0 ? '+' : ''}${netR.toFixed(2)}R` : '—'}
-                  </td>}
-                  <td className={`num mono nowrap ${item.netPnlCents > 0 ? 'tone-green' : item.netPnlCents < 0 ? 'tone-red' : ''}`}>{dollars(item.netPnlCents)}</td>
-                  <td>{item.reason || '—'}</td>
-                  {!!replayOptions.length && <td className="right">
-                    {rep && (isSelected ? (
-                      <span className="status-pill status-pill-saved">Viewing</span>
-                    ) : (
-                      <button type="button" className="btn btn-ghost btn-xs"
-                        aria-label={`Inspect trade ${index + 1} on chart`}
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          inspectTrade(index)
-                        }}>Inspect</button>
-                    ))}
-                  </td>}
-                </tr>
-              })}</tbody>
-            </table>
+        {scopedTrades.length ? <>
+          <div className="trades-toolbar" role="region" aria-label="Filter closed trades">
+            <div className="seg-control" role="group" aria-label="Outcome filter">
+              <button type="button" className={`seg-btn${tradeOutcome === 'all' ? ' seg-btn-active' : ''}`}
+                onClick={() => setTradeOutcome('all')}>All ({scopedTrades.length})</button>
+              <button type="button" className={`seg-btn${tradeOutcome === 'wins' ? ' seg-btn-active' : ''}`}
+                onClick={() => setTradeOutcome('wins')}>Wins ({tradeCounts.wins})</button>
+              <button type="button" className={`seg-btn${tradeOutcome === 'losses' ? ' seg-btn-active' : ''}`}
+                onClick={() => setTradeOutcome('losses')}>Losses ({tradeCounts.losses})</button>
+            </div>
+
+            {(tradeCounts.longs > 0 || tradeCounts.shorts > 0) && (
+              <div className="seg-control" role="group" aria-label="Direction filter">
+                <button type="button" className={`seg-btn${tradeSide === 'all' ? ' seg-btn-active' : ''}`}
+                  onClick={() => setTradeSide('all')}>Both</button>
+                <button type="button" className={`seg-btn${tradeSide === 'long' ? ' seg-btn-active' : ''}`}
+                  onClick={() => setTradeSide('long')}>Long ({tradeCounts.longs})</button>
+                <button type="button" className={`seg-btn${tradeSide === 'short' ? ' seg-btn-active' : ''}`}
+                  onClick={() => setTradeSide('short')}>Short ({tradeCounts.shorts})</button>
+              </div>
+            )}
+
+            {tradeCounts.exits.length > 1 && (
+              <select
+                className="compact-select"
+                aria-label="Filter by exit type"
+                value={tradeExit}
+                onChange={(event) => setTradeExit(event.target.value)}
+              >
+                <option value="all">All exits</option>
+                {tradeCounts.exits.map(([kind, info]) => (
+                  <option key={kind} value={kind}>{info.label} ({info.count})</option>
+                ))}
+              </select>
+            )}
+
+            <select
+              className="compact-select"
+              aria-label="Sort trades"
+              value={tradeSort}
+              onChange={(event) => setTradeSort(event.target.value as typeof tradeSort)}
+            >
+              <option value="date_asc">Date (oldest)</option>
+              <option value="date_desc">Date (newest)</option>
+              <option value="pnl_desc">Best P&amp;L</option>
+              <option value="pnl_asc">Worst P&amp;L</option>
+              {!!replayOptions.length && <option value="r_desc">Best R</option>}
+              {!!replayOptions.length && <option value="r_asc">Worst R</option>}
+            </select>
+
+            <input
+              type="search"
+              className="compact-search mono"
+              aria-label="Search trades"
+              placeholder="Date, symbol, reason…"
+              value={tradeQuery}
+              onChange={(event) => setTradeQuery(event.target.value)}
+            />
           </div>
-          {visible < run.trades.length && <button className="btn btn-ghost" type="button" onClick={() => setVisible((count) => count + 50)}>Show 50 more</button>}
-        </> : <p className="panel-sub">This run recorded no closed trades.</p>}
+
+          {!replayOptions.length && <p className="panel-sub">This run has a trade log. Candle replay requires saved market bars and fill prices.</p>}
+          {filteredTrades.length === 0 ? (
+            <p className="panel-sub">No trades match the current filters.</p>
+          ) : (
+            <div className="table-wrap trades-scroll-wrap">
+              <table className="data-table data-table-compact">
+                <thead>
+                  <tr>
+                    <th scope="col">Closed (UTC)</th>
+                    <th scope="col">Instrument</th>
+                    {!!replayOptions.length && <th scope="col" className="num">Size</th>}
+                    {!!replayOptions.length && <th scope="col" className="num">Entry → Exit</th>}
+                    {!!replayOptions.length && <th scope="col" className="num">Stop / Risk</th>}
+                    {!!replayOptions.length && <th scope="col" className="num">Net R</th>}
+                    <th scope="col" className="num">{pnlLabel}</th>
+                    <th scope="col">{replayOptions.length ? 'Exit' : 'Reason'}</th>
+                    {!!replayOptions.length && <th scope="col" className="right">Replay</th>}
+                  </tr>
+                </thead>
+                <tbody>{filteredTrades.slice(0, visible).map((row) => {
+                  const { index, item, rep, side, exitKind, exitLabel, totalRiskUsd, riskPerUnit, netR, sizeLabel } = row
+                  const isSelected = Boolean(rep) && index === selectedTrade
+                  return <tr
+                    key={index}
+                    className={rep ? `trade-row-clickable${isSelected ? ' trade-row-active' : ''}` : undefined}
+                    tabIndex={rep ? 0 : undefined}
+                    aria-selected={rep ? isSelected : undefined}
+                    onClick={rep ? () => inspectTrade(index) : undefined}
+                    onKeyDown={rep ? (event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault()
+                        inspectTrade(index)
+                      }
+                    } : undefined}
+                  >
+                    <td className="mono nowrap"><time dateTime={item.closedAt}>{formatUtcDateTime(item.closedAt)}</time></td>
+                    <td className="mono nowrap">
+                      <span className="trade-inst-cell">
+                        {side && (
+                          <span className={`side-pill ${side === 'long' ? 'side-pill-long' : 'side-pill-short'}`}>
+                            {side.toUpperCase()}
+                          </span>
+                        )}
+                        <span>{item.symbol || '—'}</span>
+                      </span>
+                    </td>
+                    {!!replayOptions.length && <td className="num mono nowrap">{sizeLabel}</td>}
+                    {!!replayOptions.length && <td className="num mono nowrap">
+                      {rep ? `${rep.entryPrice.toFixed(2)} → ${rep.exitPrice.toFixed(2)}` : '—'}
+                    </td>}
+                    {!!replayOptions.length && <td className="num mono nowrap">
+                      {rep
+                        ? totalRiskUsd
+                          ? `${rep.stopPrice.toFixed(2)} (${formatUsd(totalRiskUsd)})`
+                          : `${rep.stopPrice.toFixed(2)} (${riskPerUnit.toFixed(2)} pts)`
+                        : '—'}
+                    </td>}
+                    {!!replayOptions.length && <td className={`num mono nowrap ${netR !== null ? (netR > 0 ? 'tone-green' : netR < 0 ? 'tone-red' : '') : 'muted'}`}>
+                      {netR !== null ? `${netR >= 0 ? '+' : ''}${netR.toFixed(2)}R` : '—'}
+                    </td>}
+                    <td className={`num mono nowrap ${item.netPnlCents > 0 ? 'tone-green' : item.netPnlCents < 0 ? 'tone-red' : ''}`}>
+                      <strong>{dollars(item.netPnlCents)}</strong>
+                    </td>
+                    <td title={item.reason || undefined}>
+                      {rep ? (
+                        <span className={`exit-pill exit-pill-${exitKind}`}>{exitLabel}</span>
+                      ) : (
+                        <span className="trade-reason-ellipsis">{item.reason || '—'}</span>
+                      )}
+                    </td>
+                    {!!replayOptions.length && <td className="right">
+                      {rep && (isSelected ? (
+                        <span className="status-pill status-pill-saved">Viewing</span>
+                      ) : (
+                        <button type="button" className="btn btn-ghost btn-xs"
+                          aria-label={`Inspect trade ${index + 1} on chart`}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            inspectTrade(index)
+                          }}>Inspect</button>
+                      ))}
+                    </td>}
+                  </tr>
+                })}</tbody>
+              </table>
+            </div>
+          )}
+          {visible < filteredTrades.length && (
+            <button className="btn btn-ghost btn-xs" type="button" onClick={() => setVisible((count) => count + 200)}>
+              Show more ({filteredTrades.length - visible} remaining)
+            </button>
+          )}
+        </> : <p className="panel-sub">No closed trades recorded{activeMonth ? ` in ${monthLabel(activeMonth)}` : ' for this run'}.</p>}
       </section>
     </>}
 
@@ -1272,61 +2193,179 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
           <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Simulating…' : 'Run simulation'}</button>
         </form>
       {error && <p className="form-error" role="alert">{error}</p>}
-      {simulation && <div className="simulation-result" aria-live="polite">
-        <p className="panel-sub">{simulation.trials.toLocaleString()} trials · Seed {simulation.seed}{simulation.blockSessions && ` · ${simulation.blockSessions} sessions per block`}</p>
-        <dl className="backtest-metrics backtest-key-metrics">
-          <div><dt>Historical drawdown</dt><dd>{dollars(summary.maxDrawdownCents)}</dd></div>
-          <div><dt>Median sampled</dt><dd>{dollars(simulation.medianDrawdownCents)}</dd></div>
-          <div><dt>95th percentile</dt><dd>{dollars(simulation.p95DrawdownCents)}</dd></div>
-          <div><dt>Worst sampled</dt><dd>{dollars(simulation.worstSampledDrawdownCents)}</dd></div>
-        </dl>
-        {simulation.medianEndingPnlCents != null && <dl className="backtest-metrics backtest-key-metrics">
-          <div><dt>Ending P&amp;L · 5th percentile</dt><dd>{moneyOrDash(simulation.p05EndingPnlCents)}</dd></div>
-          <div><dt>Median ending P&amp;L</dt><dd>{dollars(simulation.medianEndingPnlCents)}</dd></div>
-          <div><dt>Ending P&amp;L · 95th percentile</dt><dd>{moneyOrDash(simulation.p95EndingPnlCents)}</dd></div>
-        </dl>}
-        <h3 className="parameter-heading">Drawdown distribution</h3>
-        <ul className="drawdown-bins">
-          {simulation.bins.map((bin) => <li key={bin.fromCents}>
-            <span>{dollars(bin.fromCents)}{bin.toCents > bin.fromCents && ` – ${dollars(bin.toCents)}`}</span>
-            <meter min={0} max={simulation.trials} value={bin.count} aria-label="Trials in range" />
-            <span>{bin.count}</span>
-          </li>)}
-        </ul>
-        <p className="panel-sub">{simulation.method === 'trade-order-shuffle-v1' ? 'Trade shuffling breaks historical loss clustering.' : 'Blocks preserve the order of trades within each block and stop at known coverage gaps.'} Both estimates use this historical sample.</p>
-      </div>}
+      {simulation && <MonteCarloCharts run={run} simulation={simulation} accountSizeUsd={accountSizeUsd} />}
     </section>}
 
-    {tab === 'settings' && <>
-      <section className="panel">
-        <div className="panel-header"><h2>Strategy &amp; settings</h2></div>
-        <dl className="run-settings">
-          <div><dt>Strategy version</dt><dd>{strategy.version}</dd></div>
-          {run.historical && <div><dt>Engine</dt><dd>{({ 'primus-python': 'Primus Python', lumibot: 'LumiBot', lean: 'LEAN' } as Record<string, string>)[run.historical.request.engine] ?? run.historical.request.engine}</dd></div>}
-          <div><dt>Data and contracts</dt><dd>{run.dataset}</dd></div>
-          <div><dt>Rules</dt><dd>{strategy.rules}</dd></div>
-          <div><dt>Execution and costs</dt><dd>{run.executionNotes}</dd></div>
-        </dl>
-        <h3 className="parameter-heading">Parameters</h3>
-        {Object.entries(strategy.parameters).length ? <dl className="param-grid">
-          {Object.entries(strategy.parameters).map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{String(value)}</dd></div>)}
-        </dl> : <p className="panel-sub">No parameters recorded for this run.</p>}
-      </section>
-      {!!run.sessions.length && <section className="panel">
-        <div className="panel-header"><h2>Daily replay report</h2></div>
-        <p className="panel-sub">Historical simulations. Broker fills and live feed status require an NQ shadow connection.</p>
-        <div className="table-wrap"><table className="data-table">
-          <thead><tr><th scope="col">Date</th><th scope="col">Outcome</th><th scope="col">Trades</th><th scope="col">Simulated P&amp;L</th><th scope="col">Reason</th></tr></thead>
-          <tbody>{run.sessions.map((session) => {
-            const daily = dailyTotals.get(session.date)
-            return <tr key={session.date}>
-              <td>{session.date}</td><td>{session.outcome}</td><td>{daily?.count ?? 0}</td>
-              <td>{session.outcome === 'unavailable' ? '—' : dollars(daily?.cents ?? 0)}</td>
-              <td>{session.reason}</td>
-            </tr>
-          })}</tbody>
-        </table></div>
-      </section>}
-    </>}
+    {tab === 'settings' && (() => {
+      const p = strategy.parameters
+      const isOpeningStruct = typeof p.triggerSeconds === 'number' && typeof p.stopMode === 'string'
+      const engineName = run.historical
+        ? ({ 'primus-python': 'Primus Python', lumibot: 'LumiBot', lean: 'LEAN' } as Record<string, string>)[run.historical.request.engine] ?? run.historical.request.engine
+        : 'Imported'
+      const archiveShort = run.dataset.includes(' · ') ? run.dataset.split(' · ').slice(-1)[0] : run.dataset
+      const dirLabel = p.direction === 'long_only' ? 'Long fades only' : p.direction === 'short_only' ? 'Short fades only' : 'Both (Long & Short)'
+      const stopLabel = p.stopMode === 'structure_swing'
+        ? `Recent ${p.triggerSeconds}s structure swing`
+        : p.stopMode === 'morning_extreme'
+          ? 'Morning extreme (09:30–signal)'
+          : `${String(p.stopReference ?? '09:35')} minute candle`
+      const minStopVal = typeof p.minStopPoints === 'number' ? p.minStopPoints : null
+      const minStopSummary = minStopVal != null
+        ? p.minStopMode === 'widen'
+          ? `Widen stops < ${minStopVal} pts out to ${minStopVal} pts`
+          : `Skip trades with stop < ${minStopVal} pts`
+        : 'Off'
+      const targetLabel = p.targetMode === 'fixed_rr'
+        ? `Fixed ${p.minRewardRisk}R multiple`
+        : p.targetMode === 'or_midpoint'
+          ? `${p.targetRangePercent ?? 50}% of 10-min opening range`
+          : p.targetMode === 'opening_open'
+            ? '09:30 opening price'
+            : `Nearest ${p.triggerSeconds}s swing`
+      const trendVal = typeof p.maxMoveToRange === 'number' ? Math.round(p.maxMoveToRange * 1000) / 10 : null
+      const contractCode = typeof p.contract === 'string' ? p.contract : 'MNQ'
+      const mult = typeof p.pointMultiplier === 'number' ? p.pointMultiplier : (contractCode === 'NQ' ? 20 : 2)
+      const feeUsdNum = typeof p.feeCentsPerContractPerSide === 'number' ? p.feeCentsPerContractPerSide / 100 : 0
+      const slipTicks = typeof p.slippageTicksPerSide === 'number' ? p.slippageTicksPerSide : 0
+      const tradedCnt = scopedSessions.filter((s) => s.outcome === 'traded').length
+      const skippedCnt = scopedSessions.filter((s) => s.outcome === 'skipped').length
+      const unavailCnt = scopedSessions.filter((s) => s.outcome === 'unavailable').length
+      const filteredSessions = sessionFilter === 'all'
+        ? scopedSessions
+        : scopedSessions.filter((s) => s.outcome === sessionFilter)
+
+      return <>
+        <section className="panel rules-clean-panel">
+          <div className="panel-header">
+            <div className="strategy-catalog-top">
+              <h2>Strategy rules &amp; setup</h2>
+              <span className="run-card-span mono">{engineName}</span>
+            </div>
+            <span className="panel-sub mono">{strategy.version}</span>
+          </div>
+
+          {isOpeningStruct ? (
+            <div className="rules-cards-grid">
+              <div className="rules-card">
+                <h3><span className="seq-bullet seq-bullet-lime" /> 1. Signal &amp; Entry</h3>
+                <dl className="rules-kv">
+                  <div><dt>Opening bias</dt><dd>Fade 09:30–09:40 NY move</dd></div>
+                  <div><dt>Trigger</dt><dd>{String(p.triggerSeconds)}s close past confirmed swing</dd></div>
+                  <div><dt>Entry window</dt><dd className="mono">{String(p.entryStart ?? '09:40')}–{String(p.entryEnd ?? '09:45')} NY · 1/day</dd></div>
+                  <div><dt>Direction</dt><dd>{dirLabel}</dd></div>
+                  <div><dt>Trend-day filter</dt><dd>{trendVal != null ? `Skip if 10-min move > ${trendVal}% of range` : 'Off'}</dd></div>
+                </dl>
+              </div>
+
+              <div className="rules-card">
+                <h3><span className="seq-bullet seq-bullet-blue" /> 2. Stop, Target &amp; Exit</h3>
+                <dl className="rules-kv">
+                  <div><dt>Stop loss</dt><dd>{stopLabel}</dd></div>
+                  <div><dt>Min stop rule</dt><dd>{minStopSummary}</dd></div>
+                  <div><dt>Profit target</dt><dd>{targetLabel}</dd></div>
+                  <div><dt>Time exit</dt><dd className="mono">{String(p.timedExit ?? '09:55')} NY (1st print in min)</dd></div>
+                  <div><dt>Fill priority</dt><dd>1s OHLC · stop wins intrabar tie</dd></div>
+                </dl>
+              </div>
+
+              <div className="rules-card">
+                <h3><span className="seq-bullet seq-bullet-lime" /> 3. Risk &amp; Costs</h3>
+                <dl className="rules-kv">
+                  <div><dt>Instrument</dt><dd className="mono">{contractCode} (${mult}/pt · ${(0.25 * mult).toFixed(2)}/tick)</dd></div>
+                  <div><dt>Sizing</dt><dd>
+                    {p.sizingMode === 'risk_percent' && accountSizeUsd != null && riskPercent != null && riskBudgetUsd != null
+                      ? `${riskPercent}% of ${formatUsd(accountSizeUsd)} (${formatUsd(riskBudgetUsd)} max risk)`
+                      : `${String(p.contracts ?? 1)} fixed ${contractCode}`}
+                  </dd></div>
+                  <div><dt>Max contracts</dt><dd className="mono">{typeof p.maxContracts === 'number' ? `${p.maxContracts} ${contractCode}` : 'Off'}</dd></div>
+                  <div><dt>Fees &amp; slippage</dt><dd className="mono">${feeUsdNum.toFixed(2)}/side · {slipTicks}t slip/side</dd></div>
+                  <div><dt>Post-exit chart</dt><dd className="mono">+{String(p.postExitMinutes ?? 0)} min context</dd></div>
+                </dl>
+              </div>
+
+              <div className="rules-card">
+                <h3><span className="seq-bullet seq-bullet-blue" /> 4. Engine &amp; Data</h3>
+                <dl className="rules-kv">
+                  <div><dt>Engine</dt><dd>{engineName}</dd></div>
+                  <div><dt>Archive</dt><dd className="mono rules-path" title={run.dataset}>{archiveShort}</dd></div>
+                  <div><dt>Rollover</dt><dd>CME quarterly H/M/U/Z (outrights only)</dd></div>
+                  <div><dt>Lookahead checks</dt><dd className="mono tone-green">{typeof p.entryLookaheadChecks === 'number' ? `${p.entryLookaheadChecks.toLocaleString('en-US')} verified` : 'Verified'}</dd></div>
+                  <div><dt>Coverage</dt><dd className="mono">{scopedStats.coveredSessions} covered · {scopedStats.unavailableSessions} unav</dd></div>
+                </dl>
+              </div>
+            </div>
+          ) : (
+            <div className="rules-cards-grid">
+              <div className="rules-card">
+                <h3>Strategy rules</h3>
+                <p className="panel-sub">{strategy.rules}</p>
+              </div>
+              <div className="rules-card">
+                <h3>Dataset &amp; execution</h3>
+                <dl className="rules-kv">
+                  <div><dt>Engine</dt><dd>{engineName}</dd></div>
+                  <div><dt>Dataset</dt><dd className="mono rules-path">{run.dataset}</dd></div>
+                </dl>
+                <p className="panel-sub">{run.executionNotes}</p>
+              </div>
+            </div>
+          )}
+
+          <details className="desk-details">
+            <summary>Full rule text &amp; raw parameters ({Object.keys(p).length})</summary>
+            <dl className="run-settings">
+              <div><dt>Full rules</dt><dd>{strategy.rules}</dd></div>
+              <div><dt>Execution notes</dt><dd>{run.executionNotes}</dd></div>
+            </dl>
+            {Object.entries(p).length > 0 && (
+              <dl className="param-grid">
+                {Object.entries(p).map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{String(value)}</dd></div>)}
+              </dl>
+            )}
+          </details>
+        </section>
+
+        {!!scopedSessions.length && <section className="panel trades-ledger-panel">
+          <div className="panel-header trades-ledger-head">
+            <h2>Daily replay report ({scopedSessions.length}){activeMonth ? ` · ${monthLabel(activeMonth)}` : activeYear ? ` · ${activeYear}` : ''}</h2>
+            <div className="seg-control" role="group" aria-label="Filter daily sessions">
+              <button type="button" className={`seg-btn${sessionFilter === 'all' ? ' seg-btn-active' : ''}`}
+                onClick={() => setSessionFilter('all')}>All ({scopedSessions.length})</button>
+              <button type="button" className={`seg-btn${sessionFilter === 'traded' ? ' seg-btn-active' : ''}`}
+                onClick={() => setSessionFilter('traded')}>Traded ({tradedCnt})</button>
+              <button type="button" className={`seg-btn${sessionFilter === 'skipped' ? ' seg-btn-active' : ''}`}
+                onClick={() => setSessionFilter('skipped')}>Skipped ({skippedCnt})</button>
+              {unavailCnt > 0 && (
+                <button type="button" className={`seg-btn${sessionFilter === 'unavailable' ? ' seg-btn-active' : ''}`}
+                  onClick={() => setSessionFilter('unavailable')}>Unavailable ({unavailCnt})</button>
+              )}
+            </div>
+          </div>
+          <div className="table-wrap trades-scroll-wrap"><table className="data-table data-table-compact">
+            <thead><tr><th scope="col">Date</th><th scope="col">Outcome</th><th scope="col" className="num">Trades</th><th scope="col" className="num">P&amp;L</th><th scope="col">Note</th></tr></thead>
+            <tbody>{filteredSessions.slice(0, 400).map((session) => {
+              const daily = dailyTotals.get(session.date)
+              const cents = daily?.cents ?? 0
+              return <tr key={session.date}>
+                <td className="mono nowrap">{session.date}</td>
+                <td>
+                  <span className={`exit-pill ${session.outcome === 'traded' ? 'exit-pill-target' : session.outcome === 'unavailable' ? 'exit-pill-stop' : 'exit-pill-other'}`}>
+                    {session.outcome}
+                  </span>
+                </td>
+                <td className="num mono">{daily?.count ?? 0}</td>
+                <td className={`num mono nowrap ${session.outcome !== 'unavailable' ? (cents > 0 ? 'tone-green' : cents < 0 ? 'tone-red' : '') : 'muted'}`}>
+                  {session.outcome === 'unavailable' ? '—' : dollars(cents)}
+                </td>
+                <td className="panel-sub">{session.reason}</td>
+              </tr>
+            })}</tbody>
+          </table></div>
+          {filteredSessions.length > 400 && (
+            <p className="panel-sub">Showing first 400 of {filteredSessions.length.toLocaleString('en-US')} sessions — pick a year or month above to narrow down.</p>
+          )}
+        </section>}
+      </>
+    })()}
   </>
 }

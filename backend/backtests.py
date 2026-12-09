@@ -13,7 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from .execution_model import ExitKind
 
-MAX_TRADES = 5000
+MAX_TRADES = 25000
+MAX_SESSIONS = 10000
+MAX_MONTHS = 300
 MAX_CSV_CHARS = 1_000_000
 MAX_TRADE_CENTS = 100_000_000_000
 Parameter = Union[bool, int, float, Annotated[str, StringConstraints(max_length=500)]]
@@ -37,38 +39,44 @@ def minute_of_day(clock: str) -> int:
 
 Clock = Annotated[str, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 Month = Annotated[str, StringConstraints(pattern=r"^20\d{2}-(?:0[1-9]|1[0-2])$")]
+ContractCode = Literal["MNQ", "NQ"]
+CONTRACT_MULTIPLIERS: dict[str, int] = {"MNQ": 2, "NQ": 20}
 StopMode = Literal["reference_candle", "morning_extreme", "structure_swing"]
+MinStopMode = Literal["skip", "widen"]
 TargetMode = Literal["nearest_swing", "or_midpoint", "fixed_rr", "opening_open"]
 DirectionFilter = Literal["both", "long_only", "short_only"]
 TriggerInterval = Literal[5, 15, 30, 60]
-SizingMode = Literal["fixed_shares", "risk_percent"]
+SizingMode = Literal["fixed_contracts", "risk_percent"]
 
 
 class OpeningSettings(BacktestModel):
+    contract: ContractCode = "MNQ"
     entryStart: Clock = "09:40"
     entryEnd: Clock = "09:45"
     triggerSeconds: TriggerInterval = 5
     direction: DirectionFilter = "both"
-    stopMode: StopMode = "reference_candle"
+    stopMode: StopMode = "morning_extreme"
     stopReference: Clock = "09:35"
-    stopBufferCents: int = Field(default=0, ge=0, le=500)
-    targetMode: TargetMode = "nearest_swing"
+    stopBufferTicks: int = Field(default=0, ge=0, le=200)
+    targetMode: TargetMode = "or_midpoint"
     targetRangePercent: float = Field(default=50.0, gt=0.0, le=200.0)
     breakevenAtR: Optional[float] = Field(default=None, gt=0.0, le=10.0)
-    minRewardRisk: float = Field(default=0.0, ge=0.0, le=10.0)
-    minTargetCents: Optional[int] = Field(default=None, ge=1, le=10_000)
-    maxStopCents: Optional[int] = Field(default=None, ge=1, le=10_000)
+    minRewardRisk: float = Field(default=0.5, ge=0.0, le=10.0)
+    minTargetPoints: Optional[float] = Field(default=None, gt=0.0, le=500.0)
+    minStopPoints: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
+    minStopMode: MinStopMode = "skip"
+    maxStopPoints: Optional[float] = Field(default=None, gt=0.0, le=1000.0)
     maxStopRangeMultiple: Optional[float] = Field(default=None, gt=0.0, le=5.0)
     maxMoveToRange: Optional[float] = Field(default=None, ge=0.05, le=1.0)
-    timedExit: Clock = "09:45"
+    timedExit: Clock = "09:55"
     postExitMinutes: int = Field(default=10, ge=0, le=60)
-    sizingMode: SizingMode = "fixed_shares"
+    sizingMode: SizingMode = "risk_percent"
     accountSizeUsd: int = Field(default=50_000, ge=100, le=100_000_000)
-    buyingPowerUsd: Optional[int] = Field(default=None, ge=1, le=100_000_000)
+    maxContracts: Optional[int] = Field(default=None, ge=1, le=1000)
     riskPercent: float = Field(default=1.0, gt=0.0, le=25.0)
-    shares: int = Field(default=1, ge=1, le=100_000)
-    feeCentsPerOrder: int = Field(default=0, ge=0, le=100_000)
-    slippageCentsPerSharePerSide: int = Field(default=0, ge=0, le=10_000)
+    contracts: int = Field(default=1, ge=1, le=1000)
+    feeCentsPerContractPerSide: int = Field(default=62, ge=0, le=10_000)
+    slippageTicksPerSide: int = Field(default=1, ge=0, le=40)
 
     @model_validator(mode="after")
     def valid_window(self) -> "OpeningSettings":
@@ -80,6 +88,8 @@ class OpeningSettings(BacktestModel):
             raise ValueError("The stop reference must be a completed candle between 09:30 and entry start.")
         if self.targetMode == "fixed_rr" and self.minRewardRisk <= 0:
             raise ValueError("Set a positive reward-to-risk ratio (e.g. 1.5) when using a fixed R:R target.")
+        if self.minStopPoints is not None and self.maxStopPoints is not None and self.minStopPoints > self.maxStopPoints:
+            raise ValueError("Minimum stop distance cannot exceed maximum stop distance.")
         return self
 
 
@@ -88,9 +98,9 @@ BacktestEngineId = Literal["primus-python", "lumibot", "lean"]
 
 class HistoricalRunRequest(BacktestModel):
     engine: BacktestEngineId = "primus-python"
-    strategy: str = Field(default="qqq-opening-structure-shift-v1", min_length=1, max_length=80)
+    strategy: str = Field(default="nq-opening-structure-shift-v1", min_length=1, max_length=80)
     datasetId: str = Field(pattern=r"^[a-f0-9]{64}$")
-    months: list[Month] = Field(min_length=1, max_length=12)
+    months: list[Month] = Field(min_length=1, max_length=MAX_MONTHS)
     settings: OpeningSettings = Field(default_factory=OpeningSettings)
 
     @field_validator("months")
@@ -164,6 +174,7 @@ class TradeReplay(BacktestModel):
     exitPrice: float
     exitKind: ExitKind
     shares: Optional[int] = Field(default=None, ge=1, le=10_000_000)
+    pointMultiplier: Optional[int] = Field(default=None, ge=1, le=1000)
     bars: list[ReplayBar] = Field(min_length=1, max_length=4681)
 
     @model_validator(mode="after")
@@ -209,7 +220,7 @@ class ClosedTrade(BacktestModel):
 
 class BacktestCreate(BacktestConfig):
     trades: list[ClosedTrade] = Field(max_length=MAX_TRADES)
-    sessions: list[BacktestSession] = Field(default_factory=list, max_length=5000)
+    sessions: list[BacktestSession] = Field(default_factory=list, max_length=MAX_SESSIONS)
 
     @model_validator(mode="after")
     def validate_trade_period(self) -> "BacktestCreate":
@@ -261,6 +272,9 @@ def summarize_run_settings(
         parts.append("LEAN")
     elif engine == "lumibot":
         parts.append("LumiBot")
+    contract = parameters.get("contract")
+    if isinstance(contract, str) and contract in CONTRACT_MULTIPLIERS:
+        parts.append(f"{contract} (${CONTRACT_MULTIPLIERS[contract]}/pt)")
     trigger = parameters.get("triggerSeconds")
     if isinstance(trigger, int) and not isinstance(trigger, bool) and trigger != 5:
         parts.append(f"{trigger}s trigger")
@@ -279,9 +293,9 @@ def summarize_run_settings(
     elif isinstance(stop_ref, str) and stop_ref:
         parts.append(f"{stop_ref} stop")
 
-    stop_buf = parameters.get("stopBufferCents")
+    stop_buf = parameters.get("stopBufferTicks")
     if isinstance(stop_buf, int) and not isinstance(stop_buf, bool) and stop_buf > 0:
-        parts.append(f"+{stop_buf}¢ buf")
+        parts.append(f"+{stop_buf}t buf")
 
     target_mode = parameters.get("targetMode")
     min_rr = parameters.get("minRewardRisk")
@@ -301,16 +315,20 @@ def summarize_run_settings(
     if isinstance(be_r, (int, float)) and not isinstance(be_r, bool) and be_r > 0:
         parts.append(f"BE@{be_r:g}R")
 
-    min_tgt = parameters.get("minTargetCents")
-    if isinstance(min_tgt, int) and not isinstance(min_tgt, bool) and min_tgt > 0:
-        parts.append(f"tgt≥{min_tgt}¢")
+    min_tgt = parameters.get("minTargetPoints")
+    if isinstance(min_tgt, (int, float)) and not isinstance(min_tgt, bool) and min_tgt > 0:
+        parts.append(f"tgt≥{min_tgt:g}pt")
+    min_stop = parameters.get("minStopPoints")
+    if isinstance(min_stop, (int, float)) and not isinstance(min_stop, bool) and min_stop > 0:
+        ms_mode = parameters.get("minStopMode")
+        parts.append(f"stop≥{min_stop:g}pt widen" if ms_mode == "widen" else f"stop≥{min_stop:g}pt")
     cap_or = parameters.get("maxStopRangeMultiple")
     if isinstance(cap_or, (int, float)) and not isinstance(cap_or, bool) and cap_or > 0:
         pct = round(cap_or * 1000) / 10
         parts.append(f"stop≤{pct:g}% OR")
-    cap = parameters.get("maxStopCents")
-    if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
-        parts.append(f"cap ${cap / 100:.2f}")
+    cap = parameters.get("maxStopPoints")
+    if isinstance(cap, (int, float)) and not isinstance(cap, bool) and cap > 0:
+        parts.append(f"cap {cap:g}pt")
     mv_rng = parameters.get("maxMoveToRange")
     if isinstance(mv_rng, (int, float)) and not isinstance(mv_rng, bool):
         pct = round(mv_rng * 1000) / 10
@@ -319,9 +337,12 @@ def summarize_run_settings(
     timed = parameters.get("timedExit")
     if isinstance(timed, str) and timed and timed != "09:45":
         parts.append(f"exit {timed}")
-    slip = parameters.get("slippageCentsPerSharePerSide")
+    slip = parameters.get("slippageTicksPerSide")
     if isinstance(slip, int) and not isinstance(slip, bool):
-        parts.append(f"{slip}¢ slip")
+        parts.append(f"{slip}t slip")
+    fee = parameters.get("feeCentsPerContractPerSide")
+    if isinstance(fee, int) and not isinstance(fee, bool) and fee > 0:
+        parts.append(f"${fee / 100:.2f}/side")
     sizing_mode = parameters.get("sizingMode")
     acct = parameters.get("accountSizeUsd")
     risk_pct = parameters.get("riskPercent")
@@ -336,13 +357,12 @@ def summarize_run_settings(
         acct_str = f"${acct / 1000:g}k" if acct >= 1000 and acct % 1000 == 0 else f"${acct:,.0f}"
         parts.append(f"${risk_usd:,.0f} risk ({risk_pct:g}% of {acct_str})")
     else:
-        shares = parameters.get("shares")
-        if isinstance(shares, int) and not isinstance(shares, bool) and shares > 1:
-            parts.append(f"{shares} sh")
-    bp = parameters.get("buyingPowerUsd")
-    if isinstance(bp, int) and not isinstance(bp, bool) and bp > 0:
-        bp_str = f"${bp / 1000:g}k" if bp >= 1000 and bp % 1000 == 0 else f"${bp:,}"
-        parts.append(f"BP {bp_str}")
+        ct = parameters.get("contracts")
+        if isinstance(ct, int) and not isinstance(ct, bool) and ct >= 1:
+            parts.append(f"{ct} ct")
+    max_ct = parameters.get("maxContracts")
+    if isinstance(max_ct, int) and not isinstance(max_ct, bool) and max_ct > 0:
+        parts.append(f"max {max_ct} ct")
 
     return " · ".join(parts) if parts else None
 
@@ -546,11 +566,17 @@ def simulate_backtest(run: BacktestCreate, settings: SimulationRequest) -> Simul
         daily.setdefault(trade.closedAt[:10], []).append(trade.netPnlCents)
     blocks: list[list[list[int]]] = []
     segment: list[list[int]] = []
+    prev_date: Optional[date] = None
     for session in sessions:
+        cur_date = date.fromisoformat(session.date)
         if session.outcome == "unavailable":
             segment.clear()
+            prev_date = cur_date
             continue
+        if prev_date is not None and (cur_date - prev_date).days > 5:
+            segment.clear()
         segment.append(daily.get(session.date, []))
+        prev_date = cur_date
         if len(segment) >= settings.blockSessions:
             blocks.append(segment[-settings.blockSessions:])
     if len(blocks) < 2 or not any(any(block) for block in blocks):

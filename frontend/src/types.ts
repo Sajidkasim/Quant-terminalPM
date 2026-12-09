@@ -164,7 +164,7 @@ export type DeskState = {
   events: AuditEvent[]
 }
 
-export type NavSection = 'overview' | 'accounts' | 'bots' | 'strategies' | 'data' | 'audit' | 'backtests'
+export type NavSection = 'overview' | 'accounts' | 'bots' | 'strategies' | 'audit' | 'backtests'
 
 export type BacktestSummary = {
   id: string
@@ -185,37 +185,42 @@ export type BacktestSummary = {
   saved: boolean
 }
 
+export type ContractCode = 'MNQ' | 'NQ'
 export type StopMode = 'reference_candle' | 'morning_extreme' | 'structure_swing'
+export type MinStopMode = 'skip' | 'widen'
 export type TargetMode = 'nearest_swing' | 'or_midpoint' | 'fixed_rr' | 'opening_open'
 export type DirectionFilter = 'both' | 'long_only' | 'short_only'
 export type TriggerInterval = 5 | 15 | 30 | 60
-export type SizingMode = 'fixed_shares' | 'risk_percent'
+export type SizingMode = 'fixed_contracts' | 'risk_percent'
 
 export type OpeningSettings = {
+  contract: ContractCode
   entryStart: string
   entryEnd: string
   triggerSeconds: TriggerInterval
   direction: DirectionFilter
   stopMode: StopMode
   stopReference: string
-  stopBufferCents: number
+  stopBufferTicks: number
   targetMode: TargetMode
   targetRangePercent: number
   breakevenAtR: number | null
   minRewardRisk: number
-  minTargetCents: number | null
-  maxStopCents: number | null
+  minTargetPoints: number | null
+  minStopPoints: number | null
+  minStopMode?: MinStopMode
+  maxStopPoints: number | null
   maxStopRangeMultiple: number | null
   maxMoveToRange: number | null
   timedExit: string
   postExitMinutes: number
   sizingMode: SizingMode
   accountSizeUsd: number
-  buyingPowerUsd: number | null
+  maxContracts: number | null
   riskPercent: number
-  shares: number
-  feeCentsPerOrder: number
-  slippageCentsPerSharePerSide: number
+  contracts: number
+  feeCentsPerContractPerSide: number
+  slippageTicksPerSide: number
 }
 
 export type BacktestEngineId = 'primus-python' | 'lumibot' | 'lean'
@@ -315,6 +320,7 @@ export type TradeReplay = {
   exitPrice: number
   exitKind: 'timed' | 'stop' | 'gap_stop' | 'target' | 'breakeven'
   shares: number | null
+  pointMultiplier?: number | null
   bars: ReplayBar[]
 }
 

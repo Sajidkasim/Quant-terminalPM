@@ -4,11 +4,12 @@ import type {
   BacktestEngineId,
   BacktestOptions,
   BacktestSummary,
+  ContractCode,
   DirectionFilter,
   HistoricalJob,
+  MinStopMode,
   SavedBacktest,
   OpeningSettings,
-  SizingMode,
   StopMode,
   StrategyCatalogEntry,
   TargetMode,
@@ -16,27 +17,26 @@ import type {
 } from '../types'
 
 const activeReplayKey = 'primus-active-replay'
-const january = '2025-01'
-const MAX_MONTHS = 12
+const MAX_MONTHS = 300
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
-const QUARTERS = [
-  { label: 'Q1', nums: ['01', '02', '03'] },
-  { label: 'Q2', nums: ['04', '05', '06'] },
-  { label: 'Q3', nums: ['07', '08', '09'] },
-  { label: 'Q4', nums: ['10', '11', '12'] },
+const SEASONAL_SPANS = [
+  { label: 'Last 3 yrs', years: 3 },
+  { label: 'Last 5 yrs', years: 5 },
+  { label: 'Last 10 yrs', years: 10 },
+  { label: 'All yrs', years: null },
 ] as const
 const monthFormatter = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })
 const shortMonthFormatter = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' })
 export const monthLabel = (month: string) => monthFormatter.format(new Date(`${month}-01T00:00:00Z`))
 const shortMonthLabel = (month: string) => shortMonthFormatter.format(new Date(`${month}-01T00:00:00Z`))
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : 'The backtest request failed.'
-const optionalNumber = (raw: string): number | null => {
-  const trimmed = raw.trim()
-  return trimmed ? Number(trimmed) : null
-}
 const optionalInt = (raw: string): number | null => {
   const trimmed = raw.trim()
   return trimmed ? Math.round(Number(trimmed)) : null
+}
+const optionalNum = (raw: string): number | null => {
+  const trimmed = raw.trim()
+  return trimmed ? Number(trimmed) : null
 }
 const ratioToPct = (ratio: number | null): string =>
   ratio != null ? String(Number((ratio * 100).toPrecision(15))) : ''
@@ -44,10 +44,6 @@ const pctToRatio = (raw: string, original?: number | null): number | null => {
   const trimmed = raw.trim()
   if (original != null && trimmed === ratioToPct(original)) return original
   return trimmed ? Number(trimmed) / 100 : null
-}
-const optionalCents = (raw: string): number | null => {
-  const trimmed = raw.trim()
-  return trimmed ? Math.round(Number(trimmed) * 100) : null
 }
 const sameNum = (raw: string, expected: number | null) =>
   expected === null ? !raw.trim() : raw.trim() !== '' && Number(raw) === expected
@@ -75,49 +71,60 @@ export function BacktestSettings({
   const [engineId, setEngineId] = useState<BacktestEngineId>('primus-python')
   const [datasetId, setDatasetId] = useState('')
   const [months, setMonths] = useState<string[]>([])
-  const [activeYear, setActiveYear] = useState('2025')
+  const [activeYear, setActiveYear] = useState('2026')
   const [anchorMonth, setAnchorMonth] = useState<string | null>(null)
+  const [contract, setContract] = useState<ContractCode>('MNQ')
   const [entryStart, setEntryStart] = useState('09:40')
   const [entryEnd, setEntryEnd] = useState('09:45')
   const [timedExit, setTimedExit] = useState('09:55')
   const [stopReference, setStopReference] = useState('09:35')
-  const [stopBufferCents, setStopBufferCents] = useState('0')
   const [triggerSeconds, setTriggerSeconds] = useState<TriggerInterval>(5)
   const [direction, setDirection] = useState<DirectionFilter>('both')
   const [stopMode, setStopMode] = useState<StopMode>('morning_extreme')
   const [targetMode, setTargetMode] = useState<TargetMode>('or_midpoint')
   const [targetRangePercent, setTargetRangePercent] = useState('50')
-  const [breakevenAtR, setBreakevenAtR] = useState('')
-  const [minRewardRisk, setMinRewardRisk] = useState('0.5')
-  const [minTargetCents, setMinTargetCents] = useState('8')
-  const [maxStopRangePct, setMaxStopRangePct] = useState('75')
-  const [maxStopUsd, setMaxStopUsd] = useState('')
+  const [targetRr, setTargetRr] = useState('1.5')
+  const [minStopPoints, setMinStopPoints] = useState('15')
+  const [minStopMode, setMinStopMode] = useState<MinStopMode>('skip')
   const [maxMovePct, setMaxMovePct] = useState('65')
   const [postExitMinutes, setPostExitMinutes] = useState('10')
-  const [sizingMode, setSizingMode] = useState<SizingMode>('risk_percent')
   const [accountSizeUsd, setAccountSizeUsd] = useState('50000')
   const [riskPercent, setRiskPercent] = useState('1')
-  const [buyingPowerUsd, setBuyingPowerUsd] = useState('')
-  const [shares, setShares] = useState('1')
-  const [feeUsd, setFeeUsd] = useState('0')
-  const [slippage, setSlippage] = useState('1')
+  const [maxContracts, setMaxContracts] = useState('')
+  const [feeUsd, setFeeUsd] = useState('0.62')
+  const [slippageTicks, setSlippageTicks] = useState('1')
   const [jobId, setJobId] = useState(() => sessionStorage.getItem(activeReplayKey) || '')
   const [job, setJob] = useState<HistoricalJob>()
   const [starting, setStarting] = useState(false)
+  const [elapsedSec, setElapsedSec] = useState(0)
   const [error, setError] = useState('')
   const [restoreIssue, setRestoreIssue] = useState('')
   const engine = options?.engines.find((item) => item.id === engineId)
   const dataset = options?.datasets.find((item) => item.id === datasetId)
   const busy = starting || Boolean(jobId)
 
+  useEffect(() => {
+    if (!busy) {
+      setElapsedSec(0)
+      return
+    }
+    const startedAt = Date.now()
+    setElapsedSec(0)
+    const id = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000))
+    }, 500)
+    return () => window.clearInterval(id)
+  }, [busy])
+
   function selectDataset(item: BacktestOptions['datasets'][number] | undefined) {
     setRestoreIssue('')
     setDatasetId(item?.id || '')
     const selectable = item?.months.filter(({ coverage }) => coverage !== 'outside-range') ?? []
-    const first = selectable.find(({ month }) => month === january) ?? selectable.at(-1)
-    setMonths(first ? [first.month] : [])
-    setActiveYear(first ? first.month.slice(0, 4) : '2025')
-    setAnchorMonth(first ? first.month : null)
+    const full = selectable.filter(({ coverage }) => coverage === 'in-range')
+    const latest = full.at(-1) ?? selectable.at(-1)
+    setMonths(latest ? [latest.month] : [])
+    setActiveYear(latest ? latest.month.slice(0, 4) : '2026')
+    setAnchorMonth(latest ? latest.month : null)
   }
 
   const coverageByMonth = useMemo(() => {
@@ -141,6 +148,15 @@ export function BacktestSettings({
   const currentYearSelectable = useMemo(
     () => selectableMonths.filter((month) => month.startsWith(`${currentYear}-`)),
     [selectableMonths, currentYear],
+  )
+
+  const currentYearUnavailable = useMemo(
+    () => SHORT_MONTHS.filter((_, idx) => {
+      const key = `${currentYear}-${String(idx + 1).padStart(2, '0')}`
+      const cov = coverageByMonth.get(key)
+      return !cov || cov === 'outside-range'
+    }),
+    [currentYear, coverageByMonth],
   )
 
   const countByYear = useMemo(() => {
@@ -184,23 +200,55 @@ export function BacktestSettings({
     setAnchorMonth(all.at(-1) ?? null)
   }
 
-  function toggleQuarter(nums: readonly string[]) {
-    const targets = nums
-      .map((num) => `${currentYear}-${num}`)
-      .filter((key) => {
-        const cov = coverageByMonth.get(key)
-        return cov !== undefined && cov !== 'outside-range'
-      })
-    if (!targets.length) return
-    const allPicked = targets.every((key) => months.includes(key))
-    if (allPicked) {
-      setMonths(months.filter((key) => !targets.includes(key)))
-      return
-    }
-    const merged = Array.from(new Set([...months, ...targets])).sort()
-    setMonths(merged.length <= MAX_MONTHS ? merged : targets)
-    setAnchorMonth(targets.at(-1) ?? null)
+  function selectAllDataset() {
+    const all = selectableMonths.slice(0, MAX_MONTHS)
+    setMonths(all)
+    setAnchorMonth(all.at(-1) ?? null)
   }
+
+  function selectLastMonths(count: number) {
+    const slice = selectableMonths.slice(-Math.min(count, MAX_MONTHS))
+    setMonths(slice)
+    setAnchorMonth(slice.at(-1) ?? null)
+  }
+
+  const selectedMonthNums = useMemo(
+    () => Array.from(new Set(months.map((m) => m.slice(5, 7)))).sort(),
+    [months],
+  )
+  const canRepeatSeasonal = selectedMonthNums.length >= 1 && selectedMonthNums.length <= 3
+  const seasonalLabel = useMemo(
+    () => selectedMonthNums.map((num) => SHORT_MONTHS[Number(num) - 1]).join(', '),
+    [selectedMonthNums],
+  )
+
+  function seasonalMatches(yearLimit: number | null): string[] {
+    if (!canRepeatSeasonal) return []
+    const numSet = new Set(selectedMonthNums)
+    const allMatches = selectableMonths.filter((m) => numSet.has(m.slice(5, 7)))
+    if (yearLimit === null) return allMatches.slice(0, MAX_MONTHS)
+    const matchedYears = Array.from(new Set(allMatches.map((m) => m.slice(0, 4)))).sort()
+    const keepYears = new Set(matchedYears.slice(-yearLimit))
+    return allMatches.filter((m) => keepYears.has(m.slice(0, 4))).slice(0, MAX_MONTHS)
+  }
+
+  function selectSameMonthsAcrossYears(yearLimit: number | null) {
+    const next = seasonalMatches(yearLimit)
+    if (!next.length) return
+    setMonths(next)
+    setAnchorMonth(next.at(-1) ?? null)
+  }
+
+  function isSeasonalSpanActive(yearLimit: number | null): boolean {
+    if (!canRepeatSeasonal) return false
+    const target = seasonalMatches(yearLimit)
+    return target.length > 0 && target.length === months.length && target.every((m, i) => months[i] === m)
+  }
+
+  const isAllDatasetSelected =
+    selectableMonths.length > 0 &&
+    months.length === Math.min(selectableMonths.length, MAX_MONTHS) &&
+    selectableMonths.slice(0, MAX_MONTHS).every((key) => months.includes(key))
 
   const isFullYearSelected =
     currentYearSelectable.length > 0 &&
@@ -208,37 +256,38 @@ export function BacktestSettings({
     currentYearSelectable.every((key) => months.includes(key))
 
   function hydrateOpeningSettings(defaults: OpeningSettings) {
+    setContract(defaults.contract)
     setEntryStart(defaults.entryStart)
     setEntryEnd(defaults.entryEnd)
     setTimedExit(defaults.timedExit)
     setStopReference(defaults.stopReference)
-    setStopBufferCents(String(defaults.stopBufferCents))
     setTriggerSeconds(defaults.triggerSeconds)
     setDirection(defaults.direction)
     setStopMode(defaults.stopMode)
     setTargetMode(defaults.targetMode)
     setTargetRangePercent(String(defaults.targetRangePercent))
-    setBreakevenAtR(defaults.breakevenAtR !== null ? String(defaults.breakevenAtR) : '')
-    setMinRewardRisk(String(defaults.minRewardRisk))
-    setMinTargetCents(defaults.minTargetCents !== null ? String(defaults.minTargetCents) : '')
-    setMaxStopRangePct(ratioToPct(defaults.maxStopRangeMultiple))
-    setMaxStopUsd(defaults.maxStopCents !== null ? (defaults.maxStopCents / 100).toFixed(2) : '')
+    setTargetRr(defaults.targetMode === 'fixed_rr' && defaults.minRewardRisk > 0 ? String(defaults.minRewardRisk) : '1.5')
+    setMinStopPoints(defaults.minStopPoints == null ? '' : String(defaults.minStopPoints))
+    setMinStopMode(defaults.minStopMode ?? 'skip')
     setMaxMovePct(ratioToPct(defaults.maxMoveToRange))
     setPostExitMinutes(String(defaults.postExitMinutes))
-    setSizingMode(defaults.sizingMode)
     setAccountSizeUsd(String(defaults.accountSizeUsd))
-    setBuyingPowerUsd(defaults.buyingPowerUsd == null ? '' : String(defaults.buyingPowerUsd))
+    setMaxContracts(defaults.maxContracts == null ? '' : String(defaults.maxContracts))
     setRiskPercent(String(defaults.riskPercent))
-    setShares(String(defaults.shares))
-    setFeeUsd(String(defaults.feeCentsPerOrder / 100))
-    setSlippage(String(defaults.slippageCentsPerSharePerSide))
+    setFeeUsd((defaults.feeCentsPerContractPerSide / 100).toFixed(2))
+    setSlippageTicks(String(defaults.slippageTicksPerSide))
+  }
+
+  function handleContractChange(next: ContractCode) {
+    setContract(next)
+    if (next === 'NQ' && feeUsd === '0.62') setFeeUsd('2.25')
+    else if (next === 'MNQ' && feeUsd === '2.25') setFeeUsd('0.62')
   }
 
   useEffect(() => {
     if (!options) return
     if (!preset && !datasetId && options.datasets.length) {
-      selectDataset(options.datasets.find((item) => item.months.some(({ month, coverage }) =>
-        month === january && coverage === 'in-range')) ?? options.datasets[0])
+      selectDataset(options.datasets[0])
     }
     const targetId = strategy?.id ?? 'default'
     if (hydratedStrategy !== targetId) {
@@ -248,7 +297,11 @@ export function BacktestSettings({
   }, [options, strategy, datasetId, hydratedStrategy, preset])
 
   useEffect(() => {
-    if (!preset || !options) return
+    if (!preset) {
+      setRestoreIssue('')
+      return
+    }
+    if (!options) return
     const { request } = preset
     hydrateOpeningSettings(request.settings)
     setEngineId(request.engine)
@@ -272,37 +325,25 @@ export function BacktestSettings({
     setEntryEnd('09:45')
     setTriggerSeconds(5)
     setDirection('both')
-    setStopBufferCents('0')
     setTargetRangePercent('50')
-    setBreakevenAtR('')
     if (preset === 'or_midpoint') {
       setStopMode('morning_extreme')
       setTargetMode('or_midpoint')
-      setMinRewardRisk('0.5')
-      setMinTargetCents('8')
-      setMaxStopRangePct('75')
-      setMaxStopUsd('')
       setMaxMovePct('65')
       setTimedExit('09:55')
-      setSlippage('1')
+      setSlippageTicks('1')
     } else if (preset === 'fixed_rr') {
       setStopMode('morning_extreme')
       setTargetMode('fixed_rr')
-      setMinRewardRisk('1.5')
-      setMinTargetCents('8')
-      setMaxStopRangePct('75')
-      setMaxStopUsd('')
+      setTargetRr('1.5')
       setMaxMovePct('65')
       setTimedExit('09:55')
-      setSlippage('1')
+      setSlippageTicks('1')
     } else {
       setStopMode('reference_candle')
       setStopReference('09:35')
       setTargetMode('nearest_swing')
-      setMinRewardRisk('0')
-      setMinTargetCents('')
-      setMaxStopRangePct('')
-      setMaxStopUsd('')
+      setMinStopPoints('')
       setMaxMovePct('')
       setTimedExit('09:45')
     }
@@ -310,8 +351,8 @@ export function BacktestSettings({
 
   function handleTargetModeChange(next: TargetMode) {
     setTargetMode(next)
-    if (next === 'fixed_rr' && !(Number(minRewardRisk) > 0)) {
-      setMinRewardRisk('1.5')
+    if (next === 'fixed_rr' && !(Number(targetRr) > 0)) {
+      setTargetRr('1.5')
     }
   }
 
@@ -365,30 +406,33 @@ export function BacktestSettings({
         datasetId,
         months,
         settings: {
+          contract,
           entryStart,
           entryEnd,
           triggerSeconds,
           direction,
           stopMode,
           stopReference,
-          stopBufferCents: Number(stopBufferCents || 0),
+          stopBufferTicks: 0,
           targetMode,
           targetRangePercent: Number(targetRangePercent || 50),
-          breakevenAtR: optionalNumber(breakevenAtR),
-          minRewardRisk: Number(minRewardRisk || 0),
-          minTargetCents: optionalNumber(minTargetCents),
-          maxStopCents: optionalCents(maxStopUsd),
-          maxStopRangeMultiple: pctToRatio(maxStopRangePct, preset?.request.settings.maxStopRangeMultiple),
+          breakevenAtR: null,
+          minRewardRisk: targetMode === 'fixed_rr' ? Number(targetRr || 1.5) : 0,
+          minTargetPoints: null,
+          minStopPoints: optionalNum(minStopPoints),
+          minStopMode,
+          maxStopPoints: null,
+          maxStopRangeMultiple: null,
           maxMoveToRange: pctToRatio(maxMovePct, preset?.request.settings.maxMoveToRange),
           timedExit,
           postExitMinutes: Number(postExitMinutes || 0),
-          sizingMode,
+          sizingMode: 'risk_percent',
           accountSizeUsd: Math.round(Number(accountSizeUsd || 50000)),
-          buyingPowerUsd: optionalInt(buyingPowerUsd),
+          maxContracts: optionalInt(maxContracts),
           riskPercent: Number(riskPercent || 1),
-          shares: Number(shares || 1),
-          feeCentsPerOrder: Math.round(Number(feeUsd || 0) * 100),
-          slippageCentsPerSharePerSide: Number(slippage || 0),
+          contracts: 1,
+          feeCentsPerContractPerSide: Math.round(Number(feeUsd || 0) * 100),
+          slippageTicksPerSide: Math.round(Number(slippageTicks || 0)),
         },
       })
       setJob(current)
@@ -408,15 +452,10 @@ export function BacktestSettings({
     entryStart === '09:40' &&
     entryEnd === '09:45' &&
     timedExit === '09:55' &&
-    sameNum(stopBufferCents, 0) &&
-    sameNum(breakevenAtR, null) &&
-    sameNum(minTargetCents, 8) &&
-    sameNum(maxStopRangePct, 75) &&
-    sameNum(maxStopUsd, null) &&
     sameNum(maxMovePct, 65)
   const isFiftyRange =
-    sharedQuantFilters && targetMode === 'or_midpoint' && sameNum(targetRangePercent, 50) && sameNum(minRewardRisk, 0.5)
-  const isFixedRr = sharedQuantFilters && targetMode === 'fixed_rr' && sameNum(minRewardRisk, 1.5)
+    sharedQuantFilters && targetMode === 'or_midpoint' && sameNum(targetRangePercent, 50)
+  const isFixedRr = sharedQuantFilters && targetMode === 'fixed_rr' && sameNum(targetRr, 1.5)
   const isBaseline =
     stopMode === 'reference_candle' &&
     stopReference === '09:35' &&
@@ -426,20 +465,16 @@ export function BacktestSettings({
     entryStart === '09:40' &&
     entryEnd === '09:45' &&
     timedExit === '09:45' &&
-    sameNum(stopBufferCents, 0) &&
-    sameNum(breakevenAtR, null) &&
-    sameNum(minRewardRisk, 0) &&
-    sameNum(minTargetCents, null) &&
-    sameNum(maxStopRangePct, null) &&
-    sameNum(maxStopUsd, null) &&
     sameNum(maxMovePct, null)
 
   return <section id="backtest-settings" className="panel runner-panel" hidden={!open} aria-label="Backtest Settings">
     <div className="panel-header">
       <div>
-        <h2>Run Backtest · {strategy?.shortName ?? 'Strategy'}</h2>
+        <h2>{preset ? 'Edit Backtest' : 'Run Backtest'} · {strategy?.shortName ?? 'Strategy'}</h2>
         <p className="panel-sub">
-          <span className="mono">{strategy?.id ?? '—'}</span> · {triggerSeconds}s Structure Shift · {engine?.name ?? 'Engine'} · Preview only (nothing saved until you click Save)
+          {preset
+            ? 'Loaded from saved run — change any filter below and click Rerun backtest'
+            : `${triggerSeconds}s Structure Shift · ${engine?.name ?? 'Engine'}`}
         </p>
       </div>
       <div className="row-actions" role="group" aria-label="Rule presets">
@@ -463,7 +498,7 @@ export function BacktestSettings({
         <strong>{strategy.name}</strong> is currently a CLI script (<code className="mono">{strategy.modulePath}</code>) and cannot be launched from the web runner yet.
       </p>
     )}
-    {options && strategy?.runnable && !options.datasets.length && <p>No local QQQ 1-second Databento archives found. Add the download in Market Data, then{' '}
+    {options && strategy?.runnable && !options.datasets.length && <p>No local NQ 1-second Databento archives found in your local data folder. Drop the download folder in <code>Primus-data</code>, then{' '}
       <button type="button" className="btn-link" onClick={onRetryOptions}>check again</button>.
     </p>}
     {options && strategy?.runnable && options.datasets.length > 0 && strategy.runnerKind === 'opening_structure_shift' && <form onSubmit={(event) => void run(event)}>
@@ -472,7 +507,8 @@ export function BacktestSettings({
           <div className="runner-section-head">
             <div className="runner-section-title">1. Dataset &amp; Months</div>
             <span className={`month-counter mono${months.length >= MAX_MONTHS ? ' tone-amber' : ''}`}>
-              {months.length} / {MAX_MONTHS} selected{months.length >= MAX_MONTHS ? ' (max)' : ''}
+              {months.length} / {selectableMonths.length || MAX_MONTHS} months selected
+              {months.length > 24 ? ` (${countByYear.size} yrs)` : ''}
             </span>
           </div>
           <div className="runner-grid">
@@ -522,6 +558,24 @@ export function BacktestSettings({
                   })}
                 </div>
                 <div className="month-quick-actions" role="group" aria-label="Quick range presets">
+                  {selectableMonths.length > 12 && (
+                    <button
+                      type="button"
+                      className={`mini-chip${isAllDatasetSelected ? ' mini-chip-active' : ''}`}
+                      onClick={selectAllDataset}
+                    >
+                      All dataset ({Math.min(selectableMonths.length, MAX_MONTHS)} mo)
+                    </button>
+                  )}
+                  {selectableMonths.length > 36 && (
+                    <button
+                      type="button"
+                      className={`mini-chip${months.length === 36 && selectableMonths.slice(-36).every((m) => months.includes(m)) ? ' mini-chip-active' : ''}`}
+                      onClick={() => selectLastMonths(36)}
+                    >
+                      Last 3 yrs
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={`mini-chip${isFullYearSelected ? ' mini-chip-active' : ''}`}
@@ -530,26 +584,27 @@ export function BacktestSettings({
                   >
                     Full {currentYear}
                   </button>
-                  {QUARTERS.map((q) => {
-                    const qMonths = q.nums
-                      .map((num) => `${currentYear}-${num}`)
-                      .filter((key) => {
-                        const cov = coverageByMonth.get(key)
-                        return cov !== undefined && cov !== 'outside-range'
-                      })
-                    const active = qMonths.length > 0 && qMonths.every((key) => months.includes(key))
-                    return (
-                      <button
-                        key={q.label}
-                        type="button"
-                        className={`mini-chip${active ? ' mini-chip-active' : ''}`}
-                        disabled={!qMonths.length}
-                        onClick={() => toggleQuarter(q.nums)}
-                      >
-                        {q.label}
-                      </button>
-                    )
-                  })}
+                  {canRepeatSeasonal && years.length > 1 && (
+                    <>
+                      <span className="seasonal-label mono">{seasonalLabel}:</span>
+                      {SEASONAL_SPANS.map((span) => {
+                        const target = seasonalMatches(span.years)
+                        const active = isSeasonalSpanActive(span.years)
+                        return (
+                          <button
+                            key={span.label}
+                            type="button"
+                            className={`mini-chip${active ? ' mini-chip-active' : ''}`}
+                            disabled={!target.length}
+                            title={`Select ${seasonalLabel} across ${span.years ? `the last ${span.years} available years` : 'all available years'} (${target.length} mo)`}
+                            onClick={() => selectSameMonthsAcrossYears(span.years)}
+                          >
+                            {span.label} ({target.length})
+                          </button>
+                        )
+                      })}
+                    </>
+                  )}
                   <button
                     type="button"
                     className="btn btn-ghost btn-xs"
@@ -577,14 +632,14 @@ export function BacktestSettings({
                       disabled={unavailable || atCap}
                       title={
                         unavailable
-                          ? `${label} ${currentYear} — outside archive range`
+                          ? `${label} ${currentYear} — unavailable (no data in archive)`
                           : atCap
                             ? `Max ${MAX_MONTHS} months per run — deselect one or click Full ${currentYear}`
                             : isPartial
                               ? `${label} ${currentYear} — partial coverage (Shift+click for range)`
                               : `${label} ${currentYear} (Shift+click to select range)`
                       }
-                      className={`month-tile${selected ? ' month-tile-selected' : ''}${isPartial ? ' month-tile-partial' : ''}`}
+                      className={`month-tile${unavailable ? ' month-tile-unavailable' : ''}${selected ? ' month-tile-selected' : ''}${isPartial ? ' month-tile-partial' : ''}`}
                       onClick={(event) => handleMonthClick(key, event)}
                     >
                       <span>{label}</span>
@@ -594,82 +649,83 @@ export function BacktestSettings({
                 })}
               </div>
               <span className="field-hint">
-                Click months to toggle, <strong>Shift+click</strong> to select a range, or pick a quarter / full year (amber dot = partial month).
+                Click months to toggle, <strong>Shift+click</strong> for a range, or pick 1–3 months and repeat them across <strong>Last 3 / 5 / 10 / All yrs</strong> (amber dot = partial).
+                {currentYearUnavailable.length > 0 && (
+                  <> Blanked tiles ({currentYearUnavailable.join(', ')}) have no data in this archive and are skipped automatically.</>
+                )}
               </span>
             </div>
           )}
 
           {months.length > 0 && (
-            <div className="row-actions runner-months">
-              {months.map((month) => <button type="button" key={month} className="selected-month-chip mono"
-                aria-label={`Remove ${monthLabel(month)}`} onClick={() => setMonths(months.filter((value) => value !== month))}>
-                {shortMonthLabel(month)}{coverageByMonth.get(month) === 'partial' ? ' · partial' : ''} <span aria-hidden="true">×</span>
-              </button>)}
-            </div>
+            months.length <= 18 ? (
+              <div className="row-actions runner-months">
+                {months.map((month) => <button type="button" key={month} className="selected-month-chip mono"
+                  aria-label={`Remove ${monthLabel(month)}`} onClick={() => setMonths(months.filter((value) => value !== month))}>
+                  {shortMonthLabel(month)}{coverageByMonth.get(month) === 'partial' ? ' · partial' : ''} <span aria-hidden="true">×</span>
+                </button>)}
+              </div>
+            ) : (
+              <div className="row-actions runner-months">
+                <span className="selected-month-chip mono">
+                  {shortMonthLabel(months[0])} → {shortMonthLabel(months[months.length - 1])} · {months.length} months across {countByYear.size} years
+                </span>
+                {months.length > 36 && (
+                  <span className="field-hint">
+                    Full multi-year replay (~1–2 min with zero-lookahead check{engineId === 'lean' ? ' + year-chunked LEAN parity' : ''}).
+                  </span>
+                )}
+              </div>
+            )
           )}
         </div>
 
         <div className="runner-section">
           <div className="runner-section-head">
-            <div className="runner-section-title">2. Account &amp; Risk Sizing</div>
-            <div className="seg-control" role="group" aria-label="Position sizing mode">
+            <div className="runner-section-title">2. Contract &amp; Risk Sizing</div>
+            <div className="seg-control" role="group" aria-label="Futures contract">
               <button
                 type="button"
-                className={`seg-btn${sizingMode === 'risk_percent' ? ' seg-btn-active' : ''}`}
-                onClick={() => setSizingMode('risk_percent')}
+                className={`seg-btn${contract === 'MNQ' ? ' seg-btn-active' : ''}`}
+                onClick={() => handleContractChange('MNQ')}
               >
-                % Risk (Account)
+                MNQ ($2/pt)
               </button>
               <button
                 type="button"
-                className={`seg-btn${sizingMode === 'fixed_shares' ? ' seg-btn-active' : ''}`}
-                onClick={() => setSizingMode('fixed_shares')}
+                className={`seg-btn${contract === 'NQ' ? ' seg-btn-active' : ''}`}
+                onClick={() => handleContractChange('NQ')}
               >
-                Fixed shares
+                NQ ($20/pt)
               </button>
             </div>
           </div>
           <div className="runner-grid">
-            {sizingMode === 'risk_percent' ? <>
-              <label className="field">
-                Account size (USD)
-                <input name="accountSizeUsd" type="number" min="100" max="100000000" step="1"
-                  value={accountSizeUsd} onChange={(e) => setAccountSizeUsd(e.target.value)} required />
-                <span className="field-hint">Reference balance for sizing</span>
-              </label>
-              <label className="field">
-                Buying power (USD)
-                <input name="buyingPowerUsd" type="number" min="1" max="100000000" step="1"
-                  value={buyingPowerUsd} onChange={(e) => setBuyingPowerUsd(e.target.value)} placeholder="Off" />
-                <span className="field-hint">Optional maximum opening position value.</span>
-              </label>
-              <label className="field">
-                Risk per trade (%)
-                <input name="riskPercent" type="number" min="0.01" max="25" step="any"
-                  value={riskPercent} onChange={(e) => setRiskPercent(e.target.value)} required />
-                <span className="field-hint">Whole shares = floor(risk $ ÷ stop width)</span>
-              </label>
-              <div className="field">
-                <label>Risk budget / trade</label>
-                <div className="risk-preview-pill mono">
-                  ${((Number(accountSizeUsd || 0) * Number(riskPercent || 0)) / 100).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} / trade
-                </div>
-                <span className="field-hint">At the initial stop, before costs and gaps</span>
+            <label className="field">
+              Account size (USD)
+              <input name="accountSizeUsd" type="number" min="100" max="100000000" step="1"
+                value={accountSizeUsd} onChange={(e) => setAccountSizeUsd(e.target.value)} required />
+              <span className="field-hint">Reference balance for sizing</span>
+            </label>
+            <label className="field">
+              Max contracts
+              <input name="maxContracts" type="number" min="1" max="1000" step="1"
+                value={maxContracts} onChange={(e) => setMaxContracts(e.target.value)} placeholder="Off" />
+              <span className="field-hint">Optional hard contract cap (e.g. prop limit)</span>
+            </label>
+            <label className="field">
+              Risk per trade (%)
+              <input name="riskPercent" type="number" min="0.01" max="25" step="any"
+                value={riskPercent} onChange={(e) => setRiskPercent(e.target.value)} required />
+              <span className="field-hint">Whole {contract} = floor(risk $ ÷ (stop pts × ${contract === 'NQ' ? 20 : 2}))</span>
+            </label>
+            <div className="field">
+              <label>Risk budget / trade</label>
+              <div className="risk-preview-pill mono">
+                ${((Number(accountSizeUsd || 0) * Number(riskPercent || 0)) / 100).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} / trade
               </div>
-            </> : <>
-              <label className="field">
-                Fixed shares per trade
-                <input name="shares" type="number" min="1" max="100000" step="1"
-                  value={shares} onChange={(e) => setShares(e.target.value)} required />
-                <span className="field-hint">Requested shares, subject to buying power</span>
-              </label>
-              <label className="field">
-                Buying power (USD)
-                <input name="buyingPowerUsd" type="number" min="1" max="100000000" step="1"
-                  value={buyingPowerUsd} onChange={(e) => setBuyingPowerUsd(e.target.value)} placeholder="Off" />
-                <span className="field-hint">Optional maximum opening position value.</span>
-              </label>
-            </>}
+              <span className="field-hint">At initial stop · {contract} tick = ${contract === 'NQ' ? '5.00' : '0.50'}</span>
+            </div>
           </div>
         </div>
 
@@ -693,6 +749,14 @@ export function BacktestSettings({
                 <span className="field-hint">50 = midpoint · 100 = opposite edge</span>
               </label>
             )}
+            {targetMode === 'fixed_rr' && (
+              <label className="field">
+                Target R:R multiple
+                <input name="targetRr" type="number" min="0.1" max="10" step="any"
+                  value={targetRr} onChange={(e) => setTargetRr(e.target.value)} required />
+                <span className="field-hint">e.g. 1.5 = target is 1.5× initial stop</span>
+              </label>
+            )}
             <label className="field">
               Stop rule
               <select value={stopMode} onChange={(e) => setStopMode(e.target.value as StopMode)}>
@@ -701,6 +765,36 @@ export function BacktestSettings({
                 <option value="reference_candle">Fixed minute candle</option>
               </select>
             </label>
+            <div className="field">
+              <div className="field-label-row">
+                <label htmlFor="runner-min-stop">Min stop (pts)</label>
+                {minStopPoints.trim() !== '' && (
+                  <div className="mini-toggle" role="group" aria-label="If stop is below minimum">
+                    <button
+                      type="button"
+                      className={`mini-toggle-btn${minStopMode === 'skip' ? ' mini-toggle-btn-active' : ''}`}
+                      aria-pressed={minStopMode === 'skip'}
+                      onClick={() => setMinStopMode('skip')}
+                    >Skip</button>
+                    <button
+                      type="button"
+                      className={`mini-toggle-btn${minStopMode === 'widen' ? ' mini-toggle-btn-active' : ''}`}
+                      aria-pressed={minStopMode === 'widen'}
+                      onClick={() => setMinStopMode('widen')}
+                    >Widen</button>
+                  </div>
+                )}
+              </div>
+              <input id="runner-min-stop" name="minStopPoints" type="number" min="0.25" max="1000" step="any"
+                value={minStopPoints} onChange={(e) => setMinStopPoints(e.target.value)} placeholder="Off" />
+              <span className="field-hint">
+                {minStopPoints.trim() === ''
+                  ? 'Blank = no minimum stop'
+                  : minStopMode === 'widen'
+                    ? `Widen stops < ${minStopPoints} pt out to ${minStopPoints} pt`
+                    : `Skip trades with stop < ${minStopPoints} pt`}
+              </span>
+            </div>
             <label className="field">
               Trigger candle
               <select value={triggerSeconds} onChange={(e) => setTriggerSeconds(Number(e.target.value) as TriggerInterval)}>
@@ -709,6 +803,7 @@ export function BacktestSettings({
                 <option value={30}>30 seconds</option>
                 <option value={60}>60 seconds (1m)</option>
               </select>
+              <span className="field-hint">Timeframe used to confirm swing break &amp; entry</span>
             </label>
             <label className="field">
               Direction
@@ -743,84 +838,88 @@ export function BacktestSettings({
                   value={stopReference} onChange={(e) => setStopReference(e.target.value)} required />
               </label>
             )}
-            <label className="field">
-              Stop cushion (¢)
-              <input name="stopBufferCents" type="number" min="0" max="500" step="1"
-                value={stopBufferCents} onChange={(e) => setStopBufferCents(e.target.value)} required />
-              <span className="field-hint">Extra ¢ past stop to avoid wick-outs</span>
-            </label>
-            <label className="field">
-              Breakeven at (R)
-              <input name="breakevenAtR" type="number" min="0.1" max="10" step="any"
-                value={breakevenAtR} onChange={(e) => setBreakevenAtR(e.target.value)} placeholder="blank = off" />
-              <span className="field-hint">Move stop to entry after +X R</span>
-            </label>
           </div>
         </div>
 
         <div className="runner-section">
-          <div className="runner-section-title">4. Optional Filters (leave blank to turn off)</div>
+          <div className="runner-section-title">4. Trend-Day Filter (leave blank to turn off)</div>
           <div className="runner-grid">
-            <label className="field">
-              {targetMode === 'fixed_rr' ? 'Target reward : risk' : 'Min reward : risk'}
-              <input name="minRewardRisk" type="number" min={targetMode === 'fixed_rr' ? '0.1' : '0'} max="10" step="any"
-                value={minRewardRisk} onChange={(e) => setMinRewardRisk(e.target.value)} required />
-              <span className="field-hint">
-                {targetMode === 'fixed_rr' ? 'e.g. 1.5 = target is 1.5× stop' : '0 = off · 0.5 = reward ≥ half stop'}
-              </span>
-            </label>
-            <label className="field">
-              Min profit target (¢)
-              <input name="minTargetCents" type="number" min="1" max="10000" step="1"
-                value={minTargetCents} onChange={(e) => setMinTargetCents(e.target.value)} placeholder="e.g. 8" />
-              <span className="field-hint">Skip tiny targets · 8 = $0.08</span>
-            </label>
-            <label className="field">
-              Max stop (% of 10-min range)
-              <input name="maxStopRangePct" type="number" min="0" max="500" step="any"
-                value={maxStopRangePct} onChange={(e) => setMaxStopRangePct(e.target.value)} placeholder="e.g. 75" />
-              <span className="field-hint">75 = 75% of 09:30–09:40 range · 100 = full</span>
-            </label>
             <label className="field">
               Skip trend days above (%)
               <input name="maxMovePct" type="number" min="5" max="100" step="any"
                 value={maxMovePct} onChange={(e) => setMaxMovePct(e.target.value)} placeholder="e.g. 65" />
-              <span className="field-hint">65 = skip if 10-min move &gt; 65% of range</span>
+              <span className="field-hint">65 = skip if 09:30–09:40 net move &gt; 65% of 10-min range</span>
             </label>
           </div>
         </div>
 
         <details className="desk-details">
           <summary>
-            Costs, post-exit replay &amp; dollar stop cap (${Number(feeUsd || 0).toFixed(2)} fee · {slippage || 0}¢ slip/side · +{postExitMinutes || 0}m replay{maxStopUsd.trim() ? ` · $${Number(maxStopUsd).toFixed(2)} max stop` : ''})
+            Costs &amp; post-exit replay (${Number(feeUsd || 0).toFixed(2)}/side · {slippageTicks || 0}t slip/side · +{postExitMinutes || 0}m replay)
           </summary>
           <div className="runner-grid optional-fields">
-            <label className="field">Fee per order (USD)<input name="feeUsd" type="number" min="0" max="1000" step="0.01" value={feeUsd} onChange={(e) => setFeeUsd(e.target.value)} required /></label>
-            <label className="field">Slippage / share / side (¢)<input name="slippage" type="number" min="0" max="10000" step="1" value={slippage} onChange={(e) => setSlippage(e.target.value)} required /></label>
+            <label className="field">Fee / contract / side (USD)<input name="feeUsd" type="number" min="0" max="100" step="0.01" value={feeUsd} onChange={(e) => setFeeUsd(e.target.value)} required /></label>
+            <label className="field">Slippage / side (ticks)<input name="slippageTicks" type="number" min="0" max="40" step="1" value={slippageTicks} onChange={(e) => setSlippageTicks(e.target.value)} required /><span className="field-hint">1 tick = 0.25 pt (${contract === 'NQ' ? '5.00' : '0.50'}/side)</span></label>
             <label className="field">
               Post-exit replay (min)
               <input name="postExitMinutes" type="number" min="0" max="60" step="1"
                 value={postExitMinutes} onChange={(e) => setPostExitMinutes(e.target.value)} required />
               <span className="field-hint">Extra candles shown after exit / SL</span>
             </label>
-            <label className="field">
-              Max fixed stop (USD)
-              <input name="maxStopUsd" type="number" min="0.01" max="100" step="0.01"
-                value={maxStopUsd} onChange={(e) => setMaxStopUsd(e.target.value)} placeholder="e.g. 1.00" />
-              <span className="field-hint">Dollar cap per share (blank = off)</span>
-            </label>
           </div>
         </details>
       </fieldset>
       <div className="runner-footer">
         <button type="submit" className="btn btn-primary" disabled={busy || !!restoreIssue || !engine?.available || !months.length}>
-          {busy ? 'Running…' : months.length > 1 ? `Run backtest (${months.length} months)` : 'Run backtest'}
+          {busy ? (
+            <>
+              <span className="btn-spinner" aria-hidden="true" />
+              <span>Running…</span>
+            </>
+          ) : preset
+            ? (months.length > 1 ? `Rerun backtest (${months.length} months)` : 'Rerun backtest')
+            : (months.length > 1 ? `Run backtest (${months.length} months)` : 'Run backtest')}
         </button>
         {!busy && <span className="panel-sub">Results open as an <strong>unsaved draft</strong> — click <strong>Save run</strong> to keep them.</span>}
-        {busy && <div role="status">
-          {job?.message ?? 'Starting local replay…'}
-          {!!job?.totalSessions && <progress aria-label="Scheduled sessions checked" value={job.sessionsRead} max={job.totalSessions} />}
-        </div>}
+        {busy && (() => {
+          const total = job?.totalSessions ?? 0
+          const done = job?.sessionsRead ?? 0
+          const hasProgress = total > 0 && done > 0
+          const pct = hasProgress ? Math.min(100, Math.round((done / total) * 100)) : 0
+          const msg = job?.message ?? 'Starting local replay…'
+          const phaseLabel =
+            msg.toLowerCase().includes('lean') ? 'LEAN ORDER REPLAY' :
+            msg.toLowerCase().includes('preview') ? 'FINALIZING' :
+            hasProgress ? 'REPLAYING SESSIONS' :
+            'SEEKING ARCHIVE'
+          const mins = Math.floor(elapsedSec / 60)
+          const secs = String(elapsedSec % 60).padStart(2, '0')
+          return (
+            <div className="runner-loader" role="status" aria-live="polite">
+              <div className="runner-loader-top">
+                <div className="runner-loader-left">
+                  <div className="loader-bars" aria-hidden="true">
+                    <span /><span /><span /><span /><span />
+                  </div>
+                  <span className="loader-phase mono">{phaseLabel}</span>
+                  <span className="loader-msg">{msg}</span>
+                </div>
+                <div className="runner-loader-meta mono">
+                  {hasProgress && <span>{done}/{total} · {pct}%</span>}
+                  <span>{contract} · {months.length}mo</span>
+                  <span className="loader-clock">{mins}:{secs}</span>
+                </div>
+              </div>
+              <div className="loader-track" aria-label="Backtest progress">
+                {hasProgress ? (
+                  <div className="loader-bar-fill" style={{ width: `${Math.max(4, pct)}%` }} />
+                ) : (
+                  <div className="loader-bar-indeterminate" />
+                )}
+              </div>
+            </div>
+          )
+        })()}
       </div>
     </form>}
     {error && <p className="form-error" role="alert">{error}</p>}

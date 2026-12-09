@@ -13,32 +13,58 @@ from typing import Literal, Optional
 from .historical_bars import Bar, PRICE_SCALE
 
 CENT_SCALE = PRICE_SCALE // 100
+NQ_TICK_SCALE = PRICE_SCALE // 4
 ExitKind = Literal["timed", "stop", "gap_stop", "target", "breakeven"]
+
+
+def round_tick_away(exact: Decimal, side: int, tick_scale: int = CENT_SCALE) -> int:
+    """Round a price strictly away from entry to the nearest valid tick."""
+    if side not in (1, -1):
+        raise ValueError("Trade side must be 1 (long) or -1 (short).")
+    if tick_scale <= 0:
+        raise ValueError("tick_scale must be positive.")
+    mode = ROUND_CEILING if side > 0 else ROUND_FLOOR
+    return int((exact / tick_scale).to_integral_value(rounding=mode)) * tick_scale
+
+
+def round_tick_nearest(exact: Decimal, tick_scale: int = CENT_SCALE) -> int:
+    """Round a level price to the nearest valid tick (half away from zero for positive prices)."""
+    if tick_scale <= 0:
+        raise ValueError("tick_scale must be positive.")
+    return int((exact / tick_scale).to_integral_value(rounding=ROUND_HALF_UP)) * tick_scale
 
 
 def round_cent_away(exact: Decimal, side: int) -> int:
     """Round a target price strictly away from entry to the nearest penny."""
-    if side not in (1, -1):
-        raise ValueError("Trade side must be 1 (long) or -1 (short).")
-    mode = ROUND_CEILING if side > 0 else ROUND_FLOOR
-    return int((exact / CENT_SCALE).to_integral_value(rounding=mode)) * CENT_SCALE
+    return round_tick_away(exact, side, CENT_SCALE)
 
 
 def round_cent_nearest(exact: Decimal) -> int:
     """Round a level price to the nearest penny (half away from zero for positive prices)."""
-    return int((exact / CENT_SCALE).to_integral_value(rounding=ROUND_HALF_UP)) * CENT_SCALE
+    return round_tick_nearest(exact, CENT_SCALE)
+
+
+def apply_stop_buffer_ticks(raw_stop: int, side: int, buffer_ticks: int, tick_scale: int = CENT_SCALE) -> int:
+    """Widen a structural stop away from entry by buffer_ticks (0 = exact level)."""
+    if side not in (1, -1):
+        raise ValueError("Trade side must be 1 (long) or -1 (short).")
+    if buffer_ticks < 0:
+        raise ValueError("Stop buffer must be zero or positive.")
+    return raw_stop - side * buffer_ticks * tick_scale
 
 
 def apply_stop_buffer(raw_stop: int, side: int, buffer_cents: int) -> int:
     """Widen a structural stop away from entry by buffer_cents (0 = exact level)."""
-    if side not in (1, -1):
-        raise ValueError("Trade side must be 1 (long) or -1 (short).")
-    if buffer_cents < 0:
-        raise ValueError("Stop buffer must be zero or positive.")
-    return raw_stop - side * buffer_cents * CENT_SCALE
+    return apply_stop_buffer_ticks(raw_stop, side, buffer_cents, CENT_SCALE)
 
 
-def compute_range_target(range_low: int, range_high: int, side: int, percent: float) -> int:
+def compute_range_target(
+    range_low: int,
+    range_high: int,
+    side: int,
+    percent: float,
+    tick_scale: int = CENT_SCALE,
+) -> int:
     """Compute a retracement target inside (or beyond) an opening range.
 
     For longs (fading a drop), percent=50 is the midpoint and percent=100 is range_high.
@@ -51,7 +77,7 @@ def compute_range_target(range_low: int, range_high: int, side: int, percent: fl
     span = Decimal(range_high - range_low)
     fraction = Decimal(str(percent)) / Decimal(100)
     exact = Decimal(range_low) + span * fraction if side > 0 else Decimal(range_high) - span * fraction
-    return round_cent_nearest(exact)
+    return round_tick_nearest(exact, tick_scale)
 
 
 @dataclass(frozen=True)
@@ -86,6 +112,7 @@ class ExitConfig:
     cutoff_second: int
     cutoff_label: str
     breakeven_at_r: Optional[float] = None
+    tick_scale: int = CENT_SCALE
 
 
 @dataclass(frozen=True)
@@ -142,7 +169,7 @@ def simulate_bracket_exit(seconds: dict[int, Bar], plan: TradePlan, config: Exit
     be_trigger: Optional[int] = None
     if config.breakeven_at_r is not None and config.breakeven_at_r > 0:
         exact_trigger = Decimal(plan.entry_price) + plan.side * Decimal(plan.risk) * Decimal(str(config.breakeven_at_r))
-        be_trigger = round_cent_away(exact_trigger, plan.side)
+        be_trigger = round_tick_away(exact_trigger, plan.side, config.tick_scale)
 
     for second in range(plan.entry_second, config.cutoff_second):
         bar = seconds.get(second)

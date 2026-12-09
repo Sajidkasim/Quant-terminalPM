@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  AreaSeries, CandlestickSeries, ColorType, LineStyle, LineType, createChart, createSeriesMarkers,
+  AreaSeries, BaselineSeries, CandlestickSeries, ColorType, LineSeries, LineStyle, LineType, createChart, createSeriesMarkers,
   type IChartApi, type IPriceLine, type ISeriesApi, type SeriesMarker, type Time, type UTCTimestamp,
 } from 'lightweight-charts'
 import { formatUsd } from '../format'
@@ -103,19 +103,64 @@ export function EquityChart({
   trades,
   subtitle,
   startingBalanceUsd,
+  selectedDate,
+  onSelectDate,
 }: {
   trades: ClosedTrade[]
   subtitle?: string
   startingBalanceUsd?: number | null
+  selectedDate?: string | null
+  onSelectDate?: (date: string | null) => void
 }) {
   const container = useRef<HTMLDivElement>(null)
+  const markersRef = useRef<ReturnType<typeof createSeriesMarkers<Time>> | null>(null)
+  const onSelectRef = useRef(onSelectDate)
+  onSelectRef.current = onSelectDate
   const hasBalance = typeof startingBalanceUsd === 'number' && startingBalanceUsd > 0
   const [view, setView] = useState<'balance' | 'equity' | 'drawdown'>(hasBalance ? 'balance' : 'equity')
+  const [hovered, setHovered] = useState<{
+    date: string
+    dayPnlCents: number
+    dayCount: number
+    valueUsd: number
+  } | null>(null)
   const activeView = view === 'balance' && !hasBalance ? 'equity' : view
   const endingCents = useMemo(() => trades.reduce((sum, item) => sum + item.netPnlCents, 0), [trades])
 
+  const model = useMemo(() => {
+    if (!trades.length) return null
+    const baseUsd = activeView === 'balance' && hasBalance ? startingBalanceUsd : 0
+    const dayTotals = new Map<string, { pnlCents: number; count: number }>()
+    for (const trade of trades) {
+      const date = trade.closedAt.slice(0, 10)
+      const prev = dayTotals.get(date) ?? { pnlCents: 0, count: 0 }
+      dayTotals.set(date, { pnlCents: prev.pnlCents + trade.netPnlCents, count: prev.count + 1 })
+    }
+    const startTs = Math.floor(Date.parse(trades[0].closedAt) / 1000) - 1
+    const data = new Map<number, number>([[startTs, baseUsd]])
+    const pointByTime = new Map<number, { date: string; dayPnlCents: number; dayCount: number; valueUsd: number }>()
+    const lastTimeByDate = new Map<string, number>()
+    let cumulative = 0
+    let peak = 0
+    for (const trade of trades) {
+      cumulative += trade.netPnlCents
+      peak = Math.max(peak, cumulative)
+      const val = activeView === 'drawdown' ? (cumulative - peak) / 100 : baseUsd + cumulative / 100
+      const ts = Math.floor(Date.parse(trade.closedAt) / 1000)
+      const date = trade.closedAt.slice(0, 10)
+      const dayInfo = dayTotals.get(date) ?? { pnlCents: trade.netPnlCents, count: 1 }
+      data.set(ts, val)
+      pointByTime.set(ts, { date, dayPnlCents: dayInfo.pnlCents, dayCount: dayInfo.count, valueUsd: val })
+      lastTimeByDate.set(date, ts)
+    }
+    const entries = Array.from(data.entries()).sort((a, b) => a[0] - b[0])
+    const seriesData = entries.map(([time, value]) => ({ time: time as UTCTimestamp, value }))
+    const times = entries.map(([time]) => time)
+    return { seriesData, pointByTime, lastTimeByDate, times }
+  }, [trades, activeView, hasBalance, startingBalanceUsd])
+
   useEffect(() => {
-    if (!container.current || !trades.length) return
+    if (!container.current || !model) return
     const { chart, dispose } = createDeskChart(container.current)
     chart.applyOptions({
       localization: {
@@ -133,17 +178,8 @@ export function EquityChart({
       lineWidth: 2,
       priceLineVisible: false,
     })
-    const baseUsd = activeView === 'balance' && hasBalance ? startingBalanceUsd : 0
-    const data = new Map<number, number>([[Math.floor(Date.parse(trades[0].closedAt) / 1000) - 1, baseUsd]])
-    let cumulative = 0
-    let peak = 0
-    for (const trade of trades) {
-      cumulative += trade.netPnlCents
-      peak = Math.max(peak, cumulative)
-      const val = activeView === 'drawdown' ? (cumulative - peak) / 100 : baseUsd + cumulative / 100
-      data.set(Math.floor(Date.parse(trade.closedAt) / 1000), val)
-    }
-    series.setData(Array.from(data, ([time, value]) => ({ time: time as UTCTimestamp, value })))
+    series.setData(model.seriesData)
+    markersRef.current = createSeriesMarkers(series, [])
     if (activeView === 'balance' && hasBalance) {
       series.createPriceLine({
         price: startingBalanceUsd,
@@ -153,9 +189,65 @@ export function EquityChart({
         lineWidth: 1,
       })
     }
+
+    const resolvePoint = (param: { time?: Time; logical?: number }) => {
+      if (typeof param.time === 'number') {
+        const exact = model.pointByTime.get(param.time)
+        if (exact) return exact
+      }
+      if (typeof param.logical === 'number' && model.times.length > 1) {
+        const idx = Math.max(1, Math.min(model.times.length - 1, Math.round(param.logical)))
+        return model.pointByTime.get(model.times[idx]) ?? null
+      }
+      return null
+    }
+
+    chart.subscribeCrosshairMove((param) => {
+      if (!param.point || param.point.x < 0 || param.point.y < 0) {
+        setHovered(null)
+        return
+      }
+      const pt = resolvePoint(param)
+      setHovered(pt)
+    })
+
+    chart.subscribeClick((param) => {
+      if (!onSelectRef.current || !param.point) return
+      const pt = resolvePoint(param)
+      if (pt) onSelectRef.current(pt.date)
+    })
+
     chart.timeScale().fitContent()
-    return dispose
-  }, [trades, activeView, endingCents, hasBalance, startingBalanceUsd])
+    return () => {
+      markersRef.current = null
+      setHovered(null)
+      dispose()
+    }
+  }, [model, activeView, endingCents, hasBalance, startingBalanceUsd])
+
+  useEffect(() => {
+    const markersApi = markersRef.current
+    if (!markersApi || !model) return
+    if (!selectedDate) {
+      markersApi.setMarkers([])
+      return
+    }
+    const ts = model.lastTimeByDate.get(selectedDate)
+    if (ts == null) {
+      markersApi.setMarkers([])
+      return
+    }
+    const pt = model.pointByTime.get(ts)
+    const win = (pt?.dayPnlCents ?? 0) >= 0
+    markersApi.setMarkers([{
+      time: ts as UTCTimestamp,
+      position: 'aboveBar',
+      color: win ? '#c8f169' : '#fb7185',
+      shape: 'circle',
+      size: 1.5,
+      text: selectedDate.slice(5),
+    }])
+  }, [selectedDate, model])
 
   if (!trades.length) {
     return (
@@ -172,11 +264,26 @@ export function EquityChart({
       <div className="panel-header">
         <div>
           <h2>Performance curve</h2>
-          <p className="panel-sub">
-            {subtitle ?? (hasBalance
-              ? `$${startingBalanceUsd.toLocaleString('en-US')} reference account · closed trades · UTC`
-              : 'Closed trades only · USD · dates in UTC')}
-          </p>
+          {hovered ? (
+            <p className="panel-sub mono equity-hover-readout">
+              <strong>{hovered.date}</strong>
+              {' · '}
+              <span className={hovered.dayPnlCents > 0 ? 'tone-green' : hovered.dayPnlCents < 0 ? 'tone-red' : ''}>
+                {hovered.dayPnlCents >= 0 ? '+' : ''}{formatUsd(hovered.dayPnlCents / 100)}
+              </span>
+              {` (${hovered.dayCount} ${hovered.dayCount === 1 ? 'trade' : 'trades'}) · `}
+              {activeView === 'balance' ? 'Bal ' : activeView === 'drawdown' ? 'DD ' : 'Net '}
+              {formatUsd(hovered.valueUsd)}
+              {onSelectDate ? ' · Click to inspect' : ''}
+            </p>
+          ) : (
+            <p className="panel-sub">
+              {subtitle ?? (hasBalance
+                ? `$${startingBalanceUsd.toLocaleString('en-US')} reference account · closed trades · UTC`
+                : 'Closed trades only · USD · dates in UTC')}
+              {onSelectDate ? ' · Click any day to inspect trade' : ''}
+            </p>
+          )}
         </div>
         <div className="seg-control" role="group" aria-label="Curve view">
           {hasBalance && (
@@ -189,7 +296,7 @@ export function EquityChart({
             aria-pressed={activeView === 'drawdown'} onClick={() => setView('drawdown')}>Drawdown</button>
         </div>
       </div>
-      <div className="chart-canvas-frame">
+      <div className={`chart-canvas-frame${onSelectDate ? ' equity-interactive' : ''}`}>
         <div className="backtest-chart equity-canvas" ref={container} role="img"
           aria-label={activeView === 'balance' ? 'Account balance at each trade close' : activeView === 'equity' ? 'Cumulative profit and loss at each trade close' : 'Drawdown from prior peaks at each trade close'} />
       </div>
@@ -200,11 +307,15 @@ export function EquityChart({
 
 type CandleChart = {
   chart: IChartApi
+  rewardZone: ISeriesApi<'Baseline', Time>
+  riskZone: ISeriesApi<'Baseline', Time>
   series: ISeriesApi<'Candlestick', Time>
+  connector: ISeriesApi<'Line', Time>
   markers: ReturnType<typeof createSeriesMarkers<Time>>
   stop?: IPriceLine
   target?: IPriceLine
   entry?: IPriceLine
+  exitLine?: IPriceLine
 }
 
 export const exitLabels: Record<TradeReplay['exitKind'], string> = {
@@ -217,9 +328,11 @@ export const exitLabels: Record<TradeReplay['exitKind'], string> = {
 
 export function TradeChart({
   replay,
+  netPnlCents,
   onPlaybackPhase,
 }: {
   replay: TradeReplay
+  netPnlCents?: number
   onPlaybackPhase?: (phase: { entered: boolean; exited: boolean }) => void
 }) {
   const container = useRef<HTMLDivElement>(null)
@@ -309,9 +422,45 @@ export function TradeChart({
         rightOffset: 6,
       },
     })
+    const rewardZone = chart.addSeries(BaselineSeries, {
+      baseValue: { type: 'price', price: replay.entryPrice },
+      topFillColor1: isLong ? 'rgba(52, 211, 153, 0.24)' : 'rgba(52, 211, 153, 0)',
+      topFillColor2: isLong ? 'rgba(52, 211, 153, 0.08)' : 'rgba(52, 211, 153, 0)',
+      topLineColor: isLong ? 'rgba(52, 211, 153, 0.82)' : 'rgba(52, 211, 153, 0)',
+      topLineWidth: isLong ? 1 : 1,
+      bottomFillColor1: isLong ? 'rgba(52, 211, 153, 0)' : 'rgba(52, 211, 153, 0.08)',
+      bottomFillColor2: isLong ? 'rgba(52, 211, 153, 0)' : 'rgba(52, 211, 153, 0.24)',
+      bottomLineColor: isLong ? 'rgba(52, 211, 153, 0)' : 'rgba(52, 211, 153, 0.82)',
+      bottomLineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+    })
+    const riskZone = chart.addSeries(BaselineSeries, {
+      baseValue: { type: 'price', price: replay.entryPrice },
+      topFillColor1: isLong ? 'rgba(251, 113, 133, 0)' : 'rgba(251, 113, 133, 0.25)',
+      topFillColor2: isLong ? 'rgba(251, 113, 133, 0)' : 'rgba(251, 113, 133, 0.09)',
+      topLineColor: isLong ? 'rgba(251, 113, 133, 0)' : 'rgba(251, 113, 133, 0.82)',
+      topLineWidth: 1,
+      bottomFillColor1: isLong ? 'rgba(251, 113, 133, 0.09)' : 'rgba(251, 113, 133, 0)',
+      bottomFillColor2: isLong ? 'rgba(251, 113, 133, 0.25)' : 'rgba(251, 113, 133, 0)',
+      bottomLineColor: isLong ? 'rgba(251, 113, 133, 0.82)' : 'rgba(251, 113, 133, 0)',
+      bottomLineWidth: 1,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+    })
     const series = chart.addSeries(CandlestickSeries, {
       upColor: '#34d399', downColor: '#fb7185', wickUpColor: '#34d399', wickDownColor: '#fb7185',
       borderVisible: false, priceLineVisible: false, lastValueVisible: true,
+    })
+    const connector = chart.addSeries(LineSeries, {
+      color: '#c8f169',
+      lineWidth: 2,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
     })
     chart.subscribeCrosshairMove((param) => {
       if (typeof param.time === 'number') {
@@ -321,9 +470,9 @@ export function TradeChart({
         setHoveredBar(null)
       }
     })
-    instance.current = { chart, series, markers: createSeriesMarkers(series) }
+    instance.current = { chart, rewardZone, riskZone, series, connector, markers: createSeriesMarkers(series) }
     return () => { instance.current = null; dispose() }
-  }, [clock, showSeconds])
+  }, [clock, showSeconds, isLong, replay.entryPrice])
 
   useEffect(() => {
     const ref = instance.current
@@ -331,24 +480,70 @@ export function TradeChart({
     const visibleBars = bars.slice(0, safeCursor + 1)
     ref.series.setData(visibleBars.map((bar) => ({ ...bar, time: bar.time as UTCTimestamp })))
 
+    const tradeSpan = visibleBars.filter((bar) => bar.time >= entryAligned && bar.time <= exitAligned)
+    if (entered && tradeSpan.length >= 1) {
+      let spanTimes = tradeSpan.map((bar) => bar.time)
+      if (spanTimes.length === 1) {
+        const nextBar = visibleBars.find((bar) => bar.time > spanTimes[0])
+        if (nextBar) spanTimes = [spanTimes[0], nextBar.time]
+      }
+      if (spanTimes.length >= 2) {
+        ref.riskZone.setData(spanTimes.map((t) => ({ time: t as UTCTimestamp, value: replay.stopPrice })))
+        if (replay.targetPrice != null) {
+          ref.rewardZone.setData(spanTimes.map((t) => ({ time: t as UTCTimestamp, value: replay.targetPrice! })))
+        } else {
+          ref.rewardZone.setData([])
+        }
+      } else {
+        ref.riskZone.setData([])
+        ref.rewardZone.setData([])
+      }
+    } else {
+      ref.riskZone.setData([])
+      ref.rewardZone.setData([])
+    }
+
+    const tradeWon = (replay.exitPrice - replay.entryPrice) * (isLong ? 1 : -1) > 0
+    const tradeLost = (replay.exitPrice - replay.entryPrice) * (isLong ? 1 : -1) < 0
+    if (exited && entryAligned < exitAligned) {
+      ref.connector.applyOptions({
+        color: tradeWon ? '#34d399' : tradeLost ? '#fb7185' : '#fbbf24',
+      })
+      ref.connector.setData([
+        { time: entryAligned as UTCTimestamp, value: replay.entryPrice },
+        { time: exitAligned as UTCTimestamp, value: replay.exitPrice },
+      ])
+    } else {
+      ref.connector.setData([])
+    }
+
+    const exitMarkerColor =
+      replay.exitKind === 'target' ? '#34d399' :
+      replay.exitKind === 'stop' || replay.exitKind === 'gap_stop' ? '#fb7185' :
+      '#fbbf24'
+    const pnlTag = netPnlCents != null
+      ? ` ${netPnlCents > 0 ? '+' : ''}${formatUsd(netPnlCents / 100)}`
+      : ''
+
     const markerTimes = new Set(visibleBars.map((bar) => bar.time))
     const markers: SeriesMarker<Time>[] = []
     if (signalAligned != null && timestamp >= signalAligned && markerTimes.has(signalAligned)) {
       markers.push({
         time: signalAligned as UTCTimestamp, position: isLong ? 'aboveBar' : 'belowBar',
-        color: '#60a5fa', shape: 'square', text: 'Shift',
+        color: '#60a5fa', shape: 'square', size: 1, text: 'SHIFT',
       })
     }
     if (entered && markerTimes.has(entryAligned)) {
       markers.push({
         time: entryAligned as UTCTimestamp, position: isLong ? 'belowBar' : 'aboveBar',
-        color: '#c8f169', shape: isLong ? 'arrowUp' : 'arrowDown', text: isLong ? 'Long' : 'Short',
+        color: '#c8f169', shape: isLong ? 'arrowUp' : 'arrowDown', size: 2,
+        text: `${isLong ? 'LONG' : 'SHORT'} ${price.format(replay.entryPrice)}`,
       })
     }
     if (exited && markerTimes.has(exitAligned)) {
       markers.push({
         time: exitAligned as UTCTimestamp, position: isLong ? 'aboveBar' : 'belowBar',
-        color: '#fbbf24', shape: 'circle', text: exitLabel,
+        color: exitMarkerColor, shape: 'circle', size: 2, text: `${exitLabel.toUpperCase()}${pnlTag}`,
       })
     }
     ref.markers.setMarkers(markers)
@@ -365,20 +560,51 @@ export function TradeChart({
       ref.series.removePriceLine(ref.target)
       ref.target = undefined
     }
+    if (ref.exitLine) {
+      ref.series.removePriceLine(ref.exitLine)
+      ref.exitLine = undefined
+    }
     if (entered) {
+      const unitMult = (replay.shares ?? 1) * (replay.pointMultiplier ?? 1)
+      const stopPts = Math.abs(replay.entryPrice - replay.stopPrice)
+      const stopUsd = stopPts * unitMult
+      const qtyLabel = replay.shares ? ` · ${replay.shares} ${replay.pointMultiplier ? 'ct' : 'sh'}` : ''
       ref.entry = ref.series.createPriceLine({
-        price: replay.entryPrice, title: 'Entry', color: '#c8f169', lineStyle: LineStyle.Dotted, lineWidth: 1,
+        price: replay.entryPrice,
+        title: `ENTRY${qtyLabel}`,
+        color: '#c8f169',
+        lineStyle: LineStyle.Solid,
+        lineWidth: 2,
       })
       ref.stop = ref.series.createPriceLine({
-        price: replay.stopPrice, title: 'Stop', color: '#fb7185', lineStyle: LineStyle.Dashed, lineWidth: 1,
+        price: replay.stopPrice,
+        title: `STOP -${stopPts.toFixed(2)}pt (-${formatUsd(stopUsd)})`,
+        color: '#fb7185',
+        lineStyle: LineStyle.Dashed,
+        lineWidth: 2,
       })
       if (replay.targetPrice != null) {
+        const tgtPts = Math.abs(replay.targetPrice - replay.entryPrice)
+        const tgtUsd = tgtPts * unitMult
         ref.target = ref.series.createPriceLine({
-          price: replay.targetPrice, title: 'Target', color: '#34d399', lineStyle: LineStyle.Dashed, lineWidth: 1,
+          price: replay.targetPrice,
+          title: `TARGET +${tgtPts.toFixed(2)}pt (+${formatUsd(tgtUsd)})`,
+          color: '#34d399',
+          lineStyle: LineStyle.Dashed,
+          lineWidth: 2,
+        })
+      }
+      if (exited && replay.exitKind !== 'target' && replay.exitKind !== 'stop') {
+        ref.exitLine = ref.series.createPriceLine({
+          price: replay.exitPrice,
+          title: exitLabel.toUpperCase(),
+          color: exitMarkerColor,
+          lineStyle: LineStyle.Dotted,
+          lineWidth: 2,
         })
       }
     }
-  }, [bars, safeCursor, timestamp, entered, exited, isLong, exitLabel, entryAligned, exitAligned, signalAligned, replay.entryPrice, replay.stopPrice, replay.targetPrice])
+  }, [bars, safeCursor, timestamp, entered, exited, isLong, exitLabel, entryAligned, exitAligned, signalAligned, replay.entryPrice, replay.stopPrice, replay.targetPrice, replay.exitPrice, replay.exitKind, replay.shares, replay.pointMultiplier, netPnlCents])
 
   useEffect(() => {
     const ref = instance.current
@@ -432,8 +658,47 @@ export function TradeChart({
   const dotLeft = (idx: number) => (last > 0 && idx >= 0 ? `${(idx / last) * 100}%` : null)
   const barUp = displayBar.close >= displayBar.open
 
+  const stopDist = Math.abs(replay.entryPrice - replay.stopPrice)
+  const targetDist = replay.targetPrice != null ? Math.abs(replay.targetPrice - replay.entryPrice) : stopDist
+  const totalSpan = Math.max(0.0001, stopDist + targetDist)
+  const entryPct = Math.max(8, Math.min(92, (stopDist / totalSpan) * 100))
+  const exitDelta = (replay.exitPrice - replay.entryPrice) * (isLong ? 1 : -1)
+  const exitPct = Math.max(0, Math.min(100, ((stopDist + exitDelta) / totalSpan) * 100))
+  const exitTone = exitDelta > 0 ? 'win' : exitDelta < 0 ? 'loss' : 'flat'
+
   return (
     <div className="replay-stage">
+      <div className="bracket-gauge" aria-label="Trade bracket position from stop to target">
+        <div className="bracket-gauge-row mono">
+          <span className="bracket-tag bracket-tag-stop">
+            STOP <strong>{price.format(replay.stopPrice)}</strong> ({stopDist.toFixed(2)}pt)
+          </span>
+          <span className="bracket-tag bracket-tag-entry">
+            {isLong ? '▲ LONG' : '▼ SHORT'} <strong>{price.format(replay.entryPrice)}</strong>
+          </span>
+          {exited && (
+            <span className={`bracket-tag bracket-tag-${exitTone}`}>
+              {exitLabel.toUpperCase()} <strong>{price.format(replay.exitPrice)}</strong>
+              {netPnlCents != null && ` (${netPnlCents > 0 ? '+' : ''}${formatUsd(netPnlCents / 100)})`}
+            </span>
+          )}
+          {replay.targetPrice != null && (
+            <span className="bracket-tag bracket-tag-target">
+              TARGET <strong>{price.format(replay.targetPrice)}</strong> (+{targetDist.toFixed(2)}pt)
+            </span>
+          )}
+        </div>
+        <div className="bracket-bar">
+          <div className="bracket-bar-risk" style={{ width: `${entryPct}%` }} />
+          <div className="bracket-bar-reward" style={{ left: `${entryPct}%`, width: `${100 - entryPct}%` }} />
+          <span className="bracket-pin bracket-pin-entry" style={{ left: `${entryPct}%` }} title={`Entry ${price.format(replay.entryPrice)}`} />
+          {exited && (
+            <span className={`bracket-pin bracket-pin-exit bracket-pin-${exitTone}`} style={{ left: `${exitPct}%` }}
+              title={`${exitLabel} ${price.format(replay.exitPrice)}`} />
+          )}
+        </div>
+      </div>
+
       <div className="replay-toolbar">
         <div className="replay-toolbar-group">
           <button className="btn btn-primary btn-sm" type="button" onClick={togglePlayback} disabled={last === 0}>

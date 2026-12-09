@@ -1,4 +1,4 @@
-"""Use the LEAN launcher to replay the shared QQQ order plans on local second bars."""
+"""Use the LEAN launcher to replay the shared NQ / MNQ order plans on local second bars."""
 
 import json
 import os
@@ -11,10 +11,10 @@ from tempfile import TemporaryDirectory
 from typing import Callable, Optional
 
 from .backtests import BacktestCreate, BacktestSession, ClosedTrade, HistoricalRunRequest, HistoricalRunSnapshot
-from .execution_model import round_cent_away
+from .execution_model import NQ_TICK_SCALE, round_tick_away
 from .historical_bars import PRICE_SCALE
-from .qqq_structure_shift import (
-    Exit, PlannedTrade, archive_fingerprint, archive_header, build_month, opening_offset,
+from .nq_structure_shift import (
+    Exit, PlannedTrade, archive_fingerprint, archive_header, build_run,
     plan_session, read_sessions, record_trade, scheduled_days,
 )
 
@@ -132,71 +132,94 @@ def run_lean(path: Path, request: HistoricalRunRequest, batch_id: str,
     settings = request.settings
     before = path.stat()
     header = archive_header(path)
-    cutoff = opening_offset(settings.timedExit)
     days = [day for month in request.months for day in scheduled_days(month)]
     coverage: dict[date, BacktestSession] = {}
     planned: dict[str, tuple[date, PlannedTrade]] = {}
     manifests: dict[str, dict] = {}
-    trades: dict[str, list[ClosedTrade]] = {month: [] for month in request.months}
+    all_trades: list[ClosedTrade] = []
     with TemporaryDirectory(prefix="primus-lean-") as folder:
-        work = Path(folder)
+        root_work = Path(folder)
+        csv_dir = root_work / "bars"
+        csv_dir.mkdir()
         # The archive stays in its original location. Only the replay windows for planned trades are exported.
         progress(0, len(days))
-        for done, (day, bars, unavailable) in enumerate(read_sessions(path, days, settings, header), 1):
+        for done, (day, bars, unavailable, contract_symbol) in enumerate(read_sessions(path, days, settings, header), 1):
             plan = (BacktestSession(date=day.isoformat(), outcome="unavailable", reason=unavailable)
-                    if unavailable else plan_session(day, bars, settings))
+                    if unavailable else plan_session(day, bars, settings, contract_symbol=contract_symbol))
             if isinstance(plan, BacktestSession):
                 coverage[day] = plan
             else:
                 key = day.strftime("%Y%m%d")
+                day_cutoff = plan.cutoff_second
                 planned[key] = (day, plan)
                 entry = plan.entry
                 trigger = None
                 if settings.breakevenAtR is not None:
                     span = (entry.price - entry.stop) * entry.side
-                    trigger = round_cent_away(
-                        Decimal(entry.price) + entry.side * span * Decimal(str(settings.breakevenAtR)), entry.side,
+                    trigger = round_tick_away(
+                        Decimal(entry.price) + entry.side * span * Decimal(str(settings.breakevenAtR)),
+                        entry.side,
+                        NQ_TICK_SCALE,
                     )
                 manifests[key] = {
-                    "Entry": entry.second, "Cutoff": cutoff, "Shares": plan.shares, "Side": entry.side,
+                    "Entry": entry.second, "Cutoff": day_cutoff, "Shares": plan.contracts, "Side": entry.side,
                     "Price": entry.price, "Stop": entry.stop,
                     "Target": entry.target, "BreakevenTrigger": trigger,
                 }
-                with (work / f"{key}.csv").open("w") as csv_file:
+                with (csv_dir / f"{key}.csv").open("w") as csv_file:
                     for offset, bar in sorted(bars.items()):
-                        if entry.second <= offset <= cutoff:
+                        if entry.second <= offset <= day_cutoff:
                             prices = (f"{Decimal(value) / PRICE_SCALE:f}" for value in (bar.open, bar.high, bar.low, bar.close))
                             csv_file.write(f"{offset}," + ",".join(prices) + "\n")
             progress(done, len(days))
 
         if planned:
-            if on_status is not None:
-                on_status("Running LEAN order replay…")
-            (work / "orders.json").write_text(
-                _encode_orders_json(min(planned), max(planned), settings.accountSizeUsd, manifests),
-            )
-            fills = launch(runtime, work)
-            if len(fills) != 2 * len(planned):
-                raise ValueError("LEAN returned an incomplete fill report.")
-            for idx, key in enumerate(planned):
-                day, plan = planned[key]
-                opened, closed = fills[2 * idx:2 * idx + 2]
-                quantity = plan.shares * plan.entry.side
-                if (opened["Date"], closed["Date"], opened["Kind"], opened["Second"],
-                    opened["Price"] * PRICE_SCALE, opened["Quantity"], closed["Quantity"]) != (
-                    key, key, "entry", plan.entry.second, plan.entry.price, quantity, -quantity
-                ):
-                    raise ValueError(f"LEAN fill report did not match the planned entry and quantity on {day}.")
-                kind = closed["Kind"]
-                second = closed["Second"]
-                if kind not in EXIT_REASONS or not plan.entry.second <= second <= cutoff:
-                    raise ValueError(f"LEAN returned an invalid exit on {day}.")
-                close = Exit(second, int(closed["Price"] * PRICE_SCALE), kind, EXIT_REASONS[kind])
-                trade, coverage[day] = record_trade(
-                    day, plan, close, settings,
-                    native_entry_at=opened.get("NativeTime"), native_exit_at=closed.get("NativeTime"),
+            # Partition strictly intraday planned days by calendar year so multi-year (12–25 yr) runs
+            # stay fast, bounded-memory, timeout-proof, and identical to single-pass LEAN replay.
+            by_year: dict[str, list[str]] = {}
+            for key in planned:
+                by_year.setdefault(key[:4], []).append(key)
+            ordered_years = sorted(by_year.keys())
+            total_years = len(ordered_years)
+            for yr_idx, year in enumerate(ordered_years, 1):
+                year_keys = by_year[year]
+                if on_status is not None:
+                    on_status(
+                        f"Running LEAN order replay · {year} ({yr_idx}/{total_years})…"
+                        if total_years > 1
+                        else "Running LEAN order replay…"
+                    )
+                year_work = root_work / f"lean-{year}"
+                year_work.mkdir()
+                for key in year_keys:
+                    os.link(csv_dir / f"{key}.csv", year_work / f"{key}.csv")
+                year_manifests = {key: manifests[key] for key in year_keys}
+                (year_work / "orders.json").write_text(
+                    _encode_orders_json(min(year_keys), max(year_keys), settings.accountSizeUsd, year_manifests),
                 )
-                trades[day.strftime("%Y-%m")].append(trade)
+                fills = launch(runtime, year_work)
+                if len(fills) != 2 * len(year_keys):
+                    raise ValueError(f"LEAN returned an incomplete fill report for {year}.")
+                for idx, key in enumerate(year_keys):
+                    day, plan = planned[key]
+                    day_cutoff = plan.cutoff_second
+                    opened, closed = fills[2 * idx:2 * idx + 2]
+                    quantity = plan.contracts * plan.entry.side
+                    if (opened["Date"], closed["Date"], opened["Kind"], opened["Second"],
+                        opened["Price"] * PRICE_SCALE, opened["Quantity"], closed["Quantity"]) != (
+                        key, key, "entry", plan.entry.second, plan.entry.price, quantity, -quantity
+                    ):
+                        raise ValueError(f"LEAN fill report did not match the planned entry and quantity on {day}.")
+                    kind = closed["Kind"]
+                    second = closed["Second"]
+                    if kind not in EXIT_REASONS or not plan.entry.second <= second <= day_cutoff:
+                        raise ValueError(f"LEAN returned an invalid exit on {day}.")
+                    close = Exit(second, int(closed["Price"] * PRICE_SCALE), kind, EXIT_REASONS[kind])
+                    trade, coverage[day] = record_trade(
+                        day, plan, close, settings,
+                        native_entry_at=opened.get("NativeTime"), native_exit_at=closed.get("NativeTime"),
+                    )
+                    all_trades.append(trade)
 
     if archive_fingerprint(before) != archive_fingerprint(path.stat()):
         raise ValueError("The dataset changed during replay. Run it again after the archive is stable.")
@@ -204,16 +227,12 @@ def run_lean(path: Path, request: HistoricalRunRequest, batch_id: str,
         version = (runtime / "version").read_text().strip()
     except OSError as exc:
         raise ValueError("The local LEAN runtime version file could not be read.") from exc
-    runs = []
-    for month in request.months:
-        snapshot = HistoricalRunSnapshot(
-            batchId=batch_id, month=month, request=request,
-            archiveSizeBytes=before.st_size, archiveModifiedAt=str(before.st_mtime_ns),
-        )
-        run = build_month(path, month, settings, trades[month],
-                          [coverage[day] for day in scheduled_days(month)], snapshot)
-        runs.append(run.model_copy(update={
-            "executionNotes": f"LEAN {version} processed the second bars and simulated orders using the Primus bracket model. "
-                              f"Primus supplied signals and sizing. {run.executionNotes}",
-        }))
-    return runs
+    snapshot = HistoricalRunSnapshot(
+        batchId=batch_id, month=request.months[0], request=request,
+        archiveSizeBytes=before.st_size, archiveModifiedAt=str(before.st_mtime_ns),
+    )
+    run = build_run(path, request.months, settings, all_trades, [coverage[day] for day in days], snapshot)
+    return [run.model_copy(update={
+        "executionNotes": f"LEAN {version} processed the second bars and simulated orders using the Primus bracket model. "
+                          f"Primus supplied signals and sizing. {run.executionNotes}",
+    })]

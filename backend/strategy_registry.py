@@ -10,31 +10,37 @@ from pathlib import Path
 from typing import Callable, Literal, Optional
 
 from .backtests import BacktestCreate, BacktestModel, HistoricalRunRequest, OpeningSettings
-from .qqq_structure_shift import run_request as run_qqq_structure_shift
+from .nq_structure_shift import run_request as run_nq_structure_shift
 
 ProgressFn = Callable[[int, int], None]
 StrategyRunner = Callable[[Path, HistoricalRunRequest, str, ProgressFn], list[BacktestCreate]]
 
-DEFAULT_QQQ_SETTINGS = OpeningSettings(
+DEFAULT_NQ_SETTINGS = OpeningSettings(
+    contract="MNQ",
     entryStart="09:40",
     entryEnd="09:45",
     triggerSeconds=5,
     direction="both",
     stopMode="morning_extreme",
-    stopBufferCents=0,
+    stopBufferTicks=0,
     targetMode="or_midpoint",
     targetRangePercent=50.0,
     breakevenAtR=None,
-    minRewardRisk=0.5,
-    minTargetCents=8,
-    maxStopRangeMultiple=0.75,
+    minRewardRisk=0.0,
+    minTargetPoints=None,
+    minStopPoints=15.0,
+    maxStopPoints=None,
+    maxStopRangeMultiple=None,
     maxMoveToRange=0.65,
     timedExit="09:55",
     postExitMinutes=10,
     sizingMode="risk_percent",
     accountSizeUsd=50_000,
+    maxContracts=None,
     riskPercent=1.0,
-    slippageCentsPerSharePerSide=1,
+    contracts=1,
+    feeCentsPerContractPerSide=62,
+    slippageTicksPerSide=1,
 )
 
 
@@ -65,23 +71,23 @@ class StrategyRegistration:
 STRATEGIES: tuple[StrategyRegistration, ...] = (
     StrategyRegistration(
         entry=StrategyCatalogEntry(
-            id="qqq-opening-structure-shift-v1",
-            name="QQQ Opening Reversal · Structure Shift",
-            shortName="QQQ Opening Reversal",
+            id="nq-opening-structure-shift-v1",
+            name="NQ / MNQ Opening Reversal · Structure Shift",
+            shortName="NQ / MNQ Opening Reversal",
             category="mean_reversion",
             status="ready",
             runnable=True,
-            symbol="QQQ",
-            datasetRequirement="Databento XNAS.ITCH · ohlcv-1s",
-            modulePath="backend/qqq_structure_shift.py",
-            summary="Fades the 09:30–09:40 opening move after a confirmed structure-shift close.",
+            symbol="MNQ / NQ",
+            datasetRequirement="Databento GLBX.MDP3 · ohlcv-1s",
+            modulePath="backend/nq_structure_shift.py",
+            summary="Fades the 09:30–09:40 NY opening move on CME NQ 1-second outrights with MNQ ($2/pt) or NQ ($20/pt) whole-contract sizing.",
             entryModel="Close through last confirmed 5s / 15s / 30s / 60s swing; enters on next candle open.",
-            stopModel="Morning extreme, recent swing, or fixed minute candle (+ optional ¢ buffer & breakeven at R).",
-            targetModel="Opening range % (default 50%), fixed R:R multiple, 09:30 open, or nearest swing.",
+            stopModel="Morning extreme, recent swing, or fixed minute candle.",
+            targetModel="Opening range % (default 50%), fixed R:R multiple, 09:30 open, or nearest swing (snapped to 0.25-pt ticks).",
             runnerKind="opening_structure_shift",
-            defaultSettings=DEFAULT_QQQ_SETTINGS,
+            defaultSettings=DEFAULT_NQ_SETTINGS,
         ),
-        runner=run_qqq_structure_shift,
+        runner=run_nq_structure_shift,
     ),
 )
 

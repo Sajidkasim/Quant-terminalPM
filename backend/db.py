@@ -2,14 +2,18 @@ import json
 import os
 import sqlite3
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import BoundedSemaphore
-from typing import Iterator, Optional
+from threading import BoundedSemaphore, Lock
+from typing import Iterator, Optional, Union
+
+from zstandard import ZstdCompressor, ZstdDecompressor
 
 from .backtests import (
-    BacktestCreate, BacktestDetail, RunSummary, SimulationResult, build_backtest_detail, performance, summarize_run_settings,
+    BacktestCreate, BacktestDetail, RunSummary, SimulationResult, TradeReplay,
+    build_backtest_detail, performance, summarize_run_settings,
 )
 from .datasets import DatasetPathError, Scan, scan_data_path
 from .models import (
@@ -51,6 +55,26 @@ def make_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
 
+COMPRESS_THRESHOLD_BYTES = 262_144  # Compress run_json blobs > 256 KB with Zstd
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+def _encode_run_json(text: str) -> Union[str, bytes]:
+    raw = text.encode("utf-8")
+    if len(raw) <= COMPRESS_THRESHOLD_BYTES:
+        return text
+    return ZstdCompressor(level=3).compress(raw)
+
+
+def _decode_run_json(value: Union[str, bytes, bytearray, memoryview]) -> str:
+    if isinstance(value, str):
+        return value
+    raw = bytes(value)
+    if raw.startswith(ZSTD_MAGIC):
+        return ZstdDecompressor().decompress(raw).decode("utf-8")
+    return raw.decode("utf-8")
+
+
 class DeskStore:
     def __init__(self, db_path: Optional[Path] = None, data_roots: Optional[tuple[Path, ...]] = None):
         env_path = os.environ.get("QT_DB_PATH")
@@ -62,6 +86,8 @@ class DeskStore:
             )
         self.data_roots = tuple(root.expanduser().resolve() for root in data_roots)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._replay_cache_lock = Lock()
+        self._replay_cache: "OrderedDict[str, list[dict]]" = OrderedDict()
         self._init_schema()
 
     @contextmanager
@@ -854,13 +880,13 @@ class DeskStore:
         now = utc_now()
         for payload in payloads:
             run, detail = build_backtest_detail(payload, make_id("run"), now, saved=True)
-            prepared.append((detail.summary, run.model_dump_json()))
+            prepared.append((detail.summary, _encode_run_json(run.model_dump_json())))
             details.append(detail)
         with self._conn() as conn:
-            for summary, run_json in prepared:
+            for summary, run_blob in prepared:
                 conn.execute(
                     "INSERT INTO backtest_runs (id, created_at, summary_json, run_json) VALUES (?, ?, ?, ?)",
-                    (summary.id, summary.createdAt, summary.model_dump_json(), run_json),
+                    (summary.id, summary.createdAt, summary.model_dump_json(), run_blob),
                 )
                 self._log(conn, "INFO", "STRATEGY", f"Backtest saved: {summary.strategyName}",
                           f"Version {summary.strategyVersion}. {summary.tradeCount} closed trade(s).",
@@ -868,12 +894,12 @@ class DeskStore:
         return details
 
     @staticmethod
-    def _hydrate_summary(summary_json: str, run_json: str) -> RunSummary:
+    def _hydrate_summary(summary_json: str, run_json: Optional[Union[str, bytes]]) -> RunSummary:
         summary = RunSummary.model_validate_json(summary_json)
-        if summary.settingsLabel is not None:
+        if summary.settingsLabel is not None or run_json is None:
             return summary
         try:
-            raw = json.loads(run_json)
+            raw = json.loads(_decode_run_json(run_json))
             params = raw.get("strategy", {}).get("parameters", {})
             engine = (raw.get("historical") or {}).get("request", {}).get("engine")
         except (ValueError, AttributeError):
@@ -885,22 +911,57 @@ class DeskStore:
     def list_backtests(self) -> list[RunSummary]:
         with self._conn(write=False) as conn:
             rows = conn.execute(
-                "SELECT summary_json, run_json FROM backtest_runs ORDER BY created_at DESC, rowid DESC"
+                "SELECT id, summary_json FROM backtest_runs ORDER BY created_at DESC, rowid DESC"
             ).fetchall()
-        return [self._hydrate_summary(row["summary_json"], row["run_json"]) for row in rows]
+            out: list[RunSummary] = []
+            for row in rows:
+                summary = RunSummary.model_validate_json(row["summary_json"])
+                if summary.settingsLabel is None:
+                    blob_row = conn.execute("SELECT run_json FROM backtest_runs WHERE id = ?", (row["id"],)).fetchone()
+                    if blob_row is not None:
+                        summary = self._hydrate_summary(row["summary_json"], blob_row["run_json"])
+                out.append(summary)
+        return out
 
     def get_backtest(self, run_id: str) -> BacktestDetail:
         with self._conn(write=False) as conn:
             row = conn.execute("SELECT * FROM backtest_runs WHERE id = ?", (run_id,)).fetchone()
         if row is None:
             raise DomainError(404, "backtest_not_found", "This backtest could not be found.")
-        run = BacktestCreate.model_validate_json(row["run_json"])
+        decoded = _decode_run_json(row["run_json"])
+        run = BacktestCreate.model_validate_json(decoded)
         return BacktestDetail(
             **run.model_dump(),
             metrics=performance(run),
-            summary=self._hydrate_summary(row["summary_json"], row["run_json"]),
+            summary=self._hydrate_summary(row["summary_json"], decoded),
             simulation=SimulationResult.model_validate_json(row["simulation_json"]) if row["simulation_json"] else None,
         )
+
+    def get_backtest_trade_replay(self, run_id: str, trade_index: int) -> TradeReplay:
+        if trade_index < 0:
+            raise DomainError(404, "trade_replay_not_found", "This trade replay could not be found.")
+        with self._replay_cache_lock:
+            cached = self._replay_cache.get(run_id)
+            if cached is not None:
+                self._replay_cache.move_to_end(run_id)
+        if cached is None:
+            with self._conn(write=False) as conn:
+                row = conn.execute("SELECT run_json FROM backtest_runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                raise DomainError(404, "backtest_not_found", "This backtest could not be found.")
+            raw = json.loads(_decode_run_json(row["run_json"]))
+            cached = raw.get("trades", [])
+            with self._replay_cache_lock:
+                self._replay_cache[run_id] = cached
+                self._replay_cache.move_to_end(run_id)
+                while len(self._replay_cache) > 2:
+                    self._replay_cache.popitem(last=False)
+        if trade_index >= len(cached):
+            raise DomainError(404, "trade_replay_not_found", "This trade replay could not be found.")
+        replay_data = cached[trade_index].get("replay")
+        if not replay_data:
+            raise DomainError(404, "trade_replay_not_found", "This trade has no saved candle replay.")
+        return TradeReplay.model_validate(replay_data)
 
     def save_simulation(self, run_id: str, result: SimulationResult) -> None:
         with self._conn() as conn:
@@ -924,6 +985,8 @@ class DeskStore:
                 f"Removed saved run ({summary.periodStart} to {summary.periodEnd}).",
                 entity_id=run_id,
             )
+        with self._replay_cache_lock:
+            self._replay_cache.pop(run_id, None)
         return self.list_backtests()
 
     def clear_backtests(self) -> list[RunSummary]:
@@ -936,4 +999,6 @@ class DeskStore:
                 "Cleared saved backtests",
                 f"Removed {deleted} saved backtest run(s).",
             )
+        with self._replay_cache_lock:
+            self._replay_cache.clear()
         return []
