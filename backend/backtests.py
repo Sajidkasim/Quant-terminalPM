@@ -151,6 +151,11 @@ class TradeReplay(BacktestModel):
     side: Literal["long", "short"]
     barIntervalSeconds: Literal[5, 15, 30, 60] = 60
     signalTime: Optional[int] = None
+    signalConfirmedAt: Optional[int] = None
+    modeledEntryAt: Optional[int] = None
+    modeledExitAt: Optional[int] = None
+    nativeEntryAt: Optional[float] = None
+    nativeExitAt: Optional[float] = None
     entryTime: int
     exitTime: int
     entryPrice: float
@@ -351,7 +356,12 @@ class HistoricalJob(BacktestModel):
     results: list[RunSummary] = Field(default_factory=list)
 
 
+SimulationMethod = Literal["trade-order-shuffle-v1", "session-block-bootstrap-v1"]
+
+
 class SimulationRequest(BacktestModel):
+    method: SimulationMethod = "trade-order-shuffle-v1"
+    blockSessions: int = Field(default=3, ge=1, le=30)
     trials: int = Field(default=1000, ge=100, le=1000)
     seed: int = Field(default=42, ge=0, le=2**32 - 1)
 
@@ -363,7 +373,11 @@ class DrawdownBin(BacktestModel):
 
 
 class SimulationResult(BacktestModel):
-    method: Literal["trade-order-shuffle-v1"] = "trade-order-shuffle-v1"
+    method: SimulationMethod = "trade-order-shuffle-v1"
+    blockSessions: Optional[int] = None
+    p05EndingPnlCents: Optional[int] = None
+    medianEndingPnlCents: Optional[int] = None
+    p95EndingPnlCents: Optional[int] = None
     trials: int
     seed: int
     medianDrawdownCents: int
@@ -515,6 +529,53 @@ def simulate_trade_order(pnl: list[int], settings: SimulationRequest) -> Simulat
     for _ in range(settings.trials):
         generator.shuffle(path)
         values.append(max_drawdown(path))
+    return simulation_result(values, settings)
+
+
+def simulate_backtest(run: BacktestCreate, settings: SimulationRequest) -> SimulationResult:
+    if settings.method == "trade-order-shuffle-v1":
+        return simulate_trade_order([trade.netPnlCents for trade in run.trades], settings)
+    sessions = sorted(run.sessions, key=lambda session: session.date)
+    covered = sum(session.outcome != "unavailable" for session in sessions)
+    if covered < 2 or not run.trades:
+        raise ValueError("Session sampling needs at least two covered sessions and one closed trade.")
+    if settings.blockSessions >= covered:
+        raise ValueError("Block length must be shorter than the covered sample.")
+    daily: dict[str, list[int]] = {}
+    for trade in sorted(run.trades, key=lambda trade: trade.closedAt):
+        daily.setdefault(trade.closedAt[:10], []).append(trade.netPnlCents)
+    blocks: list[list[list[int]]] = []
+    segment: list[list[int]] = []
+    for session in sessions:
+        if session.outcome == "unavailable":
+            segment.clear()
+            continue
+        segment.append(daily.get(session.date, []))
+        if len(segment) >= settings.blockSessions:
+            blocks.append(segment[-settings.blockSessions:])
+    if len(blocks) < 2 or not any(any(block) for block in blocks):
+        raise ValueError("Not enough consecutive covered sessions with trade data for this block length. Try a shorter block.")
+    generator = Random(settings.seed)
+    drawdowns, endings = [], []
+    for _ in range(settings.trials):
+        remaining = covered
+        path: list[int] = []
+        while remaining > 0:
+            block = generator.choice(blocks)
+            path.extend(amount for day in block[:remaining] for amount in day)
+            remaining -= len(block)
+        drawdowns.append(max_drawdown(path))
+        endings.append(sum(path))
+    endings.sort()
+    return simulation_result(drawdowns, settings).model_copy(update={
+        "blockSessions": settings.blockSessions,
+        "p05EndingPnlCents": endings[(5 * len(endings) + 99) // 100 - 1],
+        "medianEndingPnlCents": endings[(50 * len(endings) + 99) // 100 - 1],
+        "p95EndingPnlCents": endings[(95 * len(endings) + 99) // 100 - 1],
+    })
+
+
+def simulation_result(values: list[int], settings: SimulationRequest) -> SimulationResult:
     values.sort()
     low, high = values[0], values[-1]
     width = max(1, (high - low + 10) // 10)
@@ -522,7 +583,7 @@ def simulate_trade_order(pnl: list[int], settings: SimulationRequest) -> Simulat
     for value in values:
         counts[(value - low) // width] += 1
     return SimulationResult(
-        trials=settings.trials,
+        method=settings.method, trials=settings.trials,
         seed=settings.seed,
         medianDrawdownCents=values[(50 * len(values) + 99) // 100 - 1],
         p95DrawdownCents=values[(95 * len(values) + 99) // 100 - 1],

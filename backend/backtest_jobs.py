@@ -22,7 +22,7 @@ from .backtests import (
     SimulationResult,
     build_backtest_detail,
     month_range,
-    simulate_trade_order,
+    simulate_backtest,
 )
 from .datasets import discover_downloads
 from .db import DeskStore, DomainError, make_id, utc_now
@@ -53,6 +53,8 @@ class DatasetOption(BacktestModel):
     id: str
     label: str
     months: list[MonthCoverage]
+    archiveSizeBytes: int
+    archiveModifiedAt: str
 
 
 class EngineOption(BacktestModel):
@@ -180,7 +182,11 @@ def local_archives(store: DeskStore) -> dict[str, LocalArchive]:
             if not any(month.coverage != "outside-range" for month in months):
                 continue
             dataset_id = sha256(str(path).encode()).hexdigest()
-            archives[dataset_id] = LocalArchive(path, DatasetOption(id=dataset_id, label=path.name, months=months))
+            info = path.stat()
+            archives[dataset_id] = LocalArchive(path, DatasetOption(
+                id=dataset_id, label=path.name, months=months,
+                archiveSizeBytes=info.st_size, archiveModifiedAt=str(info.st_mtime_ns),
+            ))
         except (OSError, OverflowError, TypeError, ValueError, RuntimeError, ZstdError):
             continue
     return archives
@@ -313,9 +319,9 @@ class BacktestJobs:
             draft = self._drafts.get(draft_id)
             if draft is None:
                 raise DomainError(404, "draft_not_found", "This unsaved draft is no longer available.")
-            pnls = [trade.netPnlCents for trade in draft.detail.trades]
+            run = draft.detail
         try:
-            result = simulate_trade_order(pnls, settings)
+            result = simulate_backtest(run, settings)
         except ValueError as exc:
             raise DomainError(422, "insufficient_trades", str(exc)) from exc
         with self._lock:

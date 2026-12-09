@@ -24,6 +24,31 @@ class AnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "At least two"):
             simulate_trade_order([10], SimulationRequest())
 
+    def test_session_sampling_is_seeded_and_preserves_within_session_drawdown(self):
+        from backend.backtests import BacktestCreate, BacktestSession, ClosedTrade, simulate_backtest
+        run = BacktestCreate(
+            strategy={"name": "Test", "version": "test", "rules": "Test"},
+            dataset="fixture", periodStart="2025-01-02", periodEnd="2025-01-07",
+            executionNotes="Test",
+            trades=[
+                ClosedTrade(closedAt="2025-01-02T09:30:00Z", netPnlCents=100),
+                ClosedTrade(closedAt="2025-01-02T09:31:00Z", netPnlCents=-150),
+                ClosedTrade(closedAt="2025-01-07T09:30:00Z", netPnlCents=200),
+            ],
+            sessions=[
+                BacktestSession(date=f"2025-01-{day}", outcome=outcome, reason="Test")
+                for day, outcome in (("02", "traded"), ("03", "skipped"), ("06", "unavailable"), ("07", "traded"))
+            ],
+        )
+        request = SimulationRequest(method="session-block-bootstrap-v1", trials=100, blockSessions=1)
+        actual = simulate_backtest(run, request)
+        self.assertEqual(actual, simulate_backtest(run, request))
+        self.assertEqual(sum(bucket.count for bucket in actual.bins), 100)
+        self.assertGreaterEqual(actual.worstSampledDrawdownCents, 150)
+        self.assertLess(actual.p05EndingPnlCents, actual.p95EndingPnlCents)
+        with self.assertRaisesRegex(ValueError, "consecutive covered sessions"):
+            simulate_backtest(run, request.model_copy(update={"blockSessions": 2}))
+
     def test_trade_csv_rejects_naive_time_and_formats_cents_exactly(self):
         header = "closed_at,net_pnl\n"
         with self.assertRaisesRegex(ValueError, "time zone"):
@@ -104,6 +129,27 @@ class StructureShiftTests(unittest.TestCase):
         trade, reason = find_entry(future, aggregate(future, 5), 1, 99)
         self.assertIsNone(trade)
         self.assertIn("no confirmed swing", reason)
+
+    def test_lookahead_guard_rejects_future_veto_of_valid_entry(self):
+        from unittest.mock import patch
+        from backend import qqq_structure_shift as strategy
+
+        day = date(2025, 2, 3)
+        seconds = {minute: Bar(120, 120, 99, 105) for minute in range(0, CUTOFF + 1, 60)}
+        seconds.update(self.seconds)
+        settings = OpeningSettings()
+        self.assertIsInstance(strategy.plan_session(day, seconds, settings), strategy.PlannedTrade)
+        plan_entry = strategy.plan_entry
+
+        def future_veto(session, bars, minutes, config):
+            result = plan_entry(session, bars, minutes, config)
+            if isinstance(result, strategy.PlannedTrade) and CUTOFF in bars:
+                return strategy.BacktestSession(date=session.isoformat(), outcome="skipped", reason="Future veto")
+            return result
+
+        with patch.object(strategy, "plan_entry", side_effect=future_veto):
+            with self.assertRaisesRegex(ValueError, "lookahead check failed"):
+                strategy.plan_session(day, seconds, settings)
 
     def test_exit_uses_one_second_ordering_and_respects_cutoff(self):
         entry = Entry(second=611, signal=605, price=111, reference=109, stop=99, target=115, side=1)
@@ -524,8 +570,8 @@ class StructureShiftTests(unittest.TestCase):
             (runtime / "version").write_text("rev1234\n")
 
             good_fills = [
-                {"Date": "20250204", "Second": 621, "Kind": "entry", "Price": Decimal("1.30"), "Quantity": 76},
-                {"Date": "20250204", "Second": 660, "Kind": "target", "Price": Decimal("1.50"), "Quantity": -76},
+                {"Date": "20250204", "Second": 621, "Kind": "entry", "Price": Decimal("1.30"), "Quantity": 76, "NativeTime": 1738680022.0},
+                {"Date": "20250204", "Second": 660, "Kind": "target", "Price": Decimal("1.50"), "Quantity": -76, "NativeTime": 1738680061.0},
             ]
             statuses: list[str] = []
 
@@ -543,7 +589,12 @@ class StructureShiftTests(unittest.TestCase):
             self.assertEqual(mock_launch.call_count, 1)
             self.assertEqual(statuses, ["Running LEAN order replay…"])
             self.assertEqual(len(runs), 1)
-            self.assertEqual(runs[0].trades[0].replay.shares, 76)
+            replay = runs[0].trades[0].replay
+            self.assertEqual(replay.shares, 76)
+            self.assertEqual(replay.modeledEntryAt - replay.entryTime, 1)
+            self.assertEqual(replay.signalConfirmedAt, replay.entryTime)
+            self.assertEqual(replay.nativeEntryAt, float(replay.modeledEntryAt + 1))
+            self.assertEqual(replay.nativeExitAt, float(replay.modeledExitAt + 1))
             self.assertEqual(runs[0].trades[0].netPnlCents, 1368)
             self.assertIn("LEAN rev1234", runs[0].executionNotes)
 

@@ -81,7 +81,19 @@ def launch(runtime: Path, work: Path) -> list[dict]:
         details = [line for line in tail if "ERROR" in line or "Exception" in line]
         raise ValueError("LEAN failed before returning a complete fill report. " +
                          (details[-1][:300] if details else "Check the installed runtime."))
-    return json.loads(fills.read_text(), parse_float=Decimal)
+    modeled = json.loads(fills.read_text(), parse_float=Decimal)
+    event_files = list(outputs.glob("*-order-events.json"))
+    if len(event_files) != 1:
+        raise ValueError("LEAN did not return its native order events.")
+    events = json.loads(event_files[0].read_text(), parse_float=Decimal)
+    native = [event for event in events if event["status"] == "filled"]
+    if len(modeled) != len(native):
+        raise ValueError("LEAN native order events do not match its replay fills.")
+    for fill, event in zip(modeled, native):
+        if (fill["Price"], fill["Quantity"]) != (event["fillPrice"], event["fillQuantity"]):
+            raise ValueError("LEAN native order event price or quantity differs from its replay fill.")
+        fill["NativeTime"] = float(event["time"])
+    return modeled
 
 
 def _format_decimal_nano(value: int) -> str:
@@ -180,7 +192,10 @@ def run_lean(path: Path, request: HistoricalRunRequest, batch_id: str,
                 if kind not in EXIT_REASONS or not plan.entry.second <= second <= cutoff:
                     raise ValueError(f"LEAN returned an invalid exit on {day}.")
                 close = Exit(second, int(closed["Price"] * PRICE_SCALE), kind, EXIT_REASONS[kind])
-                trade, coverage[day] = record_trade(day, plan, close, settings)
+                trade, coverage[day] = record_trade(
+                    day, plan, close, settings,
+                    native_entry_at=opened.get("NativeTime"), native_exit_at=closed.get("NativeTime"),
+                )
                 trades[day.strftime("%Y-%m")].append(trade)
 
     if archive_fingerprint(before) != archive_fingerprint(path.stat()):

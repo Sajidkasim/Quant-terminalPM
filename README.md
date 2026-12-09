@@ -75,7 +75,17 @@ The page lists runs saved to the local database. The January 2025 QQQ runner rea
 
 Select **QQQ Opening Reversal · 5s Structure Shift** in Backtests. Its snapshot records the one-minute opening range, five-second close trigger, swing confirmation and target, and 09:35 stop or 09:45 exit. The report uses gross USD per share. Any later bot configuration should reference a reviewed strategy version.
 
+### Compare a baseline and stress run
+
+Save the baseline and choose **Load saved settings** to reuse its rules, dataset and engine. Change the slippage for a stress test or select dates you reserved before tuning. Open the new run, choose **Compare runs**, and pick the saved baseline. A separate date range alone does not establish that it was held out. The daily replay report in **Rules & data** lists coverage, decisions and simulated P&L. New QQQ runs re-evaluate each traded entry with data through the fill open only and fail if the planned entry or size changes.
+
+**Monte Carlo → Session blocks** resamples consecutive covered sessions, including days without trades. Blocks do not cross sessions marked unavailable. The result includes drawdown and ending P&L percentiles. **Trade shuffle** retains the original method. Both simulate the observed results without rerunning fills or position sizing.
+
 ### Review a historical run
+
+**Load saved settings** restores the original values and warns when the archive has changed or the saved months are unavailable. **Compare runs** shows selected-minus-baseline deltas, including lower drawdown as a negative delta. Check the P&L basis, archive, and covered session dates before reading the comparison.
+
+QQQ replay marks the containing candles and reports the exact signal confirmation and modeled fill times separately. LEAN runs also show native order-event times. The QQQ entry guard compares chronological replay and full-session decisions, including skipped sessions. QQQ results use equity shares and are a research proxy for NQ.
 
 **Performance** shows cumulative closed-trade P&L and drawdown in USD. **Trades & replay** shows the saved candle interval and plots entry, stop, exit, and any saved structure signal or target. Step through a trade or play it from the first candle. CSV-only runs have a trade log and performance curve. **Monte Carlo** shows order-shuffle drawdowns, and **Rules & data** records the session decisions and cost assumptions.
 

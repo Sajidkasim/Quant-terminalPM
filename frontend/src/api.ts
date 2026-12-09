@@ -6,6 +6,7 @@ import type {
   HistoricalJob,
   HistoricalRunRequest,
   SavedBacktest,
+  SimulationRequest,
   SimulationResult,
   BotCreatePayload,
   DataSourceCreatePayload,
@@ -154,13 +155,13 @@ export const api = {
     request<BacktestSummary[]>('/api/backtests', { method: 'DELETE' }),
   importBacktest: (payload: BacktestImport) =>
     request<SavedBacktest>('/api/backtests/import', { method: 'POST', body: JSON.stringify(payload) }),
-  simulateBacktest: (id: string, trials: number, seed: number) =>
+  simulateBacktest: (id: string, settings: SimulationRequest) =>
     request<SimulationResult>(`/api/backtests/${encodeURIComponent(id)}/monte-carlo`, {
-      method: 'POST', body: JSON.stringify({ trials, seed }),
+      method: 'POST', body: JSON.stringify(settings),
     }),
-  simulateBacktestDraft: (id: string, trials: number, seed: number) =>
+  simulateBacktestDraft: (id: string, settings: SimulationRequest) =>
     request<SimulationResult>(`/api/backtests/drafts/${encodeURIComponent(id)}/monte-carlo`, {
-      method: 'POST', body: JSON.stringify({ trials, seed }),
+      method: 'POST', body: JSON.stringify(settings),
     }),
 
   clearEvents: () => request<DeskState>('/api/events', { method: 'DELETE' }),

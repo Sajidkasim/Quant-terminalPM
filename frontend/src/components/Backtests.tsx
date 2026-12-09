@@ -5,6 +5,7 @@ import type {
   BacktestOptions,
   BacktestSummary,
   DataSource,
+  SimulationMethod,
   SavedBacktest,
   Strategy,
   StrategyCatalogEntry,
@@ -12,6 +13,7 @@ import type {
 } from '../types'
 import { ConfirmModal, ModalFrame } from './Modals'
 import { ChartCredit, EquityChart, TradeChart, exitLabels } from './BacktestCharts'
+import { RunComparison } from './RunComparison'
 import { BacktestSettings, monthLabel } from './BacktestSettings'
 
 const nyClock = new Intl.DateTimeFormat('en-GB', {
@@ -73,6 +75,8 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
   const [strategyFilter, setStrategyFilter] = useState<string>('all')
   const [runnerStrategyId, setRunnerStrategyId] = useState('qqq-opening-structure-shift-v1')
   const [selected, setSelected] = useState(initialRunId ?? '')
+  const [compareOpen, setCompareOpen] = useState(false)
+  const [preset, setPreset] = useState<NonNullable<SavedBacktest['historical']>>()
   const [run, setRun] = useState<SavedBacktest>()
   const [listError, setListError] = useState('')
   const [detailError, setDetailError] = useState('')
@@ -185,6 +189,7 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
   }
 
   function openRunnerForStrategy(strategyId: string) {
+    setPreset(undefined)
     setRunnerStrategyId(strategyId)
     setSettingsOpen(true)
     window.requestAnimationFrame(() => {
@@ -407,6 +412,7 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
       </section>
 
       <BacktestSettings
+        preset={preset}
         open={settingsOpen}
         strategy={activeRunnerStrategy}
         options={options}
@@ -567,7 +573,22 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
           </section>}
 
           {run?.summary.id === selected ? (
-            <RunDetails key={selected} run={run} onPlanBot={() => onPlanBot(run.summary)} />
+            <>
+              <div className="row-actions">
+                <button type="button" className="btn btn-ghost" aria-expanded={compareOpen}
+                  onClick={() => setCompareOpen(!compareOpen)}>Compare runs</button>
+                {run.summary.saved && run.historical && <button type="button" className="btn btn-ghost"
+                  onClick={() => {
+                    if (!run.historical) return
+                    setPreset({ ...run.historical })
+                    setRunnerStrategyId(run.historical.request.strategy)
+                    setSettingsOpen(true)
+                    requestAnimationFrame(() => document.querySelector('#backtest-settings')?.scrollIntoView())
+                  }}>Load saved settings</button>}
+              </div>
+              {compareOpen && <RunComparison key={selected} run={run} runs={allRuns} />}
+              <RunDetails key={selected} run={run} onPlanBot={() => onPlanBot(run.summary)} />
+            </>
           ) : !detailError && <p role="status">Loading run…</p>}
         </>
       )}
@@ -771,6 +792,7 @@ const ratio = (value: number | null) => value === null ? '—' : value.toFixed(2
 function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => void }) {
   const [tab, setTab] = useState<RunTab>('performance')
   const [latest, setLatest] = useState(run.simulation)
+  const [method, setMethod] = useState<SimulationMethod>(run.simulation?.method ?? 'trade-order-shuffle-v1')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [visible, setVisible] = useState(50)
@@ -779,7 +801,16 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
   const handlePhase = useCallback((next: { entered: boolean; exited: boolean }) => {
     setPhase((prev) => (prev.entered === next.entered && prev.exited === next.exited ? prev : next))
   }, [])
-  const simulation = latest ?? run.simulation
+  const dailyTotals = useMemo(() => {
+    const totals = new Map<string, { count: number; cents: number }>()
+    for (const trade of run.trades) {
+      const date = trade.closedAt.slice(0, 10)
+      const daily = totals.get(date) ?? { count: 0, cents: 0 }
+      totals.set(date, { count: daily.count + 1, cents: daily.cents + trade.netPnlCents })
+    }
+    return totals
+  }, [run.trades])
+  const simulation = latest?.method === method ? latest : null
   const { summary, strategy, metrics } = run
   const trade = run.trades[selectedTrade]
   const pnlLabel = run.pnlBasis === 'gross' ? 'Gross P&L' : run.pnlBasis === 'net' ? 'Net P&L' : 'Reported P&L'
@@ -839,7 +870,10 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
     setBusy(true)
     try {
       const fn = summary.saved ? api.simulateBacktest : api.simulateBacktestDraft
-      setLatest(await fn(summary.id, Number(fields.get('trials')), Number(fields.get('seed'))))
+      setLatest(await fn(summary.id, {
+        trials: Number(fields.get('trials')), seed: Number(fields.get('seed')), method,
+        blockSessions: Number(fields.get('blockSessions') ?? 3),
+      }))
     } catch (failure) {
       setError(errorText(failure))
     } finally {
@@ -872,6 +906,8 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
           Plan Bot Setup
         </button>
       </div>
+      {run.historical?.request.strategy === 'qqq-opening-structure-shift-v1' &&
+        <p className="panel-sub">QQQ research proxy · U.S. equity shares · simulated QQQ fills and costs</p>}
       {run.pnlBasis === 'gross' && <p className="backtest-basis">Before fees and slippage</p>}
       <dl className="backtest-metrics backtest-key-metrics">
         <div>
@@ -995,6 +1031,14 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
               </div>
             </div>
             <TradeChart key={`${summary.id}-${selectedTrade}`} replay={selectedReplay} onPlaybackPhase={handlePhase} />
+            {selectedReplay.modeledEntryAt != null && <p className="panel-sub">
+              Markers align to candles. Exact times in New York time.
+              {phase.entered && selectedReplay.signalConfirmedAt != null && ` Signal confirmed ${nyClock.format(selectedReplay.signalConfirmedAt * 1000)}.`}
+              {phase.entered && ` Modeled entry ${nyClock.format(selectedReplay.modeledEntryAt * 1000)}.`}
+              {phase.exited && selectedReplay.modeledExitAt != null && ` Modeled exit ${nyClock.format(selectedReplay.modeledExitAt * 1000)}.`}
+              {phase.entered && selectedReplay.nativeEntryAt != null && ` LEAN entry event ${nyClock.format(selectedReplay.nativeEntryAt * 1000)}.`}
+              {phase.exited && selectedReplay.nativeExitAt != null && ` LEAN exit event ${nyClock.format(selectedReplay.nativeExitAt * 1000)}.`}
+            </p>}
             <ChartCredit />
           </section>
 
@@ -1205,27 +1249,42 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
     </>}
 
     {tab === 'simulation' && <section className="panel">
-      <div className="panel-header"><h2>Trade-order Monte Carlo</h2></div>
+      <div className="panel-header"><h2>Monte Carlo</h2></div>
       <p className="panel-sub">
-        Reshuffle the same trades and compare drawdown. Ending P&amp;L stays the same.
+        {method === 'trade-order-shuffle-v1'
+          ? 'Reshuffle the same trades and compare drawdown. Ending P&L stays fixed.'
+          : 'Resample blocks of consecutive covered sessions, including no-trade days. Drawdown and ending P&L can both change.'}
         {!summary.saved && ' Preview runs in memory and saves automatically if you save this draft.'}
       </p>
-      {summary.tradeCount < 2 ? <p className="panel-sub">At least two closed trades are needed.</p> : (
-        <form className="simulation-controls" onSubmit={(event) => void simulate(event)}>
+      <form className="simulation-controls" onSubmit={(event) => void simulate(event)}>
+          <div className="field"><label htmlFor="mc-method">Method</label>
+            <select id="mc-method" value={method} disabled={busy} onChange={(event) => { setError(''); setMethod(event.target.value as SimulationMethod) }}>
+              <option value="trade-order-shuffle-v1">Trade shuffle</option>
+              <option value="session-block-bootstrap-v1">Session blocks</option>
+            </select>
+          </div>
+          {method === 'session-block-bootstrap-v1' && <div className="field">
+            <label htmlFor="mc-block">Sessions per block</label>
+            <input id="mc-block" name="blockSessions" type="number" min="1" max="30" defaultValue={simulation?.blockSessions ?? 3} required />
+          </div>}
           <div className="field"><label htmlFor="mc-trials">Trials</label><input id="mc-trials" name="trials" type="number" min="100" max="1000" defaultValue={simulation?.trials ?? 1000} required /></div>
           <div className="field"><label htmlFor="mc-seed">Seed</label><input id="mc-seed" name="seed" type="number" min="0" max="4294967295" defaultValue={simulation?.seed ?? 42} required /></div>
           <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Simulating…' : 'Run simulation'}</button>
         </form>
-      )}
       {error && <p className="form-error" role="alert">{error}</p>}
       {simulation && <div className="simulation-result" aria-live="polite">
-        <p className="panel-sub">{simulation.trials.toLocaleString()} shuffles · Seed {simulation.seed}</p>
+        <p className="panel-sub">{simulation.trials.toLocaleString()} trials · Seed {simulation.seed}{simulation.blockSessions && ` · ${simulation.blockSessions} sessions per block`}</p>
         <dl className="backtest-metrics backtest-key-metrics">
           <div><dt>Historical drawdown</dt><dd>{dollars(summary.maxDrawdownCents)}</dd></div>
-          <div><dt>Median shuffle</dt><dd>{dollars(simulation.medianDrawdownCents)}</dd></div>
+          <div><dt>Median sampled</dt><dd>{dollars(simulation.medianDrawdownCents)}</dd></div>
           <div><dt>95th percentile</dt><dd>{dollars(simulation.p95DrawdownCents)}</dd></div>
           <div><dt>Worst sampled</dt><dd>{dollars(simulation.worstSampledDrawdownCents)}</dd></div>
         </dl>
+        {simulation.medianEndingPnlCents != null && <dl className="backtest-metrics backtest-key-metrics">
+          <div><dt>Ending P&amp;L · 5th percentile</dt><dd>{moneyOrDash(simulation.p05EndingPnlCents)}</dd></div>
+          <div><dt>Median ending P&amp;L</dt><dd>{dollars(simulation.medianEndingPnlCents)}</dd></div>
+          <div><dt>Ending P&amp;L · 95th percentile</dt><dd>{moneyOrDash(simulation.p95EndingPnlCents)}</dd></div>
+        </dl>}
         <h3 className="parameter-heading">Drawdown distribution</h3>
         <ul className="drawdown-bins">
           {simulation.bins.map((bin) => <li key={bin.fromCents}>
@@ -1234,7 +1293,7 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
             <span>{bin.count}</span>
           </li>)}
         </ul>
-        <p className="panel-sub">Trade shuffling breaks historical loss clustering. The distribution describes these trades only.</p>
+        <p className="panel-sub">{simulation.method === 'trade-order-shuffle-v1' ? 'Trade shuffling breaks historical loss clustering.' : 'Blocks preserve the order of trades within each block and stop at known coverage gaps.'} Both estimates use this historical sample.</p>
       </div>}
     </section>}
 
@@ -1254,12 +1313,18 @@ function RunDetails({ run, onPlanBot }: { run: SavedBacktest; onPlanBot: () => v
         </dl> : <p className="panel-sub">No parameters recorded for this run.</p>}
       </section>
       {!!run.sessions.length && <section className="panel">
-        <div className="panel-header"><h2>Session log</h2></div>
+        <div className="panel-header"><h2>Daily replay report</h2></div>
+        <p className="panel-sub">Historical simulations. Broker fills and live feed status require an NQ shadow connection.</p>
         <div className="table-wrap"><table className="data-table">
-          <thead><tr><th scope="col">Date</th><th scope="col">Outcome</th><th scope="col">Reason</th></tr></thead>
-          <tbody>{run.sessions.map((session) => <tr key={session.date}>
-            <td>{session.date}</td><td>{session.outcome}</td><td>{session.reason}</td>
-          </tr>)}</tbody>
+          <thead><tr><th scope="col">Date</th><th scope="col">Outcome</th><th scope="col">Trades</th><th scope="col">Simulated P&amp;L</th><th scope="col">Reason</th></tr></thead>
+          <tbody>{run.sessions.map((session) => {
+            const daily = dailyTotals.get(session.date)
+            return <tr key={session.date}>
+              <td>{session.date}</td><td>{session.outcome}</td><td>{daily?.count ?? 0}</td>
+              <td>{session.outcome === 'unavailable' ? '—' : dollars(daily?.cents ?? 0)}</td>
+              <td>{session.reason}</td>
+            </tr>
+          })}</tbody>
         </table></div>
       </section>}
     </>}

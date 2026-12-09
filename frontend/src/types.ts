@@ -249,7 +249,7 @@ export type StrategyCatalogEntry = {
 export type BacktestOptions = {
   engines: { id: BacktestEngineId; name: string; available: boolean; detail: string }[]
   settings: OpeningSettings
-  datasets: { id: string; label: string; months: { month: string; coverage: 'in-range' | 'partial' | 'outside-range' }[] }[]
+  datasets: { id: string; label: string; archiveSizeBytes: number; archiveModifiedAt: string; months: { month: string; coverage: 'in-range' | 'partial' | 'outside-range' }[] }[]
   strategies: StrategyCatalogEntry[]
   blueprintPath: string
 }
@@ -279,8 +279,15 @@ export type BacktestImport = {
   tradeCsv: string
 }
 
+export type SimulationMethod = 'trade-order-shuffle-v1' | 'session-block-bootstrap-v1'
+export type SimulationRequest = { trials: number; seed: number; method: SimulationMethod; blockSessions: number }
+
 export type SimulationResult = {
-  method: 'trade-order-shuffle-v1'
+  method: SimulationMethod
+  blockSessions: number | null
+  p05EndingPnlCents: number | null
+  medianEndingPnlCents: number | null
+  p95EndingPnlCents: number | null
   trials: number
   seed: number
   medianDrawdownCents: number
@@ -295,6 +302,11 @@ export type TradeReplay = {
   side: 'long' | 'short'
   barIntervalSeconds: TriggerInterval
   signalTime: number | null
+  signalConfirmedAt?: number | null
+  modeledEntryAt?: number | null
+  modeledExitAt?: number | null
+  nativeEntryAt?: number | null
+  nativeExitAt?: number | null
   entryTime: number
   exitTime: number
   entryPrice: number

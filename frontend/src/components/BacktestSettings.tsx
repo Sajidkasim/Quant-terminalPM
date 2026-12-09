@@ -6,6 +6,7 @@ import type {
   BacktestSummary,
   DirectionFilter,
   HistoricalJob,
+  SavedBacktest,
   OpeningSettings,
   SizingMode,
   StopMode,
@@ -38,10 +39,11 @@ const optionalInt = (raw: string): number | null => {
   return trimmed ? Math.round(Number(trimmed)) : null
 }
 const ratioToPct = (ratio: number | null): string =>
-  ratio !== null ? String(Math.round(ratio * 1000) / 10) : ''
-const pctToRatio = (raw: string): number | null => {
+  ratio != null ? String(Number((ratio * 100).toPrecision(15))) : ''
+const pctToRatio = (raw: string, original?: number | null): number | null => {
   const trimmed = raw.trim()
-  return trimmed ? Math.round(Number(trimmed) * 100) / 10000 : null
+  if (original != null && trimmed === ratioToPct(original)) return original
+  return trimmed ? Number(trimmed) / 100 : null
 }
 const optionalCents = (raw: string): number | null => {
   const trimmed = raw.trim()
@@ -53,6 +55,7 @@ const sameNum = (raw: string, expected: number | null) =>
 export function BacktestSettings({
   open,
   strategy,
+  preset,
   options,
   optionsError,
   onRetryOptions,
@@ -61,6 +64,7 @@ export function BacktestSettings({
 }: {
   open: boolean
   strategy: StrategyCatalogEntry | undefined
+  preset?: NonNullable<SavedBacktest['historical']>
   options: BacktestOptions | undefined
   optionsError: string
   onRetryOptions: () => void
@@ -101,11 +105,13 @@ export function BacktestSettings({
   const [job, setJob] = useState<HistoricalJob>()
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState('')
+  const [restoreIssue, setRestoreIssue] = useState('')
   const engine = options?.engines.find((item) => item.id === engineId)
   const dataset = options?.datasets.find((item) => item.id === datasetId)
   const busy = starting || Boolean(jobId)
 
   function selectDataset(item: BacktestOptions['datasets'][number] | undefined) {
+    setRestoreIssue('')
     setDatasetId(item?.id || '')
     const selectable = item?.months.filter(({ coverage }) => coverage !== 'outside-range') ?? []
     const first = selectable.find(({ month }) => month === january) ?? selectable.at(-1)
@@ -230,7 +236,7 @@ export function BacktestSettings({
 
   useEffect(() => {
     if (!options) return
-    if (!datasetId && options.datasets.length) {
+    if (!preset && !datasetId && options.datasets.length) {
       selectDataset(options.datasets.find((item) => item.months.some(({ month, coverage }) =>
         month === january && coverage === 'in-range')) ?? options.datasets[0])
     }
@@ -239,7 +245,27 @@ export function BacktestSettings({
       hydrateOpeningSettings(strategy?.defaultSettings ?? options.settings)
       setHydratedStrategy(targetId)
     }
-  }, [options, strategy, datasetId, hydratedStrategy])
+  }, [options, strategy, datasetId, hydratedStrategy, preset])
+
+  useEffect(() => {
+    if (!preset || !options) return
+    const { request } = preset
+    hydrateOpeningSettings(request.settings)
+    setEngineId(request.engine)
+    const archive = options.datasets.find((item) => item.id === request.datasetId)
+    const eligible = new Set(archive?.months.filter(({ coverage }) => coverage !== 'outside-range').map(({ month }) => month))
+    const selectedMonths = request.months.filter((month) => eligible.has(month))
+    const missing = request.months.filter((month) => !eligible.has(month))
+    const changed = archive && (archive.archiveSizeBytes !== preset.archiveSizeBytes ||
+      archive.archiveModifiedAt !== preset.archiveModifiedAt)
+    setRestoreIssue(!archive ? 'The saved archive is unavailable. Choose a replacement archive to continue.' :
+      [changed ? 'The archive has changed since this run.' : '',
+        missing.length ? `Saved months unavailable: ${missing.join(', ')}.` : ''].filter(Boolean).join(' '))
+    setDatasetId(archive?.id ?? '')
+    setMonths(selectedMonths)
+    setActiveYear(selectedMonths[0]?.slice(0, 4) ?? '2025')
+    setAnchorMonth(null)
+  }, [preset, options])
 
   function applyPreset(preset: 'or_midpoint' | 'fixed_rr' | 'baseline') {
     setEntryStart('09:40')
@@ -329,7 +355,7 @@ export function BacktestSettings({
 
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || !engine?.available || !datasetId || !months.length || !strategy?.runnable) return
+    if (busy || restoreIssue || !engine?.available || !datasetId || !months.length || !strategy?.runnable) return
     setStarting(true)
     setError('')
     try {
@@ -352,8 +378,8 @@ export function BacktestSettings({
           minRewardRisk: Number(minRewardRisk || 0),
           minTargetCents: optionalNumber(minTargetCents),
           maxStopCents: optionalCents(maxStopUsd),
-          maxStopRangeMultiple: pctToRatio(maxStopRangePct),
-          maxMoveToRange: pctToRatio(maxMovePct),
+          maxStopRangeMultiple: pctToRatio(maxStopRangePct, preset?.request.settings.maxStopRangeMultiple),
+          maxMoveToRange: pctToRatio(maxMovePct, preset?.request.settings.maxMoveToRange),
           timedExit,
           postExitMinutes: Number(postExitMinutes || 0),
           sizingMode,
@@ -462,11 +488,17 @@ export function BacktestSettings({
             <label className="field">
               Local {strategy.symbol} archive
               <select id="runner-dataset" value={datasetId} onChange={(event) => selectDataset(options.datasets.find((item) => item.id === event.target.value))}>
+                <option value="" disabled>Select a local archive</option>
                 {options.datasets.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
               </select>
             </label>
           </div>
 
+          {restoreIssue && <p className="form-error" role="alert">{restoreIssue}{' '}
+            {dataset && <button type="button" className="btn-link" onClick={() => setRestoreIssue('')}>
+              Use current archive and available months
+            </button>}
+          </p>}
           {years.length > 0 && (
             <div className="month-picker-box">
               <div className="month-picker-bar">
@@ -745,13 +777,13 @@ export function BacktestSettings({
             </label>
             <label className="field">
               Max stop (% of 10-min range)
-              <input name="maxStopRangePct" type="number" min="5" max="500" step="1"
+              <input name="maxStopRangePct" type="number" min="0" max="500" step="any"
                 value={maxStopRangePct} onChange={(e) => setMaxStopRangePct(e.target.value)} placeholder="e.g. 75" />
               <span className="field-hint">75 = 75% of 09:30–09:40 range · 100 = full</span>
             </label>
             <label className="field">
               Skip trend days above (%)
-              <input name="maxMovePct" type="number" min="5" max="100" step="1"
+              <input name="maxMovePct" type="number" min="5" max="100" step="any"
                 value={maxMovePct} onChange={(e) => setMaxMovePct(e.target.value)} placeholder="e.g. 65" />
               <span className="field-hint">65 = skip if 10-min move &gt; 65% of range</span>
             </label>
@@ -781,7 +813,7 @@ export function BacktestSettings({
         </details>
       </fieldset>
       <div className="runner-footer">
-        <button type="submit" className="btn btn-primary" disabled={busy || !engine?.available || !months.length}>
+        <button type="submit" className="btn btn-primary" disabled={busy || !!restoreIssue || !engine?.available || !months.length}>
           {busy ? 'Running…' : months.length > 1 ? `Run backtest (${months.length} months)` : 'Run backtest'}
         </button>
         {!busy && <span className="panel-sub">Results open as an <strong>unsaved draft</strong> — click <strong>Save run</strong> to keep them.</span>}

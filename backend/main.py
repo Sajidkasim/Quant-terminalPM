@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .backtests import (
     BacktestCreate, BacktestDetail, BacktestImport, HistoricalJob, HistoricalRunRequest, RunSummary, SimulationRequest, SimulationResult,
-    parse_trade_csv, simulate_trade_order,
+    parse_trade_csv, simulate_backtest,
 )
 from .backtest_jobs import (
     BacktestJobs,
@@ -328,7 +328,7 @@ def monte_carlo(request: Request, run_id: str, settings: SimulationRequest) -> S
         store = _store(request)
         run = store.get_backtest(run_id)
         try:
-            result = simulate_trade_order([trade.netPnlCents for trade in run.trades], settings)
+            result = simulate_backtest(run, settings)
         except ValueError as exc:
             raise DomainError(422, "insufficient_trades", str(exc)) from exc
         store.save_simulation(run_id, result)

@@ -74,11 +74,16 @@ def aggregate(seconds: dict[int, Bar], interval: int) -> dict[int, Bar]:
     return candles
 
 
-def find_entry(seconds: dict[int, Bar], candles: dict[int, Bar], side: int, stop: int,
-               settings: OpeningSettings = DEFAULT_SETTINGS,
-               opening_open: Optional[int] = None,
-               or_midpoint: Optional[int] = None,
-               or_range: Optional[int] = None) -> tuple[Optional[Entry], str]:
+@dataclass(frozen=True)
+class StructureSignal:
+    offset: int
+    reference: int
+    morning_extreme: Optional[int]
+    opposite_swing: Optional[int]
+    target_swing: Optional[int]
+
+
+def structure_signals(candles: dict[int, Bar], side: int, settings: OpeningSettings) -> Iterator[StructureSignal]:
     def swing_price(bar: Bar) -> int:
         return bar.high if side > 0 else bar.low
 
@@ -89,7 +94,6 @@ def find_entry(seconds: dict[int, Bar], candles: dict[int, Bar], side: int, stop
     swings: list[int] = []
     opp_swings: list[int] = []
     morning_extreme: Optional[int] = None
-    skip = f"No {interval}-second close broke the last confirmed swing in the reversal direction."
     first_signal = opening_offset(settings.entryStart)
     last_entry = opening_offset(settings.entryEnd)
     for offset in range(0, last_entry - interval, interval):
@@ -116,16 +120,34 @@ def find_entry(seconds: dict[int, Bar], candles: dict[int, Bar], side: int, stop
         reference = swings[-1]
         if (previous.close - reference) * side > 0 or (current.close - reference) * side <= 0:
             continue
+        target_swing = min(
+            (level for level in swings if (level - current.close) * side > 0),
+            key=lambda level: (level - current.close) * side,
+            default=None,
+        )
+        yield StructureSignal(offset, reference, morning_extreme,
+                              opp_swings[-1] if opp_swings else None, target_swing)
+
+
+def find_entry(seconds: dict[int, Bar], candles: dict[int, Bar], side: int, stop: int,
+               settings: OpeningSettings = DEFAULT_SETTINGS,
+               opening_open: Optional[int] = None,
+               or_midpoint: Optional[int] = None,
+               or_range: Optional[int] = None) -> tuple[Optional[Entry], str]:
+    interval = settings.triggerSeconds
+    skip = f"No {interval}-second close broke the last confirmed swing in the reversal direction."
+    for signal in structure_signals(candles, side, settings):
+        offset = signal.offset
         fill = next((second for second in range(offset + interval, offset + 2 * interval) if second in seconds), None)
         if fill is None:
             skip = f"A reversal close broke structure, but the next {interval}-second candle had no trades for entry."
             continue
         price = seconds[fill].open
         if settings.stopMode == "morning_extreme":
-            raw_stop = morning_extreme if morning_extreme is not None else stop
+            raw_stop = signal.morning_extreme if signal.morning_extreme is not None else stop
             stop_label = "morning extreme"
         elif settings.stopMode == "structure_swing":
-            raw_stop = opp_swings[-1] if opp_swings else (morning_extreme if morning_extreme is not None else stop)
+            raw_stop = signal.opposite_swing if signal.opposite_swing is not None else (signal.morning_extreme or stop)
             stop_label = "structure swing"
         else:
             raw_stop = stop
@@ -156,11 +178,7 @@ def find_entry(seconds: dict[int, Bar], candles: dict[int, Bar], side: int, stop
                 skip = "The 09:30 open was already passed before entry."
                 continue
         else:
-            target = min(
-                (level for level in swings if (level - current.close) * side > 0),
-                key=lambda level: (level - current.close) * side,
-                default=None,
-            )
+            target = signal.target_swing
             if target is None:
                 skip = "A reversal close broke structure, but there was no confirmed swing beyond it to target."
                 continue
@@ -184,7 +202,7 @@ def find_entry(seconds: dict[int, Bar], candles: dict[int, Bar], side: int, stop
         if settings.minRewardRisk > 0 and Decimal(reward) < Decimal(risk) * Decimal(str(settings.minRewardRisk)):
             skip = f"Setup skipped: reward-to-risk was below {settings.minRewardRisk:g}R."
             continue
-        return Entry(fill, offset, price, reference, active_stop, target, side), ""
+        return Entry(fill, offset, price, signal.reference, active_stop, target, side), ""
     return None, skip
 
 
@@ -223,11 +241,47 @@ def find_exit(seconds: dict[int, Bar], entry: Entry, settings: OpeningSettings =
 def plan_session(day: date, seconds: dict[int, Bar],
                  settings: OpeningSettings) -> Union[PlannedTrade, BacktestSession]:
     minutes = aggregate(seconds, 60)
-    stop_offset = opening_offset(settings.stopReference)
     cutoff = opening_offset(settings.timedExit)
     if any(offset not in minutes for offset in range(0, cutoff, 60)) or cutoff not in seconds:
         return BacktestSession(date=day.isoformat(), outcome="unavailable",
-                                     reason=f"Missing a required minute candle or the {settings.timedExit}:00 exit bar.")
+                               reason=f"Missing a required minute candle or the {settings.timedExit}:00 exit bar.")
+    plan = plan_entry(day, seconds, minutes, settings)
+    # Locate signals using completed candles independently from the full-session decision.
+    # Re-evaluate through the opening print of each candidate entry candle, in order.
+    interval = settings.triggerSeconds
+    candles = aggregate(seconds, interval)
+    move = minutes[SIGNAL_START - 60].close - minutes[0].open
+    side = -1 if move > 0 else 1
+    observed = None
+    for signal in structure_signals(candles, side, settings):
+        next_bar = signal.offset + interval
+        through_signal = {offset: bar for offset, bar in candles.items() if offset < next_bar}
+        if signal not in structure_signals(through_signal, side, settings):
+            raise ValueError(f"Signal lookahead check failed on {day}: later candles changed the structure shift.")
+        fill = next((second for second in range(next_bar, next_bar + interval) if second in seconds), None)
+        if fill is None:
+            continue
+        opening_price = seconds[fill].open
+        prefix = {offset: bar for offset, bar in seconds.items() if offset < fill}
+        prefix[fill] = Bar(opening_price, opening_price, opening_price, opening_price)
+        candidate = plan_entry(day, prefix, aggregate(prefix, 60), settings)
+        if isinstance(candidate, PlannedTrade):
+            observed = (candidate.entry, candidate.shares)
+            break
+    full_decision = (plan.entry, plan.shares) if isinstance(plan, PlannedTrade) else None
+    if observed != full_decision:
+        raise ValueError(f"Entry lookahead check failed on {day}: chronological signal replay changed the plan.")
+    if full_decision is None:
+        entry_end = opening_offset(settings.entryEnd)
+        prefix = {offset: bar for offset, bar in seconds.items() if offset < entry_end}
+        if plan_entry(day, prefix, aggregate(prefix, 60), settings) != plan:
+            raise ValueError(f"Entry lookahead check failed on {day}: later bars changed a skipped session.")
+    return plan
+
+
+def plan_entry(day: date, seconds: dict[int, Bar], minutes: dict[int, Bar],
+               settings: OpeningSettings) -> Union[PlannedTrade, BacktestSession]:
+    stop_offset = opening_offset(settings.stopReference)
     move = minutes[SIGNAL_START - 60].close - minutes[0].open
     if not move:
         return BacktestSession(date=day.isoformat(), outcome="skipped", reason="Opening move was flat.")
@@ -301,7 +355,8 @@ def evaluate(day: date, seconds: dict[int, Bar],
 
 
 def record_trade(day: date, planned: PlannedTrade,
-                 close: Exit, settings: OpeningSettings) -> tuple[ClosedTrade, BacktestSession]:
+                 close: Exit, settings: OpeningSettings, *, native_entry_at: Optional[float] = None,
+                 native_exit_at: Optional[float] = None) -> tuple[ClosedTrade, BacktestSession]:
     entry = planned.entry
     trade_shares = planned.shares
     side = entry.side
@@ -323,6 +378,9 @@ def record_trade(day: date, planned: PlannedTrade,
         replay=TradeReplay(
             side="long" if side > 0 else "short", barIntervalSeconds=interval,
             signalTime=opened_at + entry.signal, entryTime=opened_at + entry_bucket, exitTime=opened_at + exit_bucket,
+            signalConfirmedAt=opened_at + entry.signal + interval,
+            modeledEntryAt=opened_at + entry.second, modeledExitAt=opened_at + close.second,
+            nativeEntryAt=native_entry_at, nativeExitAt=native_exit_at,
             entryPrice=entry.price / PRICE_SCALE, stopPrice=entry.stop / PRICE_SCALE,
             targetPrice=entry.target / PRICE_SCALE, exitPrice=close.price / PRICE_SCALE, exitKind=close.kind,
             shares=trade_shares,
@@ -445,7 +503,9 @@ def build_month(path: Path, month: str, settings: OpeningSettings, trades: list[
             name=f"QQQ Opening Reversal · {interval}s Structure Shift", version="qqq-opening-structure-shift-v1",
             parameters={"timezone": "America/New_York", "openingWindow": "09:30–09:40",
                         "contextSeconds": 60, "executionSeconds": 1,
-                        "swingBarsPerSide": 1, "maxTradesPerDay": 1, **settings.model_dump(exclude_none=True)},
+                        "swingBarsPerSide": 1, "maxTradesPerDay": 1,
+                        "entryLookaheadChecks": sum(session.outcome != "unavailable" for session in coverage),
+                        **settings.model_dump(exclude_none=True)},
             rules=("Compare the 09:39 one-minute close with the 09:30 open and fade that move. "
                    f"Starting with the {settings.entryStart} {interval}-second candle, look for a close through "
                    "the last confirmed swing: below the swing low for a short or above the swing high for a long. "
