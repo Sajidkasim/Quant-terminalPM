@@ -420,6 +420,128 @@ class FastApiRouteTests(unittest.TestCase):
         self.assertEqual(state["accounts"], [])
         self.assertEqual(state["bots"], [])
 
+    def test_delete_and_clear_backtests(self):
+        payload = {
+            "strategy": {"name": "QQQ Test", "version": "v1", "parameters": {}, "rules": "Test rules"},
+            "dataset": "Test dataset",
+            "periodStart": "2025-01-01",
+            "periodEnd": "2025-01-31",
+            "executionNotes": "Test notes",
+            "trades": [{"closedAt": "2025-01-02T14:45:00Z", "netPnlCents": 100}],
+        }
+        status, run1 = asyncio.run(call_asgi("POST", "/api/backtests", payload))
+        self.assertEqual(status, 201)
+        status, run2 = asyncio.run(call_asgi("POST", "/api/backtests", payload))
+        self.assertEqual(status, 201)
+
+        status, remaining = asyncio.run(call_asgi("DELETE", f"/api/backtests/{run1['summary']['id']}"))
+        self.assertEqual(status, 200)
+        self.assertEqual([r["id"] for r in remaining], [run2["summary"]["id"]])
+
+        status, cleared = asyncio.run(call_asgi("DELETE", "/api/backtests"))
+        self.assertEqual(status, 200)
+        self.assertEqual(cleared, [])
+
+        # save_simulation on a missing/deleted run returns 404
+        from backend.backtests import SimulationResult
+        with self.assertRaises(DomainError) as missing:
+            app.state.store.save_simulation(
+                run1["summary"]["id"],
+                SimulationResult(trials=100, seed=1, medianDrawdownCents=0, p95DrawdownCents=0, worstSampledDrawdownCents=0, bins=[]),
+            )
+        self.assertEqual(missing.exception.status_code, 404)
+
+    def test_draft_backtest_lifecycle_strategy_catalog_and_blueprint(self):
+        from backend.backtests import BacktestCreate, ClosedTrade, HistoricalRunRequest, HistoricalRunSnapshot
+        from backend.main import BACKTEST_JOBS
+
+        BACKTEST_JOBS.clear_drafts()
+        self.addCleanup(BACKTEST_JOBS.clear_drafts)
+
+        # Options expose isolated strategy catalog and blueprint endpoint works
+        status, opts = asyncio.run(call_asgi("GET", "/api/backtests/options"))
+        self.assertEqual(status, 200)
+        ids = {item["id"]: item for item in opts["strategies"]}
+        self.assertIn("qqq-opening-structure-shift-v1", ids)
+        self.assertTrue(ids["qqq-opening-structure-shift-v1"]["runnable"])
+        self.assertNotIn("nq-opening-reversal-v1", ids)
+
+        status, bp = asyncio.run(call_asgi("GET", "/api/backtests/blueprint"))
+        self.assertEqual(status, 200)
+        self.assertEqual(bp["path"], "docs/strategy-engine-log.md")
+        self.assertIn("Copy-Paste Prompt", bp["markdown"])
+
+        # Reject unknown strategy before launching a job
+        status, bad = asyncio.run(call_asgi("POST", "/api/backtests/jobs", {
+            "engine": "primus-python", "strategy": "unknown-strat", "datasetId": "a" * 64, "months": ["2025-01"],
+        }))
+        self.assertEqual(status, 422)
+        self.assertEqual(bad["code"], "unknown_strategy")
+
+        # Seed two draft runs sharing a batch -> SQLite remains empty until explicit Save
+        req = HistoricalRunRequest(datasetId="a" * 64, months=["2025-01", "2025-02"])
+        p1 = BacktestCreate(
+            strategy={"name": "QQQ Test", "version": "qqq-opening-structure-shift-v1", "parameters": {}, "rules": "Rules"},
+            dataset="Test archive", periodStart="2025-01-01", periodEnd="2025-01-31", executionNotes="Notes",
+            pnlBasis="net",
+            historical=HistoricalRunSnapshot(batchId="batch_demo", month="2025-01", request=req, archiveSizeBytes=10, archiveModifiedAt="1"),
+            trades=[
+                {"closedAt": "2025-01-02T14:45:00Z", "netPnlCents": 100, "grossPnlCents": 102},
+                {"closedAt": "2025-01-03T14:45:00Z", "netPnlCents": -40, "grossPnlCents": -38},
+            ],
+        )
+        p2 = p1.model_copy(update={
+            "periodStart": "2025-02-01", "periodEnd": "2025-02-28",
+            "historical": HistoricalRunSnapshot(batchId="batch_demo", month="2025-02", request=req, archiveSizeBytes=10, archiveModifiedAt="1"),
+            "trades": [ClosedTrade(closedAt="2025-02-03T14:45:00Z", netPnlCents=50, grossPnlCents=52)],
+        })
+        drafts = BACKTEST_JOBS._store_drafts([p1, p2])
+        self.assertEqual(len(drafts), 2)
+        self.assertFalse(drafts[0].summary.saved)
+
+        status, saved_before = asyncio.run(call_asgi("GET", "/api/backtests"))
+        self.assertEqual(status, 200)
+        self.assertEqual(saved_before, [])
+
+        status, draft_list = asyncio.run(call_asgi("GET", "/api/backtests/drafts"))
+        self.assertEqual(status, 200)
+        self.assertEqual(len(draft_list), 2)
+
+        # Preview Monte Carlo on draft 1 without saving
+        d1_id = drafts[0].summary.id
+        d2_id = drafts[1].summary.id
+        status, sim = asyncio.run(call_asgi("POST", f"/api/backtests/drafts/{d1_id}/monte-carlo", {"trials": 100, "seed": 7}))
+        self.assertEqual(status, 200)
+        self.assertEqual(sim["seed"], 7)
+
+        # Save draft 1 -> persists with simulation, removed from drafts
+        status, saved_one = asyncio.run(call_asgi("POST", f"/api/backtests/drafts/{d1_id}/save"))
+        self.assertEqual(status, 201)
+        self.assertTrue(saved_one["summary"]["saved"])
+        self.assertTrue(saved_one["summary"]["id"].startswith("run_"))
+        self.assertEqual(saved_one["simulation"]["seed"], 7)
+
+        status, remaining_drafts = asyncio.run(call_asgi("GET", "/api/backtests/drafts"))
+        self.assertEqual([d["id"] for d in remaining_drafts], [d2_id])
+
+        # Discard draft 2 -> never saved to SQLite
+        status, after_discard = asyncio.run(call_asgi("DELETE", f"/api/backtests/drafts/{d2_id}"))
+        self.assertEqual(status, 200)
+        self.assertEqual(after_discard, [])
+
+        status, saved_final = asyncio.run(call_asgi("GET", "/api/backtests"))
+        self.assertEqual(len(saved_final), 1)
+        self.assertEqual(saved_final[0]["id"], saved_one["summary"]["id"])
+
+        # Batch save persists remaining drafts together
+        b_drafts = BACKTEST_JOBS._store_drafts([p1, p2])
+        self.assertEqual(len(b_drafts), 2)
+        status, batch_saved = asyncio.run(call_asgi("POST", "/api/backtests/drafts/batch/batch_demo/save"))
+        self.assertEqual(status, 201)
+        self.assertEqual(len(batch_saved), 2)
+        status, empty_drafts = asyncio.run(call_asgi("GET", "/api/backtests/drafts"))
+        self.assertEqual(empty_drafts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

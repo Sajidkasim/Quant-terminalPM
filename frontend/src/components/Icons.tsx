@@ -120,3 +120,13 @@ export function IconMoon({ size = 15, className }: IconProps) {
     </svg>
   )
 }
+
+export function IconChart({ size = 15, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+      <path d="M2 13.5H14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="square" />
+      <path d="M3 10.5L6.25 7.25L9 9.5L13.25 4.25" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M10.75 4.25H13.25V6.75" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}

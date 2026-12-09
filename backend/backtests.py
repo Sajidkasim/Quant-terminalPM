@@ -11,12 +11,13 @@ from typing import Annotated, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
+from .execution_model import ExitKind
+
 MAX_TRADES = 5000
 MAX_CSV_CHARS = 1_000_000
 MAX_TRADE_CENTS = 100_000_000_000
 Parameter = Union[bool, int, float, Annotated[str, StringConstraints(max_length=500)]]
 ParameterName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
-ExitKind = Literal["timed", "stop", "gap_stop", "target"]
 
 
 class BacktestModel(BaseModel):
@@ -36,13 +37,34 @@ def minute_of_day(clock: str) -> int:
 
 Clock = Annotated[str, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 Month = Annotated[str, StringConstraints(pattern=r"^20\d{2}-(?:0[1-9]|1[0-2])$")]
+StopMode = Literal["reference_candle", "morning_extreme", "structure_swing"]
+TargetMode = Literal["nearest_swing", "or_midpoint", "fixed_rr", "opening_open"]
+DirectionFilter = Literal["both", "long_only", "short_only"]
+TriggerInterval = Literal[5, 15, 30, 60]
+SizingMode = Literal["fixed_shares", "risk_percent"]
 
 
 class OpeningSettings(BacktestModel):
     entryStart: Clock = "09:40"
     entryEnd: Clock = "09:45"
+    triggerSeconds: TriggerInterval = 5
+    direction: DirectionFilter = "both"
+    stopMode: StopMode = "reference_candle"
     stopReference: Clock = "09:35"
+    stopBufferCents: int = Field(default=0, ge=0, le=500)
+    targetMode: TargetMode = "nearest_swing"
+    targetRangePercent: float = Field(default=50.0, gt=0.0, le=200.0)
+    breakevenAtR: Optional[float] = Field(default=None, gt=0.0, le=10.0)
+    minRewardRisk: float = Field(default=0.0, ge=0.0, le=10.0)
+    minTargetCents: Optional[int] = Field(default=None, ge=1, le=10_000)
+    maxStopCents: Optional[int] = Field(default=None, ge=1, le=10_000)
+    maxStopRangeMultiple: Optional[float] = Field(default=None, gt=0.0, le=5.0)
+    maxMoveToRange: Optional[float] = Field(default=None, ge=0.05, le=1.0)
     timedExit: Clock = "09:45"
+    postExitMinutes: int = Field(default=10, ge=0, le=60)
+    sizingMode: SizingMode = "fixed_shares"
+    accountSizeUsd: int = Field(default=50_000, ge=100, le=100_000_000)
+    riskPercent: float = Field(default=1.0, gt=0.0, le=25.0)
     shares: int = Field(default=1, ge=1, le=100_000)
     feeCentsPerOrder: int = Field(default=0, ge=0, le=100_000)
     slippageCentsPerSharePerSide: int = Field(default=0, ge=0, le=10_000)
@@ -51,14 +73,18 @@ class OpeningSettings(BacktestModel):
     def valid_window(self) -> "OpeningSettings":
         if not "09:40" <= self.entryStart < self.entryEnd <= self.timedExit <= "16:00":
             raise ValueError("Set an entry window starting at or after 09:40 and ending by the cutoff (16:00 latest).")
+        if (minute_of_day(self.entryEnd) - minute_of_day(self.entryStart)) * 60 < 2 * self.triggerSeconds:
+            raise ValueError("Make the entry window at least two trigger candles wide.")
         if not "09:30" <= self.stopReference < self.entryStart:
             raise ValueError("The stop reference must be a completed candle between 09:30 and entry start.")
+        if self.targetMode == "fixed_rr" and self.minRewardRisk <= 0:
+            raise ValueError("Set a positive reward-to-risk ratio (e.g. 1.5) when using a fixed R:R target.")
         return self
 
 
 class HistoricalRunRequest(BacktestModel):
     engine: Literal["primus-python"] = "primus-python"
-    strategy: Literal["qqq-opening-structure-shift-v1"] = "qqq-opening-structure-shift-v1"
+    strategy: str = Field(default="qqq-opening-structure-shift-v1", min_length=1, max_length=80)
     datasetId: str = Field(pattern=r"^[a-f0-9]{64}$")
     months: list[Month] = Field(min_length=1, max_length=12)
     settings: OpeningSettings = Field(default_factory=OpeningSettings)
@@ -119,7 +145,7 @@ class ReplayBar(BacktestModel):
 
 class TradeReplay(BacktestModel):
     side: Literal["long", "short"]
-    barIntervalSeconds: Literal[5, 60] = 60
+    barIntervalSeconds: Literal[5, 15, 30, 60] = 60
     signalTime: Optional[int] = None
     entryTime: int
     exitTime: int
@@ -128,6 +154,7 @@ class TradeReplay(BacktestModel):
     targetPrice: Optional[float] = None
     exitPrice: float
     exitKind: ExitKind
+    shares: Optional[int] = Field(default=None, ge=1, le=10_000_000)
     bars: list[ReplayBar] = Field(min_length=1, max_length=4681)
 
     @model_validator(mode="after")
@@ -210,6 +237,94 @@ class RunSummary(BacktestModel):
     wins: Optional[int] = None
     coveredSessions: Optional[int] = None
     unavailableSessions: Optional[int] = None
+    settingsLabel: Optional[str] = None
+    saved: bool = True
+
+
+def summarize_run_settings(parameters: dict[str, object]) -> Optional[str]:
+    if not parameters:
+        return None
+    parts: list[str] = []
+    trigger = parameters.get("triggerSeconds")
+    if isinstance(trigger, int) and not isinstance(trigger, bool) and trigger != 5:
+        parts.append(f"{trigger}s trigger")
+    direction = parameters.get("direction")
+    if direction == "long_only":
+        parts.append("Long only")
+    elif direction == "short_only":
+        parts.append("Short only")
+
+    stop_mode = parameters.get("stopMode")
+    stop_ref = parameters.get("stopReference")
+    if stop_mode == "morning_extreme":
+        parts.append("Morning extreme")
+    elif stop_mode == "structure_swing":
+        parts.append("Swing stop")
+    elif isinstance(stop_ref, str) and stop_ref:
+        parts.append(f"{stop_ref} stop")
+
+    stop_buf = parameters.get("stopBufferCents")
+    if isinstance(stop_buf, int) and not isinstance(stop_buf, bool) and stop_buf > 0:
+        parts.append(f"+{stop_buf}¢ buf")
+
+    target_mode = parameters.get("targetMode")
+    min_rr = parameters.get("minRewardRisk")
+    rng_pct = parameters.get("targetRangePercent")
+    if target_mode == "or_midpoint":
+        pct_val = rng_pct if isinstance(rng_pct, (int, float)) and not isinstance(rng_pct, bool) else 50
+        parts.append(f"{pct_val:g}% OR target")
+    elif target_mode == "fixed_rr" and isinstance(min_rr, (int, float)) and not isinstance(min_rr, bool):
+        parts.append(f"{min_rr:g}R target")
+    elif target_mode == "opening_open":
+        parts.append("09:30 open target")
+    elif target_mode == "nearest_swing" or ("triggerSeconds" in parameters and target_mode is None):
+        parts.append("Nearest swing")
+    if target_mode != "fixed_rr" and isinstance(min_rr, (int, float)) and not isinstance(min_rr, bool) and min_rr > 0:
+        parts.append(f"≥{min_rr:g}R")
+    be_r = parameters.get("breakevenAtR")
+    if isinstance(be_r, (int, float)) and not isinstance(be_r, bool) and be_r > 0:
+        parts.append(f"BE@{be_r:g}R")
+
+    min_tgt = parameters.get("minTargetCents")
+    if isinstance(min_tgt, int) and not isinstance(min_tgt, bool) and min_tgt > 0:
+        parts.append(f"tgt≥{min_tgt}¢")
+    cap_or = parameters.get("maxStopRangeMultiple")
+    if isinstance(cap_or, (int, float)) and not isinstance(cap_or, bool) and cap_or > 0:
+        pct = round(cap_or * 1000) / 10
+        parts.append(f"stop≤{pct:g}% OR")
+    cap = parameters.get("maxStopCents")
+    if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+        parts.append(f"cap ${cap / 100:.2f}")
+    mv_rng = parameters.get("maxMoveToRange")
+    if isinstance(mv_rng, (int, float)) and not isinstance(mv_rng, bool):
+        pct = round(mv_rng * 1000) / 10
+        parts.append(f"trend≤{pct:g}%")
+
+    timed = parameters.get("timedExit")
+    if isinstance(timed, str) and timed and timed != "09:45":
+        parts.append(f"exit {timed}")
+    slip = parameters.get("slippageCentsPerSharePerSide")
+    if isinstance(slip, int) and not isinstance(slip, bool):
+        parts.append(f"{slip}¢ slip")
+    sizing_mode = parameters.get("sizingMode")
+    acct = parameters.get("accountSizeUsd")
+    risk_pct = parameters.get("riskPercent")
+    if (
+        sizing_mode == "risk_percent"
+        and isinstance(acct, (int, float))
+        and not isinstance(acct, bool)
+        and isinstance(risk_pct, (int, float))
+        and not isinstance(risk_pct, bool)
+    ):
+        risk_usd = acct * risk_pct / 100.0
+        acct_str = f"${acct / 1000:g}k" if acct >= 1000 and acct % 1000 == 0 else f"${acct:,.0f}"
+        parts.append(f"${risk_usd:,.0f} risk ({risk_pct:g}% of {acct_str})")
+    else:
+        shares = parameters.get("shares")
+        if isinstance(shares, int) and not isinstance(shares, bool) and shares > 1:
+            parts.append(f"{shares} sh")
+
+    return " · ".join(parts) if parts else None
 
 
 class HistoricalJob(BacktestModel):
@@ -297,6 +412,40 @@ class BacktestDetail(BacktestCreate):
     summary: RunSummary
     metrics: BacktestMetrics
     simulation: Optional[SimulationResult] = None
+
+
+def build_backtest_detail(
+    payload: BacktestCreate,
+    run_id: str,
+    created_at: str,
+    saved: bool = True,
+) -> tuple[BacktestCreate, BacktestDetail]:
+    """Normalize trade ordering and compute RunSummary + BacktestMetrics for a saved or draft run."""
+    trades = sorted(payload.trades, key=lambda trade: trade.closedAt)
+    run = payload.model_copy(update={"trades": trades})
+    metrics = performance(run)
+    amounts = [trade.netPnlCents for trade in trades]
+    gross = sum(trade.grossPnlCents for trade in trades if trade.grossPnlCents is not None)
+    summary = RunSummary(
+        id=run_id,
+        createdAt=created_at,
+        strategyName=run.strategy.name,
+        strategyVersion=run.strategy.version,
+        periodStart=run.periodStart,
+        periodEnd=run.periodEnd,
+        tradeCount=len(trades),
+        netPnlCents=sum(amounts),
+        maxDrawdownCents=max_drawdown(amounts),
+        batchId=run.historical.batchId if run.historical else None,
+        grossPnlCents=gross if run.historical else None,
+        wins=metrics.wins,
+        coveredSessions=metrics.coveredSessions if run.sessions else None,
+        unavailableSessions=metrics.unavailableSessions if run.sessions else None,
+        settingsLabel=summarize_run_settings(run.strategy.parameters),
+        saved=saved,
+    )
+    detail = BacktestDetail(**run.model_dump(), summary=summary, metrics=metrics)
+    return run, detail
 
 
 def parse_trade_csv(text: str) -> list[ClosedTrade]:

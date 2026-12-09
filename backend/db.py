@@ -8,7 +8,9 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from typing import Iterator, Optional
 
-from .backtests import BacktestCreate, BacktestDetail, RunSummary, SimulationResult, max_drawdown, performance
+from .backtests import (
+    BacktestCreate, BacktestDetail, RunSummary, SimulationResult, build_backtest_detail, performance, summarize_run_settings,
+)
 from .datasets import DatasetPathError, Scan, scan_data_path
 from .models import (
     Account,
@@ -849,23 +851,11 @@ class DeskStore:
     def save_backtests(self, payloads: list[BacktestCreate]) -> list[BacktestDetail]:
         prepared = []
         details = []
+        now = utc_now()
         for payload in payloads:
-            trades = sorted(payload.trades, key=lambda trade: trade.closedAt)
-            run = payload.model_copy(update={"trades": trades})
-            metrics = performance(run)
-            amounts = [trade.netPnlCents for trade in trades]
-            gross = sum(trade.grossPnlCents for trade in trades if trade.grossPnlCents is not None)
-            summary = RunSummary(
-                id=make_id("run"), createdAt=utc_now(), strategyName=run.strategy.name,
-                strategyVersion=run.strategy.version, periodStart=run.periodStart, periodEnd=run.periodEnd,
-                tradeCount=len(trades), netPnlCents=sum(amounts), maxDrawdownCents=max_drawdown(amounts),
-                batchId=run.historical.batchId if run.historical else None,
-                grossPnlCents=gross if run.historical else None, wins=metrics.wins,
-                coveredSessions=metrics.coveredSessions if run.sessions else None,
-                unavailableSessions=metrics.unavailableSessions if run.sessions else None,
-            )
-            prepared.append((summary, run.model_dump_json()))
-            details.append(BacktestDetail(**run.model_dump(), summary=summary, metrics=metrics))
+            run, detail = build_backtest_detail(payload, make_id("run"), now, saved=True)
+            prepared.append((detail.summary, run.model_dump_json()))
+            details.append(detail)
         with self._conn() as conn:
             for summary, run_json in prepared:
                 conn.execute(
@@ -877,10 +867,24 @@ class DeskStore:
                           entity_id=summary.id)
         return details
 
+    @staticmethod
+    def _hydrate_summary(summary_json: str, run_json: str) -> RunSummary:
+        summary = RunSummary.model_validate_json(summary_json)
+        if summary.settingsLabel is not None:
+            return summary
+        try:
+            params = json.loads(run_json).get("strategy", {}).get("parameters", {})
+        except (ValueError, AttributeError):
+            params = {}
+        label = summarize_run_settings(params) if isinstance(params, dict) else None
+        return summary.model_copy(update={"settingsLabel": label}) if label else summary
+
     def list_backtests(self) -> list[RunSummary]:
         with self._conn(write=False) as conn:
-            rows = conn.execute("SELECT summary_json FROM backtest_runs ORDER BY created_at DESC, rowid DESC").fetchall()
-        return [RunSummary.model_validate_json(row["summary_json"]) for row in rows]
+            rows = conn.execute(
+                "SELECT summary_json, run_json FROM backtest_runs ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
+        return [self._hydrate_summary(row["summary_json"], row["run_json"]) for row in rows]
 
     def get_backtest(self, run_id: str) -> BacktestDetail:
         with self._conn(write=False) as conn:
@@ -891,11 +895,42 @@ class DeskStore:
         return BacktestDetail(
             **run.model_dump(),
             metrics=performance(run),
-            summary=RunSummary.model_validate_json(row["summary_json"]),
+            summary=self._hydrate_summary(row["summary_json"], row["run_json"]),
             simulation=SimulationResult.model_validate_json(row["simulation_json"]) if row["simulation_json"] else None,
         )
 
     def save_simulation(self, run_id: str, result: SimulationResult) -> None:
         with self._conn() as conn:
-            conn.execute("UPDATE backtest_runs SET simulation_json = ? WHERE id = ?",
-                         (result.model_dump_json(), run_id))
+            cur = conn.execute("UPDATE backtest_runs SET simulation_json = ? WHERE id = ?",
+                               (result.model_dump_json(), run_id))
+            if not cur.rowcount:
+                raise DomainError(404, "backtest_not_found", "This backtest was deleted during simulation.")
+
+    def delete_backtest(self, run_id: str) -> list[RunSummary]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT summary_json FROM backtest_runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None:
+                raise DomainError(404, "backtest_not_found", "This backtest could not be found.")
+            summary = RunSummary.model_validate_json(row["summary_json"])
+            conn.execute("DELETE FROM backtest_runs WHERE id = ?", (run_id,))
+            self._log(
+                conn,
+                "WARN",
+                "STRATEGY",
+                f"Backtest deleted: {summary.strategyName}",
+                f"Removed saved run ({summary.periodStart} to {summary.periodEnd}).",
+                entity_id=run_id,
+            )
+        return self.list_backtests()
+
+    def clear_backtests(self) -> list[RunSummary]:
+        with self._conn() as conn:
+            deleted = conn.execute("DELETE FROM backtest_runs").rowcount
+            self._log(
+                conn,
+                "WARN",
+                "STRATEGY",
+                "Cleared saved backtests",
+                f"Removed {deleted} saved backtest run(s).",
+            )
+        return []

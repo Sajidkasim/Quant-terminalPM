@@ -45,9 +45,10 @@ Open **Backtests → Backtest Settings** to run the QQQ Opening Reversal locally
 
 The month picker estimates coverage from the archive header. The replay reports missing required market windows or cutoffs as unavailable and records covered sessions with no trade as skipped. Open a row in **Monthly comparison**, then use **Trades & replay** or **Rules & data** to inspect that month. Fees are charged per order and slippage per share per side. Both are deducted from gross P&L without changing the signal or displayed fill prices.
 
-- `GET /api/backtests/options` returns available archives, nominal month coverage, and strategy defaults.
-- `POST /api/backtests/jobs` takes `datasetId`, `months` (such as `["2025-01", "2025-02"]`), `engine` (`primus-python`), `strategy` (`qqq-opening-structure-shift-v1`), and optional `settings`. It returns a job with status `queued`. See `/docs` for the settings schema and units.
-- `GET /api/backtests/jobs/{id}` returns job progress, a failure message, or the saved monthly summaries. The local server runs one job at a time. Completed results persist in SQLite and share a batch ID. Job status stays in memory, so a server restart can interrupt an unfinished run.
+- `GET /api/backtests/options` returns available archives, nominal month coverage, registered strategies, and strategy defaults.
+- `GET /api/backtests/blueprint` returns the strategy architecture log and copy-paste spec from [docs/strategy-engine-log.md](docs/strategy-engine-log.md). Read that file before adding any new strategy so each strategy stays in its own isolated module and reuses `backend/execution_model.py`.
+- `POST /api/backtests/jobs` takes `datasetId`, `months` (such as `["2025-01", "2025-02"]`), `engine` (`primus-python`), `strategy` (e.g. `qqq-opening-structure-shift-v1`), and optional `settings`. It returns a job with status `queued`. See `/docs` for the settings schema and units.
+- `GET /api/backtests/jobs/{id}` returns job progress, a failure message, or completed **unsaved draft** summaries. Runs are held in memory under `/api/backtests/drafts` until you explicitly click **Save run** (`POST /api/backtests/drafts/{id}/save`) or **Save all** (`POST /api/backtests/drafts/batch/{batchId}/save`). The local server runs one job at a time. Job status and unsaved drafts stay in memory, so a server restart clears unsaved runs.
 
 ### Import or rerun the original baseline
 

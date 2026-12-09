@@ -12,7 +12,14 @@ from .backtests import (
     BacktestCreate, BacktestDetail, BacktestImport, HistoricalJob, HistoricalRunRequest, RunSummary, SimulationRequest, SimulationResult,
     parse_trade_csv, simulate_trade_order,
 )
-from .backtest_jobs import BacktestJobs, BacktestOptions, local_archives, pick_archive
+from .backtest_jobs import (
+    BacktestJobs,
+    BacktestOptions,
+    build_options,
+    pick_archive,
+    read_blueprint_markdown,
+    require_runnable_strategy,
+)
 from .db import DeskStore, DomainError
 from .datasets import discover_downloads
 from .models import (
@@ -235,15 +242,21 @@ def import_backtest(request: Request, payload: BacktestImport) -> BacktestDetail
 
 @app.get("/api/backtests/options", response_model=BacktestOptions)
 def backtest_options(request: Request) -> BacktestOptions:
-    return BacktestOptions(datasets=[archive.option for archive in local_archives(_store(request)).values()])
+    return build_options(_store(request))
+
+
+@app.get("/api/backtests/blueprint")
+def backtest_blueprint() -> dict[str, str]:
+    return {"path": "docs/strategy-engine-log.md", "markdown": read_blueprint_markdown()}
 
 
 @app.post("/api/backtests/jobs", response_model=HistoricalJob, status_code=202)
 def launch_backtest(request: Request, payload: HistoricalRunRequest, background: BackgroundTasks) -> HistoricalJob:
     store = _store(request)
+    require_runnable_strategy(payload.strategy)
     archive = pick_archive(store, payload)
     job = BACKTEST_JOBS.enqueue()
-    background.add_task(BACKTEST_JOBS.execute, store, archive, payload, job.id)
+    background.add_task(BACKTEST_JOBS.execute, archive, payload, job.id)
     return job
 
 
@@ -252,9 +265,59 @@ def backtest_job(job_id: str) -> HistoricalJob:
     return BACKTEST_JOBS.get(job_id)
 
 
+@app.get("/api/backtests/drafts", response_model=list[RunSummary])
+def list_backtest_drafts() -> list[RunSummary]:
+    return BACKTEST_JOBS.list_drafts()
+
+
+@app.delete("/api/backtests/drafts", response_model=list[RunSummary])
+def clear_backtest_drafts() -> list[RunSummary]:
+    return BACKTEST_JOBS.clear_drafts()
+
+
+@app.post("/api/backtests/drafts/batch/{batch_id}/save", response_model=list[BacktestDetail], status_code=201)
+def save_backtest_draft_batch(request: Request, batch_id: str) -> list[BacktestDetail]:
+    return BACKTEST_JOBS.save_batch(_store(request), batch_id)
+
+
+@app.get("/api/backtests/drafts/{draft_id}", response_model=BacktestDetail)
+def read_backtest_draft(draft_id: str) -> BacktestDetail:
+    return BACKTEST_JOBS.get_draft(draft_id)
+
+
+@app.post("/api/backtests/drafts/{draft_id}/save", response_model=BacktestDetail, status_code=201)
+def save_backtest_draft(request: Request, draft_id: str) -> BacktestDetail:
+    return BACKTEST_JOBS.save_draft(_store(request), draft_id)
+
+
+@app.delete("/api/backtests/drafts/{draft_id}", response_model=list[RunSummary])
+def discard_backtest_draft(draft_id: str) -> list[RunSummary]:
+    return BACKTEST_JOBS.discard_draft(draft_id)
+
+
+@app.post("/api/backtests/drafts/{draft_id}/monte-carlo", response_model=SimulationResult)
+def monte_carlo_draft(draft_id: str, settings: SimulationRequest) -> SimulationResult:
+    if not SIMULATION_SLOT.acquire(blocking=False):
+        raise DomainError(503, "simulation_busy", "Another simulation is running. Try again shortly.")
+    try:
+        return BACKTEST_JOBS.simulate_draft(draft_id, settings)
+    finally:
+        SIMULATION_SLOT.release()
+
+
 @app.get("/api/backtests/{run_id}", response_model=BacktestDetail)
 def read_backtest(request: Request, run_id: str) -> BacktestDetail:
     return _store(request).get_backtest(run_id)
+
+
+@app.delete("/api/backtests/{run_id}", response_model=list[RunSummary])
+def delete_backtest(request: Request, run_id: str) -> list[RunSummary]:
+    return _store(request).delete_backtest(run_id)
+
+
+@app.delete("/api/backtests", response_model=list[RunSummary])
+def clear_backtests(request: Request) -> list[RunSummary]:
+    return _store(request).clear_backtests()
 
 
 @app.post("/api/backtests/{run_id}/monte-carlo", response_model=SimulationResult)

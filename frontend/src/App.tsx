@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import { Backtests } from './components/Backtests'
 import {
+  IconChart,
   IconCpu,
   IconDatabase,
   IconGrid,
@@ -86,14 +87,15 @@ export default function App() {
   const [section, setSection] = useState<NavSection>('overview')
   const [backtestTarget, setBacktestTarget] = useState<{ runId?: string; strategy?: Strategy }>({})
   const [referenceRun, setReferenceRun] = useState<BacktestSummary | null>(null)
-  const [runCount, setRunCount] = useState<number>()
+  const [savedBacktests, setSavedBacktests] = useState<BacktestSummary[]>()
+  const runCount = savedBacktests?.length
   useEffect(() => {
     if (section !== 'overview') return
     const controller = new AbortController()
     void api.listBacktests(controller.signal).then((runs) => {
-      if (!controller.signal.aborted) setRunCount(runs.length)
+      if (!controller.signal.aborted) setSavedBacktests(runs)
     }).catch(() => {
-      if (!controller.signal.aborted) setRunCount(undefined)
+      if (!controller.signal.aborted) setSavedBacktests(undefined)
     })
     return () => controller.abort()
   }, [section])
@@ -221,10 +223,12 @@ export default function App() {
   }
 
   function promptDisconnectAccount(acc: Account) {
-    const linked = botsByAccount.get(acc.id)?.length ?? 0
-    const extra =
-      linked > 0
-        ? ` This will also halt and remove ${linked} bot${linked === 1 ? '' : 's'} assigned to this account.`
+    const bots = botsByAccount.get(acc.id) ?? []
+    const active = bots.filter((b) => b.status === 'armed' || b.status === 'paused').length
+    const extra = active > 0
+      ? ` ${active} bot${active === 1 ? ' is' : 's are'} currently active or paused — lock the account or stop them first.`
+      : bots.length > 0
+        ? ` This will also remove ${bots.length} stopped bot${bots.length === 1 ? '' : 's'} assigned to this account.`
         : ''
     openModal({
       kind: 'confirm',
@@ -237,10 +241,12 @@ export default function App() {
   }
 
   function promptDisconnectStrategy(strat: Strategy) {
-    const linked = botsByStrategy.get(strat.id)?.length ?? 0
-    const extra =
-      linked > 0
-        ? ` ${linked} bot${linked === 1 ? '' : 's'} using this strategy will also be removed.`
+    const bots = botsByStrategy.get(strat.id) ?? []
+    const active = bots.filter((b) => b.status === 'armed' || b.status === 'paused').length
+    const extra = active > 0
+      ? ` ${active} bot${active === 1 ? ' is' : 's are'} currently active or paused — stop them first before removing this strategy.`
+      : bots.length > 0
+        ? ` ${bots.length} stopped bot${bots.length === 1 ? '' : 's'} using this strategy will also be removed.`
         : ''
     openModal({
       kind: 'confirm',
@@ -309,14 +315,16 @@ export default function App() {
     return desk.events.filter((ev) => ev.category === auditFilter)
   }, [desk, auditFilter])
 
-  const navItems: Array<{ id: NavSection; label: string; icon: ReactNode }> = [
+  const researchNav: Array<{ id: NavSection; label: string; icon: ReactNode }> = [
     { id: 'overview', label: 'Overview', icon: <IconGrid /> },
-    { id: 'data', label: 'Market Data', icon: <IconDatabase /> },
+    { id: 'backtests', label: 'Backtests', icon: <IconChart /> },
     { id: 'strategies', label: 'Strategies', icon: <IconLayers /> },
-    { id: 'backtests', label: 'Backtests', icon: <IconTerminal /> },
+    { id: 'data', label: 'Market Data', icon: <IconDatabase /> },
+  ]
+  const deskNav: Array<{ id: NavSection; label: string; icon: ReactNode }> = [
     { id: 'accounts', label: 'Accounts', icon: <IconVault /> },
     { id: 'bots', label: 'Bots', icon: <IconCpu /> },
-    { id: 'audit', label: 'Activity', icon: <IconGrid /> },
+    { id: 'audit', label: 'Activity', icon: <IconTerminal /> },
   ]
   const usableData = Boolean(desk?.dataSources.some((source) =>
     source.schemaType !== 'definition' && ['header_verified', 'discovered'].includes(source.status)
@@ -402,7 +410,21 @@ export default function App() {
         {/* Left Navigation Rail */}
         <aside className="nav-rail">
           <nav className="nav-list" aria-label="Desk navigation">
-            {navItems.map((item) => (
+            <div className="nav-group-label">Research</div>
+            {researchNav.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item${section === item.id ? ' nav-item-active' : ''}`}
+                aria-current={section === item.id ? 'page' : undefined}
+                onClick={() => goToSection(item.id)}
+              >
+                <span className="nav-icon">{item.icon}</span>
+                <span className="nav-label">{item.label}</span>
+              </button>
+            ))}
+            <div className="nav-group-label">Desk</div>
+            {deskNav.map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -458,13 +480,40 @@ export default function App() {
 
               {section === 'overview' && (
                 <div className="view-stack">
-                  <div className="view-header"><h1>Overview</h1></div>
-                  <nav className="workflow-strip" aria-label="Research to bot setup">
-                    <button type="button" onClick={() => goToSection('data')}><strong>Market Data</strong><span>Link historical prices</span></button>
-                    <button type="button" onClick={() => goToSection('strategies')}><strong>Strategies</strong><span>Define the trading rules</span></button>
-                    <button type="button" onClick={() => openBacktests()}><strong>Backtests</strong><span>Review trades and risk</span></button>
-                    <button type="button" onClick={() => goToSection(desk.accounts.length ? 'bots' : 'accounts')}><strong>Bot Setup</strong><span>Choose an account</span></button>
-                  </nav>
+                  <div className="view-header">
+                    <div>
+                      <h1>Overview</h1>
+                      <p className="view-sub">Research backtests, strategy profiles, and account guardrails in one place.</p>
+                    </div>
+                    <div className="header-actions">
+                      <button type="button" className="btn btn-primary" onClick={() => openBacktests()}>
+                        <IconChart size={14} />
+                        <span>Open Backtests</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="kpi-strip overview-kpis">
+                    <button type="button" className="kpi-card kpi-card-btn" onClick={() => openBacktests()}>
+                      <span className="kpi-label">SAVED BACKTESTS</span>
+                      <span className="kpi-value mono">{runCount ?? '—'}</span>
+                      <span className="kpi-meta">Inspect runs &amp; 5s replay</span>
+                    </button>
+                    <button type="button" className="kpi-card kpi-card-btn" onClick={() => goToSection('data')}>
+                      <span className="kpi-label">DATA ARCHIVES</span>
+                      <span className="kpi-value mono">{desk.summary.connectedDataSources}</span>
+                      <span className="kpi-meta">{desk.summary.totalDataFiles} files linked</span>
+                    </button>
+                    <button type="button" className="kpi-card kpi-card-btn" onClick={() => goToSection('accounts')}>
+                      <span className="kpi-label">ACCOUNTS</span>
+                      <span className="kpi-value mono">{desk.summary.totalAccounts}</span>
+                      <span className="kpi-meta">{desk.summary.propAccounts} prop · {desk.summary.personalAccounts} personal</span>
+                    </button>
+                    <button type="button" className="kpi-card kpi-card-btn" onClick={() => goToSection('bots')}>
+                      <span className="kpi-label">BOTS</span>
+                      <span className="kpi-value mono">{desk.summary.totalBots}</span>
+                      <span className="kpi-meta">{desk.summary.armedBots} active · {desk.summary.latchedKillSwitches ? `${desk.summary.latchedKillSwitches} locked` : 'safety clear'}</span>
+                    </button>
+                  </div>
                   {nextStep && (
                     <section className="panel next-step" aria-label="Next step">
                       <div>
@@ -475,23 +524,134 @@ export default function App() {
                         onClick={nextStep.action}>{nextStep.label}</button>
                     </section>
                   )}
+                  <div className="overview-bento-top">
+                    {(() => {
+                      const runs = savedBacktests ?? []
+                      const totalTrades = runs.reduce((acc, r) => acc + r.tradeCount, 0)
+                      const knownWins = runs.reduce((acc, r) => acc + (r.wins ?? 0), 0)
+                      const knownTrades = runs.reduce((acc, r) => acc + (r.wins !== null ? r.tradeCount : 0), 0)
+                      const knownLosses = Math.max(0, knownTrades - knownWins)
+                      const winPct = knownTrades > 0 ? (knownWins / knownTrades) * 100 : 0
+                      const totalNet = runs.reduce((acc, r) => acc + r.netPnlCents, 0)
+                      const radius = 40
+                      const circumference = 2 * Math.PI * radius
+                      const winArc = knownTrades > 0 ? (knownWins / knownTrades) * circumference : 0
+                      const lossArc = knownTrades > 0 ? (knownLosses / knownTrades) * circumference : 0
+                      const recentBars = runs.slice(0, 6).reverse()
+                      const maxAbs = Math.max(1, ...recentBars.map((r) => Math.abs(r.netPnlCents)))
+                      return <>
+                        <section className="panel bento-card">
+                          <div className="panel-header">
+                            <h2>Win / Loss ratio</h2>
+                            <span className="panel-sub mono">{runs.length} saved</span>
+                          </div>
+                          <div className="donut-wrap">
+                            <svg className="donut-svg" viewBox="0 0 100 100" role="img"
+                              aria-label={knownTrades ? `Overall saved win rate ${winPct.toFixed(1)} percent` : 'No saved trades yet'}>
+                              <circle cx="50" cy="50" r={radius} className="donut-track" />
+                              {knownLosses > 0 && (
+                                <circle cx="50" cy="50" r={radius} className="donut-loss"
+                                  strokeDasharray={`${lossArc} ${circumference}`}
+                                  strokeDashoffset={-winArc} />
+                              )}
+                              {knownWins > 0 && (
+                                <circle cx="50" cy="50" r={radius} className="donut-win"
+                                  strokeDasharray={`${winArc} ${circumference}`} />
+                              )}
+                              <text x="50" y="48" textAnchor="middle" className="donut-main">
+                                {knownTrades ? `${winPct.toFixed(0)}%` : '—'}
+                              </text>
+                              <text x="50" y="61" textAnchor="middle" className="donut-sub">
+                                {knownTrades ? 'WIN RATE' : 'NO TRADES'}
+                              </text>
+                            </svg>
+                            <dl className="donut-legend">
+                              <div><dt><span className="legend-dot legend-win" />Wins</dt><dd className="mono">{knownWins}</dd></div>
+                              <div><dt><span className="legend-dot legend-loss" />Non-wins</dt><dd className="mono">{knownLosses}</dd></div>
+                              <div><dt>Closed trades</dt><dd className="mono">{totalTrades}</dd></div>
+                              <div><dt>Combined net</dt><dd className={`mono ${totalNet > 0 ? 'tone-green' : totalNet < 0 ? 'tone-red' : ''}`}>{formatUsd(totalNet / 100)}</dd></div>
+                            </dl>
+                          </div>
+                        </section>
+
+                        <section className="panel bento-card">
+                          <div className="panel-header">
+                            <h2>Saved runs P&amp;L</h2>
+                            <button type="button" className="btn-link panel-sub" onClick={() => openBacktests()}>All runs</button>
+                          </div>
+                          {recentBars.length === 0 ? (
+                            <p className="empty-row">Save a backtest run to compare monthly net P&amp;L here.</p>
+                          ) : (
+                            <div className="pnl-bars-wrap">
+                              {recentBars.map((item) => {
+                                const heightPct = Math.max(12, Math.round((Math.abs(item.netPnlCents) / maxAbs) * 100))
+                                const pos = item.netPnlCents >= 0
+                                return (
+                                  <button
+                                    key={item.id}
+                                    type="button"
+                                    className="pnl-bar-col"
+                                    title={`${item.strategyName} · ${item.periodStart} · ${formatUsd(item.netPnlCents / 100)}`}
+                                    onClick={() => openBacktests({ runId: item.id })}
+                                  >
+                                    <span className={`pnl-bar-val mono ${pos ? 'tone-green' : 'tone-red'}`}>
+                                      {formatUsd(item.netPnlCents / 100)}
+                                    </span>
+                                    <div className="pnl-bar-track">
+                                      <span className={`pnl-bar-fill ${pos ? 'pnl-bar-pos' : 'pnl-bar-neg'}`} style={{ height: `${heightPct}%` }} />
+                                    </div>
+                                    <span className="pnl-bar-label mono">{item.periodStart.slice(2, 7)}</span>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          )}
+                        </section>
+
+                        <section className="panel bento-card">
+                          <div className="panel-header">
+                            <h2>Bots</h2>
+                            <button type="button" className="btn btn-ghost btn-xs"
+                              onClick={() => goToSection('bots')}>View all</button>
+                          </div>
+                          {desk.bots.length === 0 ? (
+                            <p className="empty-row">No bots configured yet. Validate a strategy in Backtests first.</p>
+                          ) : (
+                            <ul className="overview-list compact-list">
+                              {desk.bots.slice(0, 4).map((bot) => (
+                                <li className="compact-item" key={bot.id}>
+                                  <div>
+                                    <strong>{bot.name}</strong>
+                                    <div className="cell-sub">{strategyById.get(bot.strategyId)?.name ?? 'Strategy'} · {accountById.get(bot.accountId)?.name ?? 'Account'}</div>
+                                  </div>
+                                  <span className={`tag tag-bot-${bot.status}`}>{BOT_STATUS_LABELS[bot.status]}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </section>
+                      </>
+                    })()}
+                  </div>
+
                   <div className="split-grid overview-panels">
                     <section className="panel">
                       <div className="panel-header">
-                        <h2>Bots</h2>
+                        <h2>Recent saved runs</h2>
                         <button type="button" className="btn btn-ghost btn-sm"
-                          onClick={() => goToSection('bots')}>View bots</button>
+                          onClick={() => openBacktests()}>Open Backtests</button>
                       </div>
-                      <p className="panel-sub">Local configurations. Broker execution is unavailable.</p>
-                      {desk.bots.length === 0 ? <p className="empty-row">No bots added yet.</p> : (
+                      {!savedBacktests?.length ? <p className="empty-row">No saved backtest runs yet.</p> : (
                         <ul className="overview-list compact-list">
-                          {desk.bots.slice(0, 5).map((bot) => (
-                            <li className="compact-item" key={bot.id}>
-                              <div>
-                                <strong>{bot.name}</strong>
-                                <div className="cell-sub">{strategyById.get(bot.strategyId)?.name ?? 'Strategy unavailable'} · {accountById.get(bot.accountId)?.name ?? 'Account unavailable'}</div>
+                          {savedBacktests.slice(0, 5).map((item) => (
+                            <li className="compact-item compact-item-link" key={item.id} onClick={() => openBacktests({ runId: item.id })}>
+                              <div className="min-w-0">
+                                <strong>{item.periodStart.slice(0, 7)} · {item.strategyName}</strong>
+                                <div className="cell-sub">{item.settingsLabel ?? item.strategyVersion} · {item.tradeCount} tr</div>
                               </div>
-                              <span className={`tag tag-bot-${bot.status}`}>{BOT_STATUS_LABELS[bot.status]}</span>
+                              <span className={`mono nowrap ${item.netPnlCents > 0 ? 'tone-green' : item.netPnlCents < 0 ? 'tone-red' : ''}`}>
+                                {formatUsd(item.netPnlCents / 100)}
+                              </span>
                             </li>
                           ))}
                         </ul>
@@ -592,13 +752,12 @@ export default function App() {
                                       acc.killSwitch === 'latched' ? 'tag-danger' : 'tag-ok'
                                     }`}
                                   >
-                                    KS: {acc.killSwitch.toUpperCase()}
+                                    {acc.killSwitch === 'latched' ? 'Locked' : 'Safety Clear'}
                                   </span>
                                 </div>
                                 <h3 className="entity-title">{acc.name}</h3>
                                 <div className="entity-id mono">
-                                  {acc.id} · Adapter: {BROKER_LABELS[acc.brokerAdapter]} (
-                                  {acc.connectionStatus.toUpperCase()})
+                                  Broker: {BROKER_LABELS[acc.brokerAdapter]} · {acc.connectionStatus === 'connected' ? 'Connected' : 'Not connected'}
                                 </div>
                               </div>
                               <button
@@ -647,7 +806,7 @@ export default function App() {
 
                             <div className="entity-card-footer">
                               <span className="mono muted">
-                                LIVE BALANCE: {acc.currentBalance !== null ? formatUsd(acc.currentBalance) : 'AWAITING BROKER FEED'}
+                                LIVE BALANCE: {acc.currentBalance !== null ? formatUsd(acc.currentBalance) : 'Not connected'}
                               </span>
                               <div className="row-actions">
                                 <button type="button" className="btn btn-sm btn-ghost" disabled={busy}
@@ -660,7 +819,7 @@ export default function App() {
                                     onClick={() => runAction(() => api.latchKillSwitch(acc.id))}
                                   >
                                     <IconShieldAlert size={13} />
-                                    <span>Latch Kill Switch</span>
+                                    <span>Lock Account</span>
                                   </button>
                                 ) : (
                                   <button
@@ -669,7 +828,7 @@ export default function App() {
                                     disabled={busy}
                                     onClick={() => runAction(() => api.resetKillSwitch(acc.id))}
                                   >
-                                    Reset Kill Switch
+                                    Unlock Account
                                   </button>
                                 )}
                               </div>
@@ -813,7 +972,7 @@ export default function App() {
                                             runAction(() => api.commandBot(bot.id, 'arm'))
                                           }
                                         >
-                                          Arm
+                                          Start
                                         </button>
                                       )}
                                       {bot.status === 'armed' && (
@@ -837,7 +996,7 @@ export default function App() {
                                             runAction(() => api.commandBot(bot.id, 'halt'))
                                           }
                                         >
-                                          Halt
+                                          Stop
                                         </button>
                                       )}
                                       <button type="button" className="btn btn-xs btn-ghost" disabled={busy}
@@ -909,8 +1068,7 @@ export default function App() {
                                 </div>
                                 <h3 className="entity-title">{strat.name}</h3>
                                 <div className="entity-id mono">
-                                  {strat.id} · {assigned.length} active bot
-                                  {assigned.length === 1 ? '' : 's'}
+                                  {assigned.length} linked bot{assigned.length === 1 ? '' : 's'}
                                 </div>
                               </div>
                               <div className="row-actions">

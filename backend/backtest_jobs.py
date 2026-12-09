@@ -9,13 +9,35 @@ from typing import Literal
 
 from zstandard import ZstdError
 
-from .backtests import BacktestModel, HistoricalJob, HistoricalRunRequest, OpeningSettings, month_range
+from .backtests import (
+    BacktestCreate,
+    BacktestDetail,
+    BacktestModel,
+    HistoricalJob,
+    HistoricalRunRequest,
+    OpeningSettings,
+    RunSummary,
+    SimulationRequest,
+    SimulationResult,
+    build_backtest_detail,
+    month_range,
+    simulate_trade_order,
+)
 from .datasets import discover_downloads
-from .db import DeskStore, DomainError, make_id
+from .db import DeskStore, DomainError, make_id, utc_now
 from .historical_bars import PRICE_SCALE, epoch
-from .qqq_structure_shift import OPEN_MINUTE, SYMBOL, archive_header, run_request, scheduled_days
+from .qqq_structure_shift import OPEN_MINUTE, SYMBOL, archive_header, scheduled_days
+from .strategy_registry import (
+    DEFAULT_QQQ_SETTINGS,
+    StrategyCatalogEntry,
+    StrategyRegistration,
+    get_registration,
+    list_catalog,
+)
 
-ENGINE_ADAPTERS = {"primus-python": run_request}
+MAX_DRAFTS = 48
+MAX_JOBS = 16
+BLUEPRINT_PATH = Path(__file__).resolve().parents[1] / "docs" / "strategy-engine-log.md"
 logger = logging.getLogger(__name__)
 
 
@@ -32,13 +54,48 @@ class DatasetOption(BacktestModel):
 
 class BacktestOptions(BacktestModel):
     datasets: list[DatasetOption]
-    settings: OpeningSettings = OpeningSettings()
+    settings: OpeningSettings = DEFAULT_QQQ_SETTINGS
+    strategies: list[StrategyCatalogEntry] = []
+    blueprintPath: str = "docs/strategy-engine-log.md"
 
 
 @dataclass(frozen=True)
 class LocalArchive:
     path: Path
     option: DatasetOption
+
+
+@dataclass
+class DraftRun:
+    payload: BacktestCreate
+    detail: BacktestDetail
+
+
+def build_options(store: DeskStore) -> BacktestOptions:
+    return BacktestOptions(
+        datasets=[archive.option for archive in local_archives(store).values()],
+        settings=DEFAULT_QQQ_SETTINGS,
+        strategies=list_catalog(),
+    )
+
+
+def require_runnable_strategy(strategy_id: str) -> StrategyRegistration:
+    reg = get_registration(strategy_id)
+    if reg is None:
+        raise DomainError(422, "unknown_strategy", f"Unknown backtest strategy '{strategy_id}'.")
+    if not reg.entry.runnable or reg.runner is None:
+        raise DomainError(
+            422,
+            "strategy_not_runnable",
+            f"'{reg.entry.name}' is currently {reg.entry.status} and cannot be launched from the web runner.",
+        )
+    return reg
+
+
+def read_blueprint_markdown() -> str:
+    if not BLUEPRINT_PATH.is_file():
+        return "# Strategy Engine Log\n\nNo strategy engine log file found at `docs/strategy-engine-log.md`."
+    return BLUEPRINT_PATH.read_text(encoding="utf-8")
 
 
 def local_archives(store: DeskStore) -> dict[str, LocalArchive]:
@@ -90,15 +147,19 @@ def local_archives(store: DeskStore) -> dict[str, LocalArchive]:
 
 
 class BacktestJobs:
+    """Runs local backtests one at a time and keeps results as unsaved drafts until saved explicitly."""
+
     def __init__(self) -> None:
         self._lock = Lock()
         self._jobs: dict[str, HistoricalJob] = {}
+        self._drafts: dict[str, DraftRun] = {}
+        self._saving: set[str] = set()
 
     def enqueue(self) -> HistoricalJob:
         with self._lock:
             if any(job.status in ("queued", "running") for job in self._jobs.values()):
                 raise DomainError(409, "backtest_running", "A backtest is already running. Wait for it to finish and try again.")
-            if len(self._jobs) >= 16:
+            if len(self._jobs) >= MAX_JOBS:
                 del self._jobs[next(iter(self._jobs))]
             job = HistoricalJob(id=make_id("batch"), status="queued", message="Waiting to read the local archive…")
             self._jobs[job.id] = job
@@ -108,26 +169,140 @@ class BacktestJobs:
         with self._lock:
             job = self._jobs.get(job_id)
         if job is None:
-            raise DomainError(404, "job_not_found", "This replay status is no longer available. Check saved runs before retrying.")
+            raise DomainError(404, "job_not_found", "This replay status is no longer available. Check drafts or saved runs before retrying.")
         return job
 
     def _set(self, job_id: str, **values: object) -> None:
         with self._lock:
             self._jobs[job_id] = self._jobs[job_id].model_copy(update=values)
 
-    def execute(self, store: DeskStore, archive: LocalArchive, request: HistoricalRunRequest, job_id: str) -> None:
+    def _store_drafts(self, payloads: list[BacktestCreate]) -> list[BacktestDetail]:
+        created: list[DraftRun] = []
+        now = utc_now()
+        for payload in payloads:
+            normalized, detail = build_backtest_detail(payload, make_id("draft"), now, saved=False)
+            created.append(DraftRun(payload=normalized, detail=detail))
+        with self._lock:
+            for item in created:
+                self._drafts[item.detail.summary.id] = item
+            while len(self._drafts) > MAX_DRAFTS:
+                oldest = next(iter(self._drafts))
+                if oldest in self._saving:
+                    break
+                del self._drafts[oldest]
+        return [item.detail for item in created]
+
+    def list_drafts(self) -> list[RunSummary]:
+        with self._lock:
+            items = [draft.detail.summary for draft in self._drafts.values()]
+        return list(reversed(items))
+
+    def get_draft(self, draft_id: str) -> BacktestDetail:
+        with self._lock:
+            draft = self._drafts.get(draft_id)
+        if draft is None:
+            raise DomainError(404, "draft_not_found", "This unsaved draft is no longer in memory (it may have been saved, discarded, or cleared by a server restart).")
+        return draft.detail
+
+    def discard_draft(self, draft_id: str) -> list[RunSummary]:
+        with self._lock:
+            if draft_id in self._saving:
+                raise DomainError(409, "draft_saving", "This draft is currently being saved.")
+            if draft_id not in self._drafts:
+                raise DomainError(404, "draft_not_found", "This unsaved draft no longer exists.")
+            del self._drafts[draft_id]
+            items = [draft.detail.summary for draft in self._drafts.values()]
+        return list(reversed(items))
+
+    def clear_drafts(self) -> list[RunSummary]:
+        with self._lock:
+            self._drafts = {k: v for k, v in self._drafts.items() if k in self._saving}
+            items = [draft.detail.summary for draft in self._drafts.values()]
+        return list(reversed(items))
+
+    def save_draft(self, store: DeskStore, draft_id: str) -> BacktestDetail:
+        with self._lock:
+            if draft_id in self._saving:
+                raise DomainError(409, "draft_saving", "This draft is already being saved.")
+            draft = self._drafts.get(draft_id)
+            if draft is None:
+                raise DomainError(404, "draft_not_found", "This unsaved draft is no longer available to save.")
+            self._saving.add(draft_id)
+        try:
+            saved = store.save_backtest(draft.payload)
+            if draft.detail.simulation is not None:
+                store.save_simulation(saved.summary.id, draft.detail.simulation)
+                saved = saved.model_copy(update={"simulation": draft.detail.simulation})
+            with self._lock:
+                self._drafts.pop(draft_id, None)
+            return saved
+        finally:
+            with self._lock:
+                self._saving.discard(draft_id)
+
+    def save_batch(self, store: DeskStore, batch_id: str) -> list[BacktestDetail]:
+        with self._lock:
+            matching = [
+                (draft_id, draft)
+                for draft_id, draft in self._drafts.items()
+                if draft.detail.summary.batchId == batch_id and draft_id not in self._saving
+            ]
+            if not matching:
+                raise DomainError(404, "draft_batch_not_found", "No unsaved drafts found for this batch.")
+            matching.sort(key=lambda pair: pair[1].detail.summary.periodStart)
+            ids = [draft_id for draft_id, _ in matching]
+            self._saving.update(ids)
+        try:
+            saved_list = store.save_backtests([draft.payload for _, draft in matching])
+            results: list[BacktestDetail] = []
+            for (_, draft), saved in zip(matching, saved_list):
+                if draft.detail.simulation is not None:
+                    store.save_simulation(saved.summary.id, draft.detail.simulation)
+                    saved = saved.model_copy(update={"simulation": draft.detail.simulation})
+                results.append(saved)
+            with self._lock:
+                for draft_id in ids:
+                    self._drafts.pop(draft_id, None)
+            return results
+        finally:
+            with self._lock:
+                self._saving.difference_update(ids)
+
+    def simulate_draft(self, draft_id: str, settings: SimulationRequest) -> SimulationResult:
+        with self._lock:
+            draft = self._drafts.get(draft_id)
+            if draft is None:
+                raise DomainError(404, "draft_not_found", "This unsaved draft is no longer available.")
+            pnls = [trade.netPnlCents for trade in draft.detail.trades]
+        try:
+            result = simulate_trade_order(pnls, settings)
+        except ValueError as exc:
+            raise DomainError(422, "insufficient_trades", str(exc)) from exc
+        with self._lock:
+            current = self._drafts.get(draft_id)
+            if current is not None:
+                current.detail = current.detail.model_copy(update={"simulation": result})
+        return result
+
+    def execute(self, archive: LocalArchive, request: HistoricalRunRequest, job_id: str) -> None:
         def progress(done: int, total: int) -> None:
             self._set(job_id, status="running", sessionsRead=done, totalSessions=total,
                       message=f"Checked {done} of {total} scheduled sessions." if done else
                               "Reading the archive up to the first selected session…")
 
         try:
+            registration = require_runnable_strategy(request.strategy)
+            assert registration.runner is not None
             self._set(job_id, status="running", message="Reading archive metadata…")
-            runs = ENGINE_ADAPTERS[request.engine](archive.path, request, job_id, progress)
-            self._set(job_id, message="Saving monthly results…")
-            saved = store.save_backtests(runs)
-            self._set(job_id, status="completed", message="Monthly results saved.",
-                      results=[item.summary for item in saved])
+            runs = registration.runner(archive.path, request, job_id, progress)
+            self._set(job_id, message="Preparing unsaved preview…")
+            drafts = self._store_drafts(runs)
+            self._set(
+                job_id,
+                status="completed",
+                message="Finished as unsaved draft. Click Save run to keep.",
+                results=[item.summary for item in drafts],
+            )
         except (ValueError, DomainError) as exc:
             message = exc.message if isinstance(exc, DomainError) else str(exc)
             self._set(job_id, status="failed", message=message)

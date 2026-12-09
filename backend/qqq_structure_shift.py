@@ -4,7 +4,7 @@ import argparse
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 from pathlib import Path
 
 from databento_dbn import Metadata
@@ -17,6 +17,10 @@ from .backtests import (
 from .datasets import read_dbn_metadata
 from .db import DeskStore
 from .equity_calendar import session_close
+from .execution_model import (
+    CENT_SCALE, ExitConfig, TradePlan, apply_stop_buffer, compute_range_target,
+    round_cent_away, simulate_bracket_exit, validate_bracket,
+)
 from .historical_bars import Bar, NY, PRICE_SCALE, epoch, read_bars
 
 SYMBOL = "QQQ"
@@ -62,68 +66,149 @@ def aggregate(seconds: dict[int, Bar], interval: int) -> dict[int, Bar]:
 
 
 def find_entry(seconds: dict[int, Bar], candles: dict[int, Bar], side: int, stop: int,
-               settings: OpeningSettings = DEFAULT_SETTINGS) -> tuple[Optional[Entry], str]:
+               settings: OpeningSettings = DEFAULT_SETTINGS,
+               opening_open: Optional[int] = None,
+               or_midpoint: Optional[int] = None,
+               or_range: Optional[int] = None) -> tuple[Optional[Entry], str]:
     def swing_price(bar: Bar) -> int:
         return bar.high if side > 0 else bar.low
 
+    def opp_price(bar: Bar) -> int:
+        return bar.low if side > 0 else bar.high
+
+    interval = settings.triggerSeconds
     swings: list[int] = []
-    skip = "No 5-second close broke the last confirmed swing in the reversal direction."
+    opp_swings: list[int] = []
+    morning_extreme: Optional[int] = None
+    skip = f"No {interval}-second close broke the last confirmed swing in the reversal direction."
     first_signal = opening_offset(settings.entryStart)
     last_entry = opening_offset(settings.entryEnd)
-    for offset in range(2 * INTERVAL, last_entry - INTERVAL, INTERVAL):
-        left = candles.get(offset - 2 * INTERVAL)
-        previous = candles.get(offset - INTERVAL)
+    for offset in range(0, last_entry - interval, interval):
         current = candles.get(offset)
+        if current is not None:
+            ext = opp_price(current)
+            if morning_extreme is None or (ext - morning_extreme) * side < 0:
+                morning_extreme = ext
+        if offset < 2 * interval:
+            continue
+        left = candles.get(offset - 2 * interval)
+        previous = candles.get(offset - interval)
         if previous is None or current is None:
             continue
         if left is not None:
             level = swing_price(previous)
             if (level - swing_price(left)) * side > 0 and (level - swing_price(current)) * side > 0:
                 swings.append(level)
+            opp_level = opp_price(previous)
+            if (opp_level - opp_price(left)) * side < 0 and (opp_level - opp_price(current)) * side < 0:
+                opp_swings.append(opp_level)
         if offset < first_signal or not swings:
             continue
         reference = swings[-1]
         if (previous.close - reference) * side > 0 or (current.close - reference) * side <= 0:
             continue
-        target = min(
-            (level for level in swings if (level - current.close) * side > 0),
-            key=lambda level: (level - current.close) * side,
-            default=None,
-        )
-        if target is None:
-            skip = "A reversal close broke structure, but there was no confirmed swing beyond it to target."
-            continue
-        fill = next((second for second in range(offset + INTERVAL, offset + 2 * INTERVAL) if second in seconds), None)
+        fill = next((second for second in range(offset + interval, offset + 2 * interval) if second in seconds), None)
         if fill is None:
-            skip = "A reversal close broke structure, but the next 5-second candle had no trades for entry."
+            skip = f"A reversal close broke structure, but the next {interval}-second candle had no trades for entry."
             continue
         price = seconds[fill].open
-        if (price - stop) * side <= 0:
-            skip = f"The next candle opened at or through the {settings.stopReference} stop."
+        if settings.stopMode == "morning_extreme":
+            raw_stop = morning_extreme if morning_extreme is not None else stop
+            stop_label = "morning extreme"
+        elif settings.stopMode == "structure_swing":
+            raw_stop = opp_swings[-1] if opp_swings else (morning_extreme if morning_extreme is not None else stop)
+            stop_label = "structure swing"
+        else:
+            raw_stop = stop
+            stop_label = settings.stopReference
+        active_stop = apply_stop_buffer(raw_stop, side, settings.stopBufferCents)
+
+        stop_err = validate_bracket(side, price, active_stop, None, stop_label)
+        if stop_err:
+            skip = stop_err
             continue
-        if (target - price) * side <= 0:
-            skip = "The next candle opened at or through the swing target."
+        risk = (price - active_stop) * side
+
+        if settings.targetMode == "or_midpoint":
+            target: Optional[int] = or_midpoint
+            if target is None or (target - price) * side <= 0:
+                skip = f"Price had already crossed the {settings.targetRangePercent:g}% opening range target before entry."
+                continue
+        elif settings.targetMode == "fixed_rr":
+            rr = Decimal(str(settings.minRewardRisk))
+            exact = Decimal(price) + side * Decimal(risk) * rr
+            target = round_cent_away(exact, side)
+            if target <= 0:
+                skip = "Computed short target was not positive."
+                continue
+        elif settings.targetMode == "opening_open":
+            target = opening_open
+            if target is None or (target - price) * side <= 0:
+                skip = "The 09:30 open was already passed before entry."
+                continue
+        else:
+            target = min(
+                (level for level in swings if (level - current.close) * side > 0),
+                key=lambda level: (level - current.close) * side,
+                default=None,
+            )
+            if target is None:
+                skip = "A reversal close broke structure, but there was no confirmed swing beyond it to target."
+                continue
+
+        bracket_err = validate_bracket(side, price, active_stop, target, stop_label)
+        if bracket_err:
+            skip = bracket_err
             continue
-        return Entry(fill, offset, price, reference, stop, target, side), ""
+        if settings.maxStopCents is not None and risk > settings.maxStopCents * CENT_SCALE:
+            skip = f"Stop distance exceeded the ${settings.maxStopCents / 100:.2f} volatility cap."
+            continue
+        if (settings.maxStopRangeMultiple is not None and or_range is not None
+                and Decimal(risk) > Decimal(or_range) * Decimal(str(settings.maxStopRangeMultiple))):
+            pct = round(settings.maxStopRangeMultiple * 1000) / 10
+            skip = f"Stop distance exceeded {pct:g}% of the 10-minute opening range."
+            continue
+        reward = (target - price) * side
+        if settings.minTargetCents is not None and reward < settings.minTargetCents * CENT_SCALE:
+            skip = f"Target distance was below the ${settings.minTargetCents / 100:.2f} minimum."
+            continue
+        if settings.minRewardRisk > 0 and Decimal(reward) < Decimal(risk) * Decimal(str(settings.minRewardRisk)):
+            skip = f"Setup skipped: reward-to-risk was below {settings.minRewardRisk:g}R."
+            continue
+        return Entry(fill, offset, price, reference, active_stop, target, side), ""
     return None, skip
 
 
 def find_exit(seconds: dict[int, Bar], entry: Entry, settings: OpeningSettings = DEFAULT_SETTINGS) -> Exit:
     cutoff = opening_offset(settings.timedExit)
-    for second in range(entry.second, cutoff):
-        bar = seconds.get(second)
-        if bar is None:
-            continue
-        if (bar.open - entry.stop) * entry.side < 0:
-            return Exit(second, bar.open, "gap_stop", f"Price gapped through the {settings.stopReference} stop.")
-        if (bar.open - entry.target) * entry.side >= 0:
-            return Exit(second, entry.target, "target", "Price reached the swing target.")
-        adverse, favorable = (bar.low, bar.high) if entry.side > 0 else (bar.high, bar.low)
-        if (adverse - entry.stop) * entry.side <= 0:
-            return Exit(second, entry.stop, "stop", f"Price reached the {settings.stopReference} stop.")
-        if (favorable - entry.target) * entry.side >= 0:
-            return Exit(second, entry.target, "target", "Price reached the swing target.")
-    return Exit(cutoff, seconds[cutoff].open, "timed", f"Position closed at the {settings.timedExit} time cutoff.")
+    stop_name = {
+        "morning_extreme": "morning extreme",
+        "structure_swing": "structure swing",
+        "reference_candle": settings.stopReference,
+    }[settings.stopMode]
+    target_name = {
+        "or_midpoint": f"{settings.targetRangePercent:g}% opening range target",
+        "fixed_rr": f"{settings.minRewardRisk:g}R target",
+        "opening_open": "09:30 open target",
+        "nearest_swing": "swing target",
+    }[settings.targetMode]
+    plan = TradePlan(
+        side=entry.side,
+        signal_second=entry.signal,
+        entry_second=entry.second,
+        entry_price=entry.price,
+        stop_price=entry.stop,
+        target_price=entry.target,
+        reference_price=entry.reference,
+        stop_label=stop_name,
+        target_label=target_name,
+    )
+    outcome = simulate_bracket_exit(
+        seconds,
+        plan,
+        ExitConfig(cutoff_second=cutoff, cutoff_label=settings.timedExit, breakeven_at_r=settings.breakevenAtR),
+    )
+    return Exit(outcome.second, outcome.price, outcome.kind, outcome.reason)
 
 
 def evaluate(day: date, seconds: dict[int, Bar],
@@ -137,35 +222,75 @@ def evaluate(day: date, seconds: dict[int, Bar],
     move = minutes[SIGNAL_START - 60].close - minutes[0].open
     if not move:
         return None, BacktestSession(date=day.isoformat(), outcome="skipped", reason="Opening move was flat.")
+    or_high = max(minutes[m].high for m in range(0, SIGNAL_START, 60))
+    or_low = min(minutes[m].low for m in range(0, SIGNAL_START, 60))
+    or_range = or_high - or_low
+
+    if settings.maxMoveToRange is not None and or_range > 0:
+        ratio = Decimal(abs(move)) / Decimal(or_range)
+        if ratio > Decimal(str(settings.maxMoveToRange)):
+            max_pct = round(settings.maxMoveToRange * 1000) / 10
+            return None, BacktestSession(
+                date=day.isoformat(), outcome="skipped",
+                reason=f"Trend-drive open skipped (10-min move was {float(ratio) * 100:.0f}% of range, max {max_pct:g}%).",
+            )
+
     side = -1 if move > 0 else 1
-    candles = aggregate(seconds, INTERVAL)
+    or_target = compute_range_target(or_low, or_high, side, settings.targetRangePercent)
+    if settings.direction == "long_only" and side < 0:
+        return None, BacktestSession(date=day.isoformat(), outcome="skipped", reason="Short fade skipped (direction is long only).")
+    if settings.direction == "short_only" and side > 0:
+        return None, BacktestSession(date=day.isoformat(), outcome="skipped", reason="Long fade skipped (direction is short only).")
+
+    interval = settings.triggerSeconds
+    candles = aggregate(seconds, interval)
     stop = minutes[stop_offset].low if side > 0 else minutes[stop_offset].high
-    entry, skip = find_entry(seconds, candles, side, stop, settings)
+    entry, skip = find_entry(
+        seconds, candles, side, stop, settings,
+        opening_open=minutes[0].open, or_midpoint=or_target, or_range=or_range,
+    )
     if entry is None:
         return None, BacktestSession(date=day.isoformat(), outcome="skipped", reason=skip)
 
+    risk_per_share = (entry.price - entry.stop) * side
+    if settings.sizingMode == "risk_percent":
+        risk_budget_cents = (
+            Decimal(settings.accountSizeUsd) * Decimal(100) * Decimal(str(settings.riskPercent)) / Decimal(100)
+        )
+        trade_shares = int((risk_budget_cents * CENT_SCALE / Decimal(risk_per_share)).to_integral_value(rounding=ROUND_FLOOR))
+        if trade_shares < 1:
+            return None, BacktestSession(
+                date=day.isoformat(),
+                outcome="skipped",
+                reason=f"Stop risk (${risk_per_share / PRICE_SCALE:.2f}/sh) exceeded the ${float(risk_budget_cents) / 100:,.2f} risk budget.",
+            )
+    else:
+        trade_shares = settings.shares
+
     close = find_exit(seconds, entry, settings)
     opened_at = epoch(day, OPEN_MINUTE)
-    entry_bucket = entry.second - entry.second % INTERVAL
-    exit_bucket = close.second - close.second % INTERVAL
+    entry_bucket = entry.second - entry.second % interval
+    exit_bucket = close.second - close.second % interval
+    replay_end_bucket = exit_bucket + settings.postExitMinutes * 60
     direction = "Long" if side > 0 else "Short"
     relation = "above" if side > 0 else "below"
-    reason = (f"{direction}: 5-second candle closed {relation} the confirmed swing at "
+    reason = (f"{direction}: {interval}-second candle closed {relation} the confirmed swing at "
               f"${entry.reference / PRICE_SCALE:.2f}. {close.reason}")
-    gross = round(Decimal((close.price - entry.price) * side * settings.shares) / (PRICE_SCALE // 100))
-    cost = 2 * (settings.feeCentsPerOrder + settings.slippageCentsPerSharePerSide * settings.shares)
+    gross = round(Decimal((close.price - entry.price) * side * trade_shares) / CENT_SCALE)
+    cost = 2 * (settings.feeCentsPerOrder + settings.slippageCentsPerSharePerSide * trade_shares)
     trade = ClosedTrade(
         symbol=SYMBOL, reason=reason,
         closedAt=datetime.fromtimestamp(opened_at + close.second, NY).isoformat(),
         grossPnlCents=gross, netPnlCents=gross - cost,
         replay=TradeReplay(
-            side="long" if side > 0 else "short", barIntervalSeconds=INTERVAL,
+            side="long" if side > 0 else "short", barIntervalSeconds=interval,
             signalTime=opened_at + entry.signal, entryTime=opened_at + entry_bucket, exitTime=opened_at + exit_bucket,
             entryPrice=entry.price / PRICE_SCALE, stopPrice=entry.stop / PRICE_SCALE,
             targetPrice=entry.target / PRICE_SCALE, exitPrice=close.price / PRICE_SCALE, exitKind=close.kind,
+            shares=trade_shares,
             bars=[ReplayBar(time=opened_at + offset, open=bar.open / PRICE_SCALE, high=bar.high / PRICE_SCALE,
                             low=bar.low / PRICE_SCALE, close=bar.close / PRICE_SCALE)
-                  for offset, bar in candles.items() if offset <= exit_bucket],
+                  for offset, bar in candles.items() if offset <= replay_end_bucket],
         ),
     )
     return trade, BacktestSession(date=day.isoformat(), outcome="traded", reason=reason)
@@ -194,10 +319,15 @@ def read_sessions(path: Path, days: list[date], settings: OpeningSettings,
         pending = next(records, None)
         for day in days:
             opening = epoch(day, OPEN_MINUTE)
-            stop_reading = opening + cutoff + INTERVAL
-            if minute_of_day(settings.timedExit) > session_close(day):
+            close_minute = session_close(day)
+            if close_minute is None or minute_of_day(settings.timedExit) > close_minute:
                 yield day, {}, "The scheduled early close precedes the configured cutoff."
                 continue
+            session_end = epoch(day, close_minute) + settings.triggerSeconds
+            stop_reading = min(
+                session_end,
+                opening + cutoff + settings.postExitMinutes * 60 + settings.triggerSeconds,
+            )
             ids = {int(mapping["symbol"]) for mapping in mappings
                    if mapping["start_date"] <= day < mapping["end_date"]}
             if len(ids) > 1:
@@ -220,33 +350,78 @@ def read_sessions(path: Path, days: list[date], settings: OpeningSettings,
 def build_month(path: Path, month: str, settings: OpeningSettings, trades: list[ClosedTrade],
                 coverage: list[BacktestSession], snapshot: Optional[HistoricalRunSnapshot]) -> BacktestCreate:
     start, end = month_range(month)
+    interval = settings.triggerSeconds
+    stop_rule = {
+        "morning_extreme": "Use the completed morning low (for longs) or high (for shorts) through the signal candle as the stop.",
+        "structure_swing": f"Use the latest confirmed opposite {interval}-second swing (falling back to the morning extreme) as the stop.",
+        "reference_candle": f"Use the {settings.stopReference} minute high for a short stop and the low for a long stop.",
+    }[settings.stopMode]
+    target_rule = {
+        "or_midpoint": f"Target {settings.targetRangePercent:g}% across the 09:30–09:40 opening range.",
+        "fixed_rr": f"Target a fixed {settings.minRewardRisk:g}R multiple of the stop distance.",
+        "opening_open": "Target the 09:30 opening price.",
+        "nearest_swing": "Target the closest already-confirmed morning swing in the trade direction beyond the signal close.",
+    }[settings.targetMode]
+    filters = []
+    if settings.stopBufferCents > 0:
+        filters.append(f"Add a {settings.stopBufferCents}¢ buffer beyond the stop level.")
+    if settings.breakevenAtR is not None:
+        filters.append(f"Move stop to breakeven after +{settings.breakevenAtR:g}R (effective on subsequent seconds).")
+    if settings.direction == "long_only":
+        filters.append("Take long fades only.")
+    elif settings.direction == "short_only":
+        filters.append("Take short fades only.")
+    if settings.maxMoveToRange is not None:
+        max_pct = round(settings.maxMoveToRange * 1000) / 10
+        filters.append(f"Skip trend-drive opens with 10-min move above {max_pct:g}% of range.")
+    if settings.minTargetCents is not None:
+        filters.append(f"Require target distance of at least ${settings.minTargetCents / 100:.2f}.")
+    if settings.minRewardRisk > 0 and settings.targetMode != "fixed_rr":
+        filters.append(f"Require at least {settings.minRewardRisk:g}R reward-to-risk.")
+    if settings.maxStopRangeMultiple is not None:
+        cap_pct = round(settings.maxStopRangeMultiple * 1000) / 10
+        filters.append(f"Skip entries if stop distance exceeds {cap_pct:g}% of the 10-minute range.")
+    if settings.maxStopCents is not None:
+        filters.append(f"Skip entries if stop distance exceeds ${settings.maxStopCents / 100:.2f}.")
+    filter_text = (" " + " ".join(filters)) if filters else ""
+    sizing_note = (
+        f"${settings.accountSizeUsd:,} reference account risking {settings.riskPercent:g}% "
+        f"(${settings.accountSizeUsd * settings.riskPercent / 100:,.2f} max planned stop loss) per trade; "
+        "whole shares = floor(risk budget / stop distance per share)."
+        if settings.sizingMode == "risk_percent"
+        else f"{settings.shares} fixed QQQ share(s) per trade."
+    )
+    post_note = (
+        f" Replay retains up to {settings.postExitMinutes} extra minute(s) of real post-exit candles for context."
+        if settings.postExitMinutes > 0
+        else ""
+    )
     return BacktestCreate(
         strategy=StrategySnapshot(
-            name="QQQ Opening Reversal · 5s Structure Shift", version="qqq-opening-structure-shift-v1",
+            name=f"QQQ Opening Reversal · {interval}s Structure Shift", version="qqq-opening-structure-shift-v1",
             parameters={"timezone": "America/New_York", "openingWindow": "09:30–09:40",
-                        "contextSeconds": 60, "triggerSeconds": INTERVAL, "executionSeconds": 1,
-                        "swingBarsPerSide": 1, "maxTradesPerDay": 1, **settings.model_dump()},
+                        "contextSeconds": 60, "executionSeconds": 1,
+                        "swingBarsPerSide": 1, "maxTradesPerDay": 1, **settings.model_dump(exclude_none=True)},
             rules=("Compare the 09:39 one-minute close with the 09:30 open and fade that move. "
-                   f"Starting with the {settings.entryStart} five-second candle, look for a close through "
+                   f"Starting with the {settings.entryStart} {interval}-second candle, look for a close through "
                    "the last confirmed swing: below the swing low for a short or above the swing high for a long. "
                    "A swing must be strictly above or below its two adjacent consecutive candles and is known "
-                   "when the right candle closes. Target the closest already-confirmed morning swing in the trade "
-                   f"direction beyond the signal close. Use the {settings.stopReference} minute high for a short "
-                   "stop and the low for a long stop. Enter on the next five-second candle if it opens between "
+                   f"when the right candle closes. {target_rule} {stop_rule}{filter_text} "
+                   f"Enter on the next {interval}-second candle if it opens between "
                    f"stop and target and entry occurs before {settings.entryEnd}. Take at most one trade per day. "
                    f"Exit at stop, target, or {settings.timedExit}, whichever comes first."),
         ),
         dataset=f"Databento XNAS.ITCH QQQ 1-second OHLCV · {path.name}"[:200],
         periodStart=start.isoformat(), periodEnd=(end - timedelta(days=1)).isoformat(),
         trades=trades, sessions=coverage, pnlBasis="net" if snapshot else "gross", historical=snapshot,
-        executionNotes=(f"{settings.shares} QQQ share(s). Each side deducts {settings.feeCentsPerOrder}¢ per order "
+        executionNotes=(f"{sizing_note} Each side deducts {settings.feeCentsPerOrder}¢ per order "
                         f"plus {settings.slippageCentsPerSharePerSide}¢ slippage per share from gross P&L. "
                         "Chart prices show the modeled fills before cost deductions. Entry uses the first "
-                        "trade open of the next five-second candle. One-second OHLC evaluates stops and targets. "
+                        f"trade open of the next {interval}-second candle. One-second OHLC evaluates stops and targets. "
                         "Stop gaps fill at the worse open. Target touches fill at the limit price. When both levels "
                         "are touched within a second and the open is between them, the stop wins. The time exit "
-                        f"uses the {settings.timedExit}:00 open. Replay markers sit on their five-second candles. "
-                        "Empty intervals have no candles and are not filled with synthetic prices."),
+                        f"uses the {settings.timedExit}:00 open. Replay markers sit on their {interval}-second candles."
+                        f"{post_note} Empty intervals have no candles and are not filled with synthetic prices."),
     )
 
 

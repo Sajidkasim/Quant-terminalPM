@@ -128,17 +128,38 @@ export const api = {
     request<DeskState>(`/api/data-sources/${encodeURIComponent(sourceId)}`, { method: 'DELETE' }),
 
   listBacktests: (signal: AbortSignal) => request<BacktestSummary[]>('/api/backtests', { signal }),
+  listBacktestDrafts: (signal: AbortSignal) => request<BacktestSummary[]>('/api/backtests/drafts', { signal }),
   backtestOptions: (signal: AbortSignal) => request<BacktestOptions>('/api/backtests/options', { signal }),
+  backtestBlueprint: (signal?: AbortSignal) =>
+    request<{ path: string; markdown: string }>('/api/backtests/blueprint', { signal }),
   launchBacktest: (payload: HistoricalRunRequest) =>
     request<HistoricalJob>('/api/backtests/jobs', { method: 'POST', body: JSON.stringify(payload) }),
   backtestJob: (id: string, signal: AbortSignal) =>
     request<HistoricalJob>(`/api/backtests/jobs/${encodeURIComponent(id)}`, { signal }),
   getBacktest: (id: string, signal: AbortSignal) =>
     request<SavedBacktest>(`/api/backtests/${encodeURIComponent(id)}`, { signal }),
+  getBacktestDraft: (id: string, signal: AbortSignal) =>
+    request<SavedBacktest>(`/api/backtests/drafts/${encodeURIComponent(id)}`, { signal }),
+  saveBacktestDraft: (id: string) =>
+    request<SavedBacktest>(`/api/backtests/drafts/${encodeURIComponent(id)}/save`, { method: 'POST' }),
+  saveBacktestDraftBatch: (batchId: string) =>
+    request<SavedBacktest[]>(`/api/backtests/drafts/batch/${encodeURIComponent(batchId)}/save`, { method: 'POST' }),
+  discardBacktestDraft: (id: string) =>
+    request<BacktestSummary[]>(`/api/backtests/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  clearBacktestDrafts: () =>
+    request<BacktestSummary[]>('/api/backtests/drafts', { method: 'DELETE' }),
+  deleteBacktest: (id: string) =>
+    request<BacktestSummary[]>(`/api/backtests/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  clearBacktests: () =>
+    request<BacktestSummary[]>('/api/backtests', { method: 'DELETE' }),
   importBacktest: (payload: BacktestImport) =>
     request<SavedBacktest>('/api/backtests/import', { method: 'POST', body: JSON.stringify(payload) }),
   simulateBacktest: (id: string, trials: number, seed: number) =>
     request<SimulationResult>(`/api/backtests/${encodeURIComponent(id)}/monte-carlo`, {
+      method: 'POST', body: JSON.stringify({ trials, seed }),
+    }),
+  simulateBacktestDraft: (id: string, trials: number, seed: number) =>
+    request<SimulationResult>(`/api/backtests/drafts/${encodeURIComponent(id)}/monte-carlo`, {
       method: 'POST', body: JSON.stringify({ trials, seed }),
     }),
 

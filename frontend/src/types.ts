@@ -181,13 +181,37 @@ export type BacktestSummary = {
   wins: number | null
   coveredSessions: number | null
   unavailableSessions: number | null
+  settingsLabel: string | null
+  saved: boolean
 }
+
+export type StopMode = 'reference_candle' | 'morning_extreme' | 'structure_swing'
+export type TargetMode = 'nearest_swing' | 'or_midpoint' | 'fixed_rr' | 'opening_open'
+export type DirectionFilter = 'both' | 'long_only' | 'short_only'
+export type TriggerInterval = 5 | 15 | 30 | 60
+export type SizingMode = 'fixed_shares' | 'risk_percent'
 
 export type OpeningSettings = {
   entryStart: string
   entryEnd: string
+  triggerSeconds: TriggerInterval
+  direction: DirectionFilter
+  stopMode: StopMode
   stopReference: string
+  stopBufferCents: number
+  targetMode: TargetMode
+  targetRangePercent: number
+  breakevenAtR: number | null
+  minRewardRisk: number
+  minTargetCents: number | null
+  maxStopCents: number | null
+  maxStopRangeMultiple: number | null
+  maxMoveToRange: number | null
   timedExit: string
+  postExitMinutes: number
+  sizingMode: SizingMode
+  accountSizeUsd: number
+  riskPercent: number
   shares: number
   feeCentsPerOrder: number
   slippageCentsPerSharePerSide: number
@@ -195,15 +219,35 @@ export type OpeningSettings = {
 
 export type HistoricalRunRequest = {
   engine: 'primus-python'
-  strategy: 'qqq-opening-structure-shift-v1'
+  strategy: string
   datasetId: string
   months: string[]
   settings: OpeningSettings
 }
 
+export type StrategyCatalogEntry = {
+  id: string
+  name: string
+  shortName: string
+  category: 'mean_reversion' | 'momentum' | 'breakout' | 'custom'
+  status: 'ready' | 'cli_only'
+  runnable: boolean
+  symbol: string
+  datasetRequirement: string
+  modulePath: string
+  summary: string
+  entryModel: string
+  stopModel: string
+  targetModel: string
+  runnerKind: 'opening_structure_shift' | 'none'
+  defaultSettings: OpeningSettings | null
+}
+
 export type BacktestOptions = {
   settings: OpeningSettings
   datasets: { id: string; label: string; months: { month: string; coverage: 'in-range' | 'partial' | 'outside-range' }[] }[]
+  strategies: StrategyCatalogEntry[]
+  blueprintPath: string
 }
 
 export type HistoricalJob = {
@@ -245,7 +289,7 @@ export type ReplayBar = { time: number; open: number; high: number; low: number;
 
 export type TradeReplay = {
   side: 'long' | 'short'
-  barIntervalSeconds: 5 | 60
+  barIntervalSeconds: TriggerInterval
   signalTime: number | null
   entryTime: number
   exitTime: number
@@ -253,7 +297,8 @@ export type TradeReplay = {
   stopPrice: number
   targetPrice: number | null
   exitPrice: number
-  exitKind: 'timed' | 'stop' | 'gap_stop' | 'target'
+  exitKind: 'timed' | 'stop' | 'gap_stop' | 'target' | 'breakeven'
+  shares: number | null
   bars: ReplayBar[]
 }
 

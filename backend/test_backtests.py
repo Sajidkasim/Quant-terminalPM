@@ -136,3 +136,310 @@ class StructureShiftTests(unittest.TestCase):
         self.assertEqual(len(scheduled_days("2025-02")), 19)
         self.assertEqual(session_close(date(2025, 4, 18)), 0)
         self.assertEqual(session_close(date(2025, 11, 28)), 13 * 60)
+
+    def test_structural_stops_fixed_rr_and_volatility_cap(self):
+        # Prices in integer PRICE_SCALE units (10**9 = $1.00, 10**7 = 1 cent)
+        c = 10**7
+        scaled = {
+            second: Bar(bar.open * c, bar.high * c, bar.low * c, bar.close * c)
+            for second, bar in self.seconds.items()
+        }
+        candles = aggregate(scaled, 5)
+        # Morning extreme long stop is the lowest low through the signal candle (103 cents)
+        # Entry is 111 cents -> risk = 8 cents -> 1.5R fixed target = 111 + 12 = 123 cents
+        entry, reason = find_entry(
+            scaled, candles, 1, 99 * c,
+            OpeningSettings(stopMode="morning_extreme", targetMode="fixed_rr", minRewardRisk=1.5),
+        )
+        self.assertEqual(reason, "")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry.stop, 103 * c)
+        self.assertEqual(entry.target, 123 * c)
+
+        # Volatility cap skips entries whose stop distance exceeds maxStopCents
+        capped, cap_reason = find_entry(
+            scaled, candles, 1, 99 * c,
+            OpeningSettings(stopMode="morning_extreme", targetMode="fixed_rr", minRewardRisk=1.5, maxStopCents=5),
+        )
+        self.assertIsNone(capped)
+        self.assertIn("volatility cap", cap_reason)
+
+        # Min R:R filter skips setups with nearest-swing reward < minRewardRisk * risk
+        # Here risk = 111 - 103 = 8c, nearest swing target = 115c -> reward = 4c (0.5R < 1.5R)
+        low_rr, rr_reason = find_entry(
+            scaled, candles, 1, 99 * c,
+            OpeningSettings(stopMode="morning_extreme", targetMode="nearest_swing", minRewardRisk=1.5),
+        )
+        self.assertIsNone(low_rr)
+        self.assertIn("below 1.5R", rr_reason)
+
+        # fixed_rr requires minRewardRisk > 0
+        with self.assertRaises(ValidationError):
+            OpeningSettings(targetMode="fixed_rr", minRewardRisk=0.0)
+
+        # build_month omits None optional fields (e.g. maxStopCents=None) cleanly
+        from pathlib import Path
+        from backend.backtests import summarize_run_settings
+        from backend.qqq_structure_shift import build_month
+        built = build_month(Path("qqq.dbn.zst"), "2025-01", OpeningSettings(maxStopCents=None), [], [], None)
+        self.assertNotIn("maxStopCents", built.strategy.parameters)
+
+        # Odd-cent risk in fixed_rr rounds away from entry so valid setups are never falsely skipped
+        for shift in (0, 1):
+            odd = {
+                580: Bar((105 + shift) * c, (110 + shift) * c, (104 + shift) * c, (108 + shift) * c),
+                585: Bar((108 + shift) * c, (115 + shift) * c, (100 + shift) * c, (112 + shift) * c),
+                590: Bar((105 + shift) * c, (106 + shift) * c, (103 + shift) * c, (104 + shift) * c),
+                595: Bar((104 + shift) * c, (109 + shift) * c, (104 + shift) * c, (108 + shift) * c),
+                600: Bar((106 + shift) * c, (108 + shift) * c, (104 + shift) * c, (107 + shift) * c),
+                605: Bar((107 + shift) * c, (112 + shift) * c, (106 + shift) * c, (110 + shift) * c),
+                611: Bar((111 + shift) * c, (113 + shift) * c, (108 + shift) * c, (112 + shift) * c),
+            }
+            long_odd, err = find_entry(
+                odd, aggregate(odd, 5), 1, 99 * c,
+                OpeningSettings(stopMode="morning_extreme", targetMode="fixed_rr", minRewardRisk=1.5),
+            )
+            self.assertEqual(err, "")
+            self.assertEqual(long_odd.target, (111 + shift + 17) * c)
+
+            mirrored = {t: Bar(300 * c - b.open, 300 * c - b.low, 300 * c - b.high, 300 * c - b.close)
+                        for t, b in odd.items()}
+            short_odd, err = find_entry(
+                mirrored, aggregate(mirrored, 5), -1, 201 * c,
+                OpeningSettings(stopMode="morning_extreme", targetMode="fixed_rr", minRewardRisk=1.5),
+            )
+            self.assertEqual(err, "")
+            self.assertEqual(short_odd.target, (300 - 111 - shift - 17) * c)
+
+        # structure_swing stop & opening_open target
+        swing_entry, swing_err = find_entry(
+            scaled, candles, 1, 99 * c,
+            OpeningSettings(stopMode="structure_swing", targetMode="opening_open", minRewardRisk=1.0),
+            opening_open=130 * c,
+        )
+        self.assertEqual(swing_err, "")
+        self.assertEqual(swing_entry.stop, 103 * c)
+        self.assertEqual(swing_entry.target, 130 * c)
+
+        label = summarize_run_settings({
+            "stopMode": "morning_extreme", "targetMode": "fixed_rr",
+            "minRewardRisk": 1.5, "maxStopCents": 60, "slippageCentsPerSharePerSide": 1, "shares": 10,
+        })
+        self.assertEqual(label, "Morning extreme · 1.5R target · cap $0.60 · 1¢ slip · 10 sh")
+
+    def test_or_midpoint_trend_filter_direction_and_trigger_intervals(self):
+        c = 10**7
+        # 10-minute opening range: 09:30 opens at 200, drops to 100 low, closes 09:39 at 140
+        # or_high=200, or_low=100 -> or_range=100, or_midpoint=150, |move|=60 -> ratio=0.60
+        day = date(2025, 2, 4)
+        seconds = {}
+        for m in range(0, 600, 60):
+            seconds[m] = Bar(200 * c, 200 * c, 100 * c, 140 * c)
+        # Confirmed long 5s shift after 09:40 (kept at >=600 so 09:39 close stays 140 -> ratio 0.60)
+        seconds[600] = Bar(115 * c, 120 * c, 110 * c, 118 * c)
+        seconds[605] = Bar(118 * c, 126 * c, 116 * c, 122 * c)
+        seconds[610] = Bar(122 * c, 124 * c, 118 * c, 120 * c)
+        seconds[615] = Bar(121 * c, 129 * c, 120 * c, 128 * c)  # closes above 126 swing
+        seconds[621] = Bar(130 * c, 132 * c, 129 * c, 131 * c)  # entry at 130
+        seconds[660] = Bar(131 * c, 152 * c, 130 * c, 150 * c)  # hits 150 OR midpoint target
+        for m in range(720, 960, 60):
+            seconds[m] = Bar(150 * c, 151 * c, 149 * c, 150 * c)
+
+        trade, session = evaluate(day, seconds, OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint",
+            minTargetCents=10, maxStopRangeMultiple=0.5, maxMoveToRange=0.65, timedExit="09:45",
+        ))
+        self.assertEqual(session.outcome, "traded")
+        self.assertEqual(trade.replay.targetPrice, 1.50)
+        self.assertEqual(trade.replay.exitKind, "target")
+        self.assertEqual(trade.replay.stopPrice, 1.00)
+
+        # Trend-drive filter rejects ratio 0.60 when maxMoveToRange=0.50
+        _, trend_skip = evaluate(day, seconds, OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint", maxMoveToRange=0.50,
+        ))
+        self.assertEqual(trend_skip.outcome, "skipped")
+        self.assertIn("Trend-drive", trend_skip.reason)
+
+        # Direction filter skips long fade when short_only
+        _, dir_skip = evaluate(day, seconds, OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint", direction="short_only",
+        ))
+        self.assertEqual(dir_skip.outcome, "skipped")
+        self.assertIn("short only", dir_skip.reason)
+
+        # OR-multiple stop cap rejects 30c stop when max is 0.20 * 100c = 20c
+        _, or_cap_skip = evaluate(day, seconds, OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint", maxStopRangeMultiple=0.20,
+        ))
+        self.assertEqual(or_cap_skip.outcome, "skipped")
+        self.assertIn("opening range", or_cap_skip.reason)
+
+        # Structural check precedes optional maxStop: if entry is already past 50% midpoint,
+        # report "already crossed" instead of blaming maxStopRangeMultiple.
+        past_mid = dict(seconds)
+        past_mid[621] = Bar(160 * c, 162 * c, 159 * c, 161 * c)  # above 150 midpoint AND risk=60 > 50% of 100
+        _, crossed_skip = evaluate(day, past_mid, OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint", maxStopRangeMultiple=0.50,
+        ))
+        self.assertEqual(crossed_skip.outcome, "skipped")
+        self.assertIn("already crossed", crossed_skip.reason)
+
+        # Min target filter rejects 20c target when minTargetCents=25
+        _, min_tgt_skip = evaluate(day, seconds, OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint", minTargetCents=25,
+        ))
+        self.assertEqual(min_tgt_skip.outcome, "skipped")
+        self.assertIn("minimum", min_tgt_skip.reason)
+
+        # 60s trigger requires at least a 2-minute entry window
+        with self.assertRaises(ValidationError):
+            OpeningSettings(triggerSeconds=60, entryStart="09:40", entryEnd="09:41")
+
+        # 15s trigger execution & replay interval + dynamic executionNotes
+        from pathlib import Path
+        from backend.qqq_structure_shift import build_month
+        seconds_15 = {m: Bar(200 * c, 200 * c, 100 * c, 140 * c) for m in range(0, 600, 60)}
+        seconds_15[600] = Bar(115 * c, 120 * c, 110 * c, 118 * c)
+        seconds_15[615] = Bar(118 * c, 126 * c, 116 * c, 122 * c)
+        seconds_15[630] = Bar(122 * c, 124 * c, 118 * c, 120 * c)
+        seconds_15[645] = Bar(121 * c, 129 * c, 120 * c, 128 * c)
+        seconds_15[662] = Bar(130 * c, 152 * c, 129 * c, 150 * c)
+        for m in range(720, 960, 60):
+            seconds_15[m] = Bar(150 * c, 151 * c, 149 * c, 150 * c)
+        s15 = OpeningSettings(triggerSeconds=15, stopMode="morning_extreme", targetMode="or_midpoint", timedExit="09:45")
+        trade_15, sess_15 = evaluate(day, seconds_15, s15)
+        self.assertEqual(sess_15.outcome, "traded")
+        self.assertEqual(trade_15.replay.barIntervalSeconds, 15)
+        self.assertEqual(trade_15.replay.targetPrice, 1.50)
+        month_payload = build_month(Path("qqq.dbn.zst"), "2025-02", s15, [trade_15], [sess_15], None)
+        self.assertIn("15-second", month_payload.executionNotes)
+        self.assertIn("15s Structure Shift", month_payload.strategy.name)
+        self.assertEqual(OpeningSettings(triggerSeconds=15, entryStart="09:40", entryEnd="09:41").triggerSeconds, 15)
+
+    def test_execution_model_stop_buffer_range_percent_and_breakeven(self):
+        from backend.execution_model import (
+            CENT_SCALE, ExitConfig, TradePlan, apply_stop_buffer, compute_range_target, simulate_bracket_exit,
+        )
+
+        # Range target % for longs and shorts
+        self.assertEqual(compute_range_target(100 * CENT_SCALE, 200 * CENT_SCALE, 1, 50), 150 * CENT_SCALE)
+        self.assertEqual(compute_range_target(100 * CENT_SCALE, 200 * CENT_SCALE, 1, 75), 175 * CENT_SCALE)
+        self.assertEqual(compute_range_target(100 * CENT_SCALE, 200 * CENT_SCALE, -1, 75), 125 * CENT_SCALE)
+        self.assertEqual(compute_range_target(100 * CENT_SCALE, 200 * CENT_SCALE, 1, 100), 200 * CENT_SCALE)
+        self.assertEqual(compute_range_target(100 * CENT_SCALE, 200 * CENT_SCALE, -1, 100), 100 * CENT_SCALE)
+
+        # Stop buffer pushes stop away from entry
+        self.assertEqual(apply_stop_buffer(100 * CENT_SCALE, 1, 3), 97 * CENT_SCALE)
+        self.assertEqual(apply_stop_buffer(200 * CENT_SCALE, -1, 3), 203 * CENT_SCALE)
+
+        # Long bracket: entry=120, stop=100 (risk=20), target=180, breakeven at 1.0R (140)
+        plan = TradePlan(
+            side=1, signal_second=600, entry_second=605,
+            entry_price=120 * CENT_SCALE, stop_price=100 * CENT_SCALE, target_price=180 * CENT_SCALE,
+            stop_label="morning extreme", target_label="3R target",
+        )
+        cfg = ExitConfig(cutoff_second=620, cutoff_label="09:40", breakeven_at_r=1.0)
+
+        # Same-second stop + breakeven trigger: stop MUST win (zero lookahead)
+        same_sec = {
+            605: Bar(120 * CENT_SCALE, 145 * CENT_SCALE, 99 * CENT_SCALE, 135 * CENT_SCALE),
+            620: Bar(135 * CENT_SCALE, 136 * CENT_SCALE, 134 * CENT_SCALE, 135 * CENT_SCALE),
+        }
+        out_stop = simulate_bracket_exit(same_sec, plan, cfg)
+        self.assertEqual(out_stop.kind, "stop")
+        self.assertEqual(out_stop.price, 100 * CENT_SCALE)
+
+        # Surviving second hits +1R (140), next second pulls back to entry -> breakeven exit
+        be_bars = {
+            605: Bar(120 * CENT_SCALE, 142 * CENT_SCALE, 118 * CENT_SCALE, 138 * CENT_SCALE),
+            606: Bar(138 * CENT_SCALE, 139 * CENT_SCALE, 115 * CENT_SCALE, 116 * CENT_SCALE),
+            620: Bar(116 * CENT_SCALE, 117 * CENT_SCALE, 115 * CENT_SCALE, 116 * CENT_SCALE),
+        }
+        out_be = simulate_bracket_exit(be_bars, plan, cfg)
+        self.assertEqual(out_be.kind, "breakeven")
+        self.assertEqual(out_be.price, 120 * CENT_SCALE)
+        self.assertEqual(out_be.second, 606)
+
+        # Gap open worse than entry after breakeven arms -> gap_stop at worse open
+        gap_bars = {
+            605: Bar(120 * CENT_SCALE, 142 * CENT_SCALE, 118 * CENT_SCALE, 138 * CENT_SCALE),
+            606: Bar(117 * CENT_SCALE, 119 * CENT_SCALE, 115 * CENT_SCALE, 116 * CENT_SCALE),
+            620: Bar(116 * CENT_SCALE, 117 * CENT_SCALE, 115 * CENT_SCALE, 116 * CENT_SCALE),
+        }
+        out_gap = simulate_bracket_exit(gap_bars, plan, cfg)
+        self.assertEqual(out_gap.kind, "gap_stop")
+        self.assertEqual(out_gap.price, 117 * CENT_SCALE)
+
+        # End-to-end evaluate() applies stopBufferCents and targetRangePercent=75
+        day = date(2025, 2, 4)
+        seconds = {m: Bar(200 * CENT_SCALE, 200 * CENT_SCALE, 100 * CENT_SCALE, 140 * CENT_SCALE) for m in range(0, 600, 60)}
+        seconds[600] = Bar(115 * CENT_SCALE, 120 * CENT_SCALE, 110 * CENT_SCALE, 118 * CENT_SCALE)
+        seconds[605] = Bar(118 * CENT_SCALE, 126 * CENT_SCALE, 116 * CENT_SCALE, 122 * CENT_SCALE)
+        seconds[610] = Bar(122 * CENT_SCALE, 124 * CENT_SCALE, 118 * CENT_SCALE, 120 * CENT_SCALE)
+        seconds[615] = Bar(121 * CENT_SCALE, 129 * CENT_SCALE, 120 * CENT_SCALE, 128 * CENT_SCALE)
+        seconds[621] = Bar(130 * CENT_SCALE, 132 * CENT_SCALE, 129 * CENT_SCALE, 131 * CENT_SCALE)
+        seconds[660] = Bar(131 * CENT_SCALE, 176 * CENT_SCALE, 99 * CENT_SCALE, 175 * CENT_SCALE)  # dips to 99 (saved by 2c buffer -> stop=98!), hits 175 target
+        for m in range(720, 960, 60):
+            seconds[m] = Bar(175 * CENT_SCALE, 176 * CENT_SCALE, 174 * CENT_SCALE, 175 * CENT_SCALE)
+        trade, sess = evaluate(day, seconds, OpeningSettings(
+            stopMode="morning_extreme", stopBufferCents=2,
+            targetMode="or_midpoint", targetRangePercent=75, timedExit="09:45",
+        ))
+        self.assertEqual(sess.outcome, "traded")
+        self.assertEqual(trade.replay.stopPrice, 0.98)
+        self.assertEqual(trade.replay.targetPrice, 1.75)
+        self.assertEqual(trade.replay.exitKind, "target")
+
+    def test_risk_percent_sizing_and_post_exit_replay_bars(self):
+        from backend.backtests import summarize_run_settings
+        from backend.execution_model import CENT_SCALE
+
+        day = date(2025, 2, 4)
+        # 10m OR: 200 -> 100 low, close 140 (or_mid=150). Long entry at 130, stop at 100 -> $0.30/sh risk.
+        seconds = {m: Bar(200 * CENT_SCALE, 200 * CENT_SCALE, 100 * CENT_SCALE, 140 * CENT_SCALE) for m in range(0, 600, 60)}
+        seconds[600] = Bar(115 * CENT_SCALE, 120 * CENT_SCALE, 110 * CENT_SCALE, 118 * CENT_SCALE)
+        seconds[605] = Bar(118 * CENT_SCALE, 126 * CENT_SCALE, 116 * CENT_SCALE, 122 * CENT_SCALE)
+        seconds[610] = Bar(122 * CENT_SCALE, 124 * CENT_SCALE, 118 * CENT_SCALE, 120 * CENT_SCALE)
+        seconds[615] = Bar(121 * CENT_SCALE, 129 * CENT_SCALE, 120 * CENT_SCALE, 128 * CENT_SCALE)
+        seconds[621] = Bar(130 * CENT_SCALE, 132 * CENT_SCALE, 129 * CENT_SCALE, 131 * CENT_SCALE)
+        seconds[660] = Bar(131 * CENT_SCALE, 152 * CENT_SCALE, 130 * CENT_SCALE, 150 * CENT_SCALE)  # hits 150 target at 660s (09:41:00)
+        for m in range(720, 960, 60):
+            seconds[m] = Bar(150 * CENT_SCALE, 151 * CENT_SCALE, 149 * CENT_SCALE, 150 * CENT_SCALE)
+        # Post-exit candles: 1200s (+9m after exit=660) included, 1260s (+10m) included, 1320s (+11m) excluded
+        seconds[1200] = Bar(152 * CENT_SCALE, 155 * CENT_SCALE, 151 * CENT_SCALE, 154 * CENT_SCALE)
+        seconds[1260] = Bar(154 * CENT_SCALE, 156 * CENT_SCALE, 153 * CENT_SCALE, 155 * CENT_SCALE)
+        seconds[1320] = Bar(160 * CENT_SCALE, 162 * CENT_SCALE, 159 * CENT_SCALE, 161 * CENT_SCALE)
+
+        # $50,000 account, 1% risk = $500.00 budget -> floor($500 / $0.30) = 1,666 shares
+        trade, sess = evaluate(day, seconds, OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint", timedExit="09:45",
+            postExitMinutes=10, sizingMode="risk_percent", accountSizeUsd=50_000, riskPercent=1.0,
+            slippageCentsPerSharePerSide=1,
+        ))
+        self.assertEqual(sess.outcome, "traded")
+        self.assertEqual(trade.replay.shares, 1666)
+        # Gross = 1666 * $0.20 = $333.20 (33320c); slip = 2 * 1c * 1666 = 3332c; net = 29988c
+        self.assertEqual(trade.grossPnlCents, 33320)
+        self.assertEqual(trade.netPnlCents, 29988)
+        # Bars include up to exit(660) + 600 = 1260s, NOT 1320s
+        bar_offsets = [b.time - trade.replay.exitTime for b in trade.replay.bars]
+        self.assertIn(540, bar_offsets)
+        self.assertIn(600, bar_offsets)
+        self.assertNotIn(660, bar_offsets)
+
+        # Tiny budget where floor(risk / stop) == 0 -> cleanly skipped
+        _, too_wide = evaluate(day, seconds, OpeningSettings(
+            stopMode="morning_extreme", targetMode="or_midpoint", timedExit="09:45",
+            sizingMode="risk_percent", accountSizeUsd=100, riskPercent=0.1,  # $0.10 budget < $0.30/sh stop
+        ))
+        self.assertEqual(too_wide.outcome, "skipped")
+        self.assertIn("risk budget", too_wide.reason)
+
+        # Summary label describes $500 risk (1% of $50k)
+        label = summarize_run_settings({
+            "stopMode": "morning_extreme", "targetMode": "or_midpoint",
+            "sizingMode": "risk_percent", "accountSizeUsd": 50_000, "riskPercent": 1.0,
+            "slippageCentsPerSharePerSide": 1,
+        })
+        self.assertIn("$500 risk (1% of $50k)", label)
