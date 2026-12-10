@@ -22,7 +22,8 @@ function metrics(run: SavedBacktest): string[] {
   const positiveTotal = positiveDays.reduce((total, value) => total + value, 0)
   const bestThree = positiveDays.slice(0, 3).reduce((total, value) => total + value, 0)
   return [
-    run.dataset, run.pnlBasis, String(summary.tradeCount), formatUsd(summary.netPnlCents / 100),
+    run.dataset, summary.dataInstrument ?? 'Unknown', summary.executionInstrument ?? 'Unknown',
+    summary.selectedMonths == null ? '—' : String(summary.selectedMonths), run.pnlBasis, String(summary.tradeCount), formatUsd(summary.netPnlCents / 100),
     measured && measured === run.trades.length ? `${(sumR / measured).toFixed(3)}R` : '—',
     formatUsd(summary.maxDrawdownCents / 100),
     positiveTotal ? `${(100 * bestThree / positiveTotal).toFixed(1)}%` : '—',
@@ -31,12 +32,13 @@ function metrics(run: SavedBacktest): string[] {
   ]
 }
 
-const labels = ['Dataset', 'P&L basis', 'Trades', 'P&L', 'Average P&L in R', 'Max drawdown',
+const labels = ['Dataset', 'Price data', 'Execution sizing', 'Selected months', 'P&L basis', 'Trades', 'P&L', 'Average P&L in R', 'Max drawdown',
   'Best 3 days’ share of positive daily P&L', 'Covered sessions', 'Unavailable sessions']
 
 function settings(run: SavedBacktest): Record<string, unknown> {
-  return run.historical
-    ? { strategyVersion: run.strategy.version, engine: run.historical.request.engine, ...run.historical.request.settings }
+  const snapshot = run.historical ?? run.legacyQqq
+  return snapshot
+    ? { strategyVersion: run.strategy.version, engine: snapshot.request.engine, ...snapshot.request.settings }
     : { strategyVersion: run.strategy.version, ...run.strategy.parameters }
 }
 
@@ -76,10 +78,12 @@ export function RunComparison({ run, runs }: { run: SavedBacktest; runs: Backtes
   const coverageKnown = !!base?.sessions.length && !!run.sessions.length
   const coveredDates = (item: SavedBacktest) => item.sessions.filter((session) => session.outcome !== 'unavailable')
     .map((session) => session.date).sort().join(',')
-  const sameArchive = base?.historical && run.historical
-    ? base.historical.request.datasetId === run.historical.request.datasetId
-      && base.historical.archiveModifiedAt === run.historical.archiveModifiedAt
-      && base.historical.archiveSizeBytes === run.historical.archiveSizeBytes
+  const baselineArchive = base?.historical ?? base?.legacyQqq
+  const candidateArchive = run.historical ?? run.legacyQqq
+  const sameArchive = baselineArchive && candidateArchive
+    ? baselineArchive.request.datasetId === candidateArchive.request.datasetId
+      && baselineArchive.archiveModifiedAt === candidateArchive.archiveModifiedAt
+      && baselineArchive.archiveSizeBytes === candidateArchive.archiveSizeBytes
     : null
   const comparableBasis = !!base && base.pnlBasis === run.pnlBasis && run.pnlBasis !== 'unknown'
   const delta = new Map<string, string>()
@@ -115,6 +119,9 @@ export function RunComparison({ run, runs }: { run: SavedBacktest; runs: Backtes
       <p className="panel-sub">{overlap
         ? 'These date ranges overlap.'
         : 'Date ranges are separate. Check that the candidate dates were held out during development.'}</p>
+      {(base.summary.dataInstrument !== candidate.dataInstrument ||
+        base.summary.executionInstrument !== candidate.executionInstrument) &&
+        <p className="panel-sub">These runs used different price instruments or execution sizing.</p>}
       {!comparableBasis && <p className="panel-sub">P&amp;L deltas require the same known cost basis.</p>}
       {!coverageKnown && <p className="panel-sub">At least one run has no session coverage log.</p>}
       {coverageKnown && coveredDates(base) !== coveredDates(run) &&

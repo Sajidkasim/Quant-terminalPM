@@ -4,162 +4,22 @@ import type { SavedBacktest, SimulationResult } from '../types'
 
 const dollars = (cents: number) => formatUsd(cents / 100)
 
-function mulberry32(seed: number) {
-  let state = seed >>> 0
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0
-    let t = Math.imul(state ^ (state >>> 15), 1 | state)
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-}
-
-type FanData = {
-  steps: number
-  actual: number[]
-  p05: number[]
-  p50: number[]
-  p95: number[]
-  samples: number[][]
-  minVal: number
-  maxVal: number
-  baseUsd: number
-}
-
-function buildEquityFan(run: SavedBacktest, sim: SimulationResult, accountSizeUsd: number | null): FanData | null {
-  if (run.trades.length < 2) return null
+function buildEquityFan(sim: SimulationResult, accountSizeUsd: number | null) {
+  const fan = sim.equityFan
+  if (!fan) return null
   const baseUsd = accountSizeUsd ?? 0
-  const rng = mulberry32(sim.seed ^ 0x9e3779b9)
-  const pathCount = 140
-
-  const actual: number[] = [baseUsd]
-  let cum = 0
-  for (const t of run.trades) {
-    cum += t.netPnlCents
-    actual.push(baseUsd + cum / 100)
-  }
-
-  const allPaths: number[][] = []
-
-  if (sim.method === 'session-block-bootstrap-v1' && run.sessions.length >= 2) {
-    const sortedSessions = [...run.sessions].sort((a, b) => a.date.localeCompare(b.date))
-    const covered = sortedSessions.filter((s) => s.outcome !== 'unavailable')
-    const daily = new Map<string, number>()
-    for (const t of run.trades) {
-      const day = t.closedAt.slice(0, 10)
-      daily.set(day, (daily.get(day) ?? 0) + t.netPnlCents)
-    }
-    const blockLen = Math.max(1, sim.blockSessions ?? 3)
-    const blocks: number[][] = []
-    let seg: number[] = []
-    let prevMs: number | null = null
-    for (const s of sortedSessions) {
-      const curMs = Date.parse(`${s.date}T00:00:00Z`)
-      if (s.outcome === 'unavailable') {
-        seg = []
-        prevMs = curMs
-        continue
-      }
-      if (prevMs !== null && (curMs - prevMs) > 5 * 86_400_000) {
-        seg = []
-      }
-      seg.push(daily.get(s.date) ?? 0)
-      prevMs = curMs
-      if (seg.length >= blockLen) blocks.push(seg.slice(-blockLen))
-    }
-    if (blocks.length >= 2 && covered.length >= 2) {
-      // Rebuild actual on covered sessions so x-axis matches block bootstrap steps cleanly
-      const actualDaily: number[] = [baseUsd]
-      let dayCum = 0
-      for (const s of covered) {
-        dayCum += daily.get(s.date) ?? 0
-        actualDaily.push(baseUsd + dayCum / 100)
-      }
-      const nSteps = covered.length
-      for (let p = 0; p < pathCount; p++) {
-        const path: number[] = [baseUsd]
-        let runCents = 0
-        let remaining = nSteps
-        while (remaining > 0) {
-          const blk = blocks[Math.floor(rng() * blocks.length)]
-          const take = Math.min(remaining, blk.length)
-          for (let j = 0; j < take; j++) {
-            runCents += blk[j]
-            path.push(baseUsd + runCents / 100)
-          }
-          remaining -= take
-        }
-        allPaths.push(path)
-      }
-      return summarizeFan(actualDaily, allPaths, baseUsd)
-    }
-  }
-
-  // Trade-order shuffle (default)
-  const pnls = run.trades.map((t) => t.netPnlCents)
-  for (let p = 0; p < pathCount; p++) {
-    const copy = pnls.slice()
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1))
-      const tmp = copy[i]
-      copy[i] = copy[j]
-      copy[j] = tmp
-    }
-    const path: number[] = [baseUsd]
-    let runCents = 0
-    for (let i = 0; i < copy.length; i++) {
-      runCents += copy[i]
-      path.push(baseUsd + runCents / 100)
-    }
-    allPaths.push(path)
-  }
-  return summarizeFan(actual, allPaths, baseUsd)
+  const usd = (path: number[]) => path.map((cents) => baseUsd + cents / 100)
+  const actual = usd(fan.actual)
+  const p05 = usd(fan.p05)
+  const p50 = usd(fan.p50)
+  const p95 = usd(fan.p95)
+  const samples = fan.samples.map(usd)
+  const all = [...actual, ...p05, ...p95, ...samples.flat()]
+  return { indices: fan.indices, horizon: fan.indices.at(-1) ?? 0, actual, p05, p50, p95, samples,
+    minVal: Math.min(...all), maxVal: Math.max(...all), baseUsd }
 }
 
-function summarizeFan(actual: number[], allPaths: number[][], baseUsd: number): FanData {
-  const totalSteps = actual.length
-  const MAX_VISUAL_STEPS = 240
-  const indices: number[] = []
-  if (totalSteps <= MAX_VISUAL_STEPS) {
-    for (let i = 0; i < totalSteps; i++) indices.push(i)
-  } else {
-    for (let k = 0; k < MAX_VISUAL_STEPS - 1; k++) {
-      indices.push(Math.round((k * (totalSteps - 1)) / (MAX_VISUAL_STEPS - 1)))
-    }
-    indices.push(totalSteps - 1)
-  }
-  const sampledActual = indices.map((s) => actual[s])
-  const sampledPaths = allPaths.slice(0, 22).map((p) => indices.map((s) => p[s]))
-  const p05: number[] = []
-  const p50: number[] = []
-  const p95: number[] = []
-  let minVal = Math.min(...sampledActual, baseUsd)
-  let maxVal = Math.max(...sampledActual, baseUsd)
-
-  for (const s of indices) {
-    const col = allPaths.map((p) => p[s]).sort((a, b) => a - b)
-    const v05 = col[Math.floor(0.05 * (col.length - 1))]
-    const v50 = col[Math.floor(0.50 * (col.length - 1))]
-    const v95 = col[Math.floor(0.95 * (col.length - 1))]
-    p05.push(v05)
-    p50.push(v50)
-    p95.push(v95)
-    minVal = Math.min(minVal, col[0])
-    maxVal = Math.max(maxVal, col[col.length - 1])
-  }
-  const pad = Math.max(50, (maxVal - minVal) * 0.08)
-  return {
-    steps: indices.length,
-    actual: sampledActual,
-    p05,
-    p50,
-    p95,
-    samples: sampledPaths,
-    minVal: minVal - pad,
-    maxVal: maxVal + pad,
-    baseUsd,
-  }
-}
+type FanData = NonNullable<ReturnType<typeof buildEquityFan>>
 
 export function MonteCarloCharts({
   run,
@@ -171,7 +31,7 @@ export function MonteCarloCharts({
   accountSizeUsd: number | null
 }) {
   const [hoveredBin, setHoveredBin] = useState<number | null>(null)
-  const fan = useMemo(() => buildEquityFan(run, simulation, accountSizeUsd), [run, simulation, accountSizeUsd])
+  const fan = useMemo(() => buildEquityFan(simulation, accountSizeUsd), [simulation, accountSizeUsd])
 
   const histDd = run.summary.maxDrawdownCents
   const pctOfAcct = (cents: number) =>
@@ -208,7 +68,7 @@ export function MonteCarloCharts({
   const toFanPts = (series: number[], f: FanData) =>
     series
       .map((val, idx) => {
-        const x = fPadL + (idx / Math.max(1, f.steps - 1)) * fPlotW
+        const x = fPadL + (f.indices[idx] / Math.max(1, f.horizon)) * fPlotW
         const y = fPadT + (1 - (val - f.minVal) / Math.max(1, f.maxVal - f.minVal)) * fPlotH
         return `${x.toFixed(1)},${y.toFixed(1)}`
       })
@@ -217,13 +77,13 @@ export function MonteCarloCharts({
   const fanBandPath = useMemo(() => {
     if (!fan) return ''
     const top = fan.p95.map((val, idx) => {
-      const x = fPadL + (idx / Math.max(1, fan.steps - 1)) * fPlotW
+      const x = fPadL + (fan.indices[idx] / Math.max(1, fan.horizon)) * fPlotW
       const y = fPadT + (1 - (val - fan.minVal) / Math.max(1, fan.maxVal - fan.minVal)) * fPlotH
       return `${idx === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`
     })
     const bot = [...fan.p05].reverse().map((val, revIdx) => {
-      const idx = fan.steps - 1 - revIdx
-      const x = fPadL + (idx / Math.max(1, fan.steps - 1)) * fPlotW
+      const idx = fan.indices.length - 1 - revIdx
+      const x = fPadL + (fan.indices[idx] / Math.max(1, fan.horizon)) * fPlotW
       const y = fPadT + (1 - (val - fan.minVal) / Math.max(1, fan.maxVal - fan.minVal)) * fPlotH
       return `L${x.toFixed(1)},${y.toFixed(1)}`
     })
@@ -370,6 +230,7 @@ export function MonteCarloCharts({
           </svg>
         </div>
 
+        {!fan && <p className="panel-sub">Run the simulation again to show equity paths.</p>}
         {fan && (
           <div className="mc-chart-card">
             <div className="mc-chart-head">
@@ -377,8 +238,8 @@ export function MonteCarloCharts({
                 <h3>Simulated equity paths</h3>
                 <p className="panel-sub mono">
                   {simulation.method === 'trade-order-shuffle-v1'
-                    ? `Reshuffled ${run.trades.length} trades · P05–P95 band + 22 sample paths`
-                    : `${simulation.blockSessions ?? 3}-session blocks · P05–P95 band + 22 sample paths`}
+                    ? `Reshuffled ${run.trades.length} trades · P05–P95 band + ${fan.samples.length} sample paths`
+                    : `${simulation.blockSessions ?? 3}-session blocks · P05–P95 band + ${fan.samples.length} sample paths`}
                 </p>
               </div>
               <div className="mc-legend mono">
@@ -411,7 +272,7 @@ export function MonteCarloCharts({
 
               <text x={fPadL} y={fanH - 8} textAnchor="start" className="mc-axis-text">Start</text>
               <text x={fanW - fPadR} y={fanH - 8} textAnchor="end" className="mc-axis-text">
-                {simulation.method === 'session-block-bootstrap-v1' ? `Session ${fan.steps - 1}` : `Trade ${fan.steps - 1}`}
+                {simulation.method === 'session-block-bootstrap-v1' ? `Session ${fan.horizon}` : `Trade ${fan.horizon}`}
               </text>
             </svg>
           </div>

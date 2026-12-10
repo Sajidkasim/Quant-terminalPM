@@ -69,11 +69,25 @@ def active_front_month_symbol(day: date, root: str = "NQ") -> str:
     raise ValueError(f"Could not resolve CME quarterly contract for {day}.")
 
 
-def resolve_contract_for_day(header: Metadata, day: date) -> tuple[Optional[str], Optional[int], str]:
+def archive_contracts(header: Metadata) -> list[str]:
+    supported = SUPPORTED_CONTINUOUS if str(header.stype_in) == "continuous" else SUPPORTED_PARENTS
+    return sorted({symbol.split(".")[0] for symbol in header.symbols if symbol in supported})
+
+
+def choose_data_contract(available: list[str], requested: str, allow_proxy: bool) -> str:
+    if requested in available:
+        return requested
+    if len(available) == 1 and allow_proxy:
+        return available[0]
+    raise ValueError(f"Native {requested} replay needs a matching archive. Select a matching archive or explicitly enable proxy sizing.")
+
+
+def resolve_contract_for_day(header: Metadata, day: date, data_contract: Optional[str] = None) -> tuple[Optional[str], Optional[int], str]:
     """Resolve the single outright contract symbol and Databento instrument_id valid on day."""
     stype = str(header.stype_in)
     if stype == "continuous":
-        continuous = next((sym for sym in SUPPORTED_CONTINUOUS if header.mappings.get(sym)), None)
+        continuous = next((sym for sym in SUPPORTED_CONTINUOUS if header.mappings.get(sym)
+                           and (data_contract is None or sym.split(".")[0] == data_contract)), None)
         if continuous is None:
             return None, None, "The archive has no supported NQ/MNQ continuous mapping."
         ids = {
@@ -87,7 +101,7 @@ def resolve_contract_for_day(header: Metadata, day: date) -> tuple[Optional[str]
             return None, None, f"The archive has no {continuous} instrument mapping for this session."
         return continuous, next(iter(ids)), ""
 
-    root = "MNQ" if "MNQ.FUT" in header.symbols and "NQ.FUT" not in header.symbols else "NQ"
+    root = data_contract or ("MNQ" if "MNQ.FUT" in header.symbols and "NQ.FUT" not in header.symbols else "NQ")
     raw_symbol = active_front_month_symbol(day, root=root)
     mappings = header.mappings.get(raw_symbol, [])
     ids = {
@@ -541,6 +555,7 @@ def read_sessions(path: Path, days: list[date], settings: OpeningSettings,
     """Yield (day, second_bars, unavailable_reason, contract_symbol) for each scheduled session."""
     cutoff = opening_offset(settings.timedExit)
     degraded_dates = load_degraded_dates(path)
+    data_contract = choose_data_contract(archive_contracts(header), settings.contract, settings.allowProxy)
     with closing(read_bars(path)) as records:
         pending = next(records, None)
         for day in days:
@@ -552,7 +567,7 @@ def read_sessions(path: Path, days: list[date], settings: OpeningSettings,
             if close_minute is None or minute_of_day(settings.timedExit) > close_minute:
                 yield day, {}, "The scheduled early close precedes the configured cutoff.", ""
                 continue
-            contract_symbol, inst_id, err = resolve_contract_for_day(header, day)
+            contract_symbol, inst_id, err = resolve_contract_for_day(header, day, data_contract)
             if err or inst_id is None:
                 yield day, {}, err or "The archive has no front-month NQ instrument mapping for this session.", contract_symbol or ""
                 continue
@@ -696,6 +711,10 @@ def execute_months(path: Path, months: list[str], settings: OpeningSettings,
             all_trades.append(trade)
         progress(done, len(days))
     snapshot = snapshots.get(ordered_months[0]) if snapshots else None
+    if snapshot is not None:
+        snapshot = snapshot.model_copy(update={
+            "dataContract": choose_data_contract(archive_contracts(header), settings.contract, settings.allowProxy),
+        })
     return [build_run(path, ordered_months, settings, all_trades, all_coverage, snapshot)]
 
 
@@ -718,7 +737,11 @@ def run_request(path: Path, request: HistoricalRunRequest, batch_id: str,
 
 
 def replay(path: Path) -> BacktestCreate:
-    return execute_months(path, ["2022-06"], DEFAULT_SETTINGS, lambda done, total: None, {})[0]
+    meta = archive_header(path)
+    roots = archive_contracts(meta)
+    contract = DEFAULT_SETTINGS.contract if DEFAULT_SETTINGS.contract in roots else roots[0]
+    settings = DEFAULT_SETTINGS.model_copy(update={"contract": contract})
+    return execute_months(path, ["2022-06"], settings, lambda done, total: None, {})[0]
 
 
 def main() -> None:

@@ -15,7 +15,7 @@ from .execution_model import NQ_TICK_SCALE, round_tick_away
 from .historical_bars import PRICE_SCALE
 from .nq_structure_shift import (
     Exit, PlannedTrade, archive_fingerprint, archive_header, build_run,
-    plan_session, read_sessions, record_trade, scheduled_days,
+    plan_session, read_sessions, record_trade, scheduled_days, archive_contracts, choose_data_contract,
 )
 
 DEFAULT_RUNTIME = Path(__file__).resolve().parents[1] / "data" / "lean-runtime"
@@ -230,6 +230,7 @@ def run_lean(path: Path, request: HistoricalRunRequest, batch_id: str,
     snapshot = HistoricalRunSnapshot(
         batchId=batch_id, month=request.months[0], request=request,
         archiveSizeBytes=before.st_size, archiveModifiedAt=str(before.st_mtime_ns),
+        dataContract=choose_data_contract(archive_contracts(header), settings.contract, settings.allowProxy),
     )
     run = build_run(path, request.months, settings, all_trades, [coverage[day] for day in days], snapshot)
     return [run.model_copy(update={

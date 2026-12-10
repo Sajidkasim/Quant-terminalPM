@@ -51,6 +51,7 @@ SizingMode = Literal["fixed_contracts", "risk_percent"]
 
 class OpeningSettings(BacktestModel):
     contract: ContractCode = "MNQ"
+    allowProxy: bool = False
     entryStart: Clock = "09:40"
     entryEnd: Clock = "09:45"
     triggerSeconds: TriggerInterval = 5
@@ -117,6 +118,23 @@ class HistoricalRunSnapshot(BacktestModel):
     request: HistoricalRunRequest
     archiveSizeBytes: int
     archiveModifiedAt: str
+    dataContract: Optional[ContractCode] = None
+
+
+class LegacyQqqRequest(BacktestModel):
+    engine: BacktestEngineId = "primus-python"
+    strategy: Literal["qqq-opening-structure-shift-v1"]
+    datasetId: str
+    months: list[Month]
+    settings: dict[ParameterName, Optional[Parameter]]
+
+
+class LegacyQqqSnapshot(BacktestModel):
+    batchId: str
+    month: Month
+    request: LegacyQqqRequest
+    archiveSizeBytes: int
+    archiveModifiedAt: str
 
 
 class StrategySnapshot(BacktestModel):
@@ -135,6 +153,18 @@ class BacktestConfig(BacktestModel):
     currency: Literal["USD"] = "USD"
     pnlBasis: Literal["net", "gross", "unknown"] = "unknown"
     historical: Optional[HistoricalRunSnapshot] = None
+    legacyQqq: Optional[LegacyQqqSnapshot] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_qqq(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        snapshot = data.get("historical")
+        request = snapshot.get("request") if isinstance(snapshot, dict) else None
+        if isinstance(request, dict) and request.get("strategy") == "qqq-opening-structure-shift-v1":
+            return {**data, "historical": None, "legacyQqq": snapshot}
+        return data
 
     @model_validator(mode="after")
     def validate_period(self) -> "BacktestConfig":
@@ -258,7 +288,31 @@ class RunSummary(BacktestModel):
     coveredSessions: Optional[int] = None
     unavailableSessions: Optional[int] = None
     settingsLabel: Optional[str] = None
+    selectedMonths: Optional[int] = None
+    dataInstrument: Optional[str] = None
+    executionInstrument: Optional[str] = None
     saved: bool = True
+
+
+def snapshot_labels(raw: dict) -> dict[str, object]:
+    snapshot = raw.get("historical") or raw.get("legacyQqq") or {}
+    request = snapshot.get("request") or {}
+    settings = request.get("settings") or {}
+    months = request.get("months") or []
+    execution = settings.get("contract")
+    data = snapshot.get("dataContract")
+    if request.get("strategy") == "qqq-opening-structure-shift-v1":
+        data = execution = "QQQ"
+    if execution in CONTRACT_MULTIPLIERS and not data:
+        # Older futures runs preserve source expiries in trade symbols like MNQ (NQH6).
+        for trade in raw.get("trades") or []:
+            symbol = trade.get("symbol", "")
+            match = re.search(r"\((MNQ|NQ)[.HMUZ]", symbol)
+            if match:
+                data = match.group(1)
+                break
+    return {"selectedMonths": len(months) or None,
+            "dataInstrument": data, "executionInstrument": execution}
 
 
 def summarize_run_settings(
@@ -392,6 +446,15 @@ class DrawdownBin(BacktestModel):
     count: int
 
 
+class SimulationEquityFan(BacktestModel):
+    indices: list[int]
+    actual: list[int]
+    p05: list[int]
+    p50: list[int]
+    p95: list[int]
+    samples: list[list[int]]
+
+
 class SimulationResult(BacktestModel):
     method: SimulationMethod = "trade-order-shuffle-v1"
     blockSessions: Optional[int] = None
@@ -404,6 +467,7 @@ class SimulationResult(BacktestModel):
     p95DrawdownCents: int
     worstSampledDrawdownCents: int
     bins: list[DrawdownBin]
+    equityFan: Optional[SimulationEquityFan] = None
 
 
 class BacktestMetrics(BacktestModel):
@@ -475,6 +539,9 @@ def build_backtest_detail(
     metrics = performance(run)
     amounts = [trade.netPnlCents for trade in trades]
     gross = sum(trade.grossPnlCents for trade in trades if trade.grossPnlCents is not None)
+    labels = snapshot_labels({"historical": run.historical.model_dump() if run.historical else None,
+                              "legacyQqq": run.legacyQqq.model_dump() if run.legacyQqq else None,
+                              "trades": [{"symbol": trade.symbol} for trade in trades]})
     summary = RunSummary(
         id=run_id,
         createdAt=created_at,
@@ -485,16 +552,17 @@ def build_backtest_detail(
         tradeCount=len(trades),
         netPnlCents=sum(amounts),
         maxDrawdownCents=max_drawdown(amounts),
-        batchId=run.historical.batchId if run.historical else None,
-        grossPnlCents=gross if run.historical else None,
+        batchId=(run.historical or run.legacyQqq).batchId if (run.historical or run.legacyQqq) else None,
+        grossPnlCents=gross if (run.historical or run.legacyQqq) else None,
         wins=metrics.wins,
         coveredSessions=metrics.coveredSessions if run.sessions else None,
         unavailableSessions=metrics.unavailableSessions if run.sessions else None,
         settingsLabel=summarize_run_settings(
             run.strategy.parameters,
-            engine=run.historical.request.engine if run.historical else None,
+            engine=(run.historical or run.legacyQqq).request.engine if (run.historical or run.legacyQqq) else None,
         ),
         saved=saved,
+        **labels,
     )
     detail = BacktestDetail(**run.model_dump(), summary=summary, metrics=metrics)
     return run, detail
@@ -540,16 +608,49 @@ def max_drawdown(pnl: Iterable[int]) -> int:
     return drawdown
 
 
+class EquityFan:
+    """Keep at most 241 equity points per trial for the report."""
+
+    def __init__(self, changes: list[int]) -> None:
+        intervals = min(240, len(changes))
+        self.indices = [index * len(changes) // intervals for index in range(intervals + 1)]
+        self.actual = self.curve(changes)
+        self.trials: list[list[int]] = []
+
+    def curve(self, changes: Iterable[int]) -> list[int]:
+        points = [0]
+        equity = 0
+        for index, change in enumerate(changes, 1):
+            equity += change
+            if index == self.indices[len(points)]:
+                points.append(equity)
+        return points
+
+    def result(self) -> SimulationEquityFan:
+        columns = [sorted(column) for column in zip(*self.trials)]
+
+        def band(percentile: int) -> list[int]:
+            rank = (percentile * len(self.trials) + 99) // 100 - 1
+            return [column[rank] for column in columns]
+
+        return SimulationEquityFan(
+            indices=self.indices, actual=self.actual, p05=band(5), p50=band(50), p95=band(95),
+            samples=self.trials[:22],
+        )
+
+
 def simulate_trade_order(pnl: list[int], settings: SimulationRequest) -> SimulationResult:
     if len(pnl) < 2:
         raise ValueError("At least two closed trades are needed to reshuffle their order.")
     generator = Random(settings.seed)
     path = pnl.copy()
+    fan = EquityFan(pnl)
     values = []
     for _ in range(settings.trials):
         generator.shuffle(path)
         values.append(max_drawdown(path))
-    return simulation_result(values, settings)
+        fan.trials.append(fan.curve(path))
+    return simulation_result(values, settings).model_copy(update={"equityFan": fan.result()})
 
 
 def simulate_backtest(run: BacktestCreate, settings: SimulationRequest) -> SimulationResult:
@@ -582,22 +683,26 @@ def simulate_backtest(run: BacktestCreate, settings: SimulationRequest) -> Simul
     if len(blocks) < 2 or not any(any(block) for block in blocks):
         raise ValueError("Not enough consecutive covered sessions with trade data for this block length. Try a shorter block.")
     generator = Random(settings.seed)
-    drawdowns, endings = [], []
+    fan = EquityFan([sum(daily.get(session.date, [])) for session in sessions if session.outcome != "unavailable"])
+    drawdowns = []
     for _ in range(settings.trials):
         remaining = covered
         path: list[int] = []
+        daily_path = []
         while remaining > 0:
-            block = generator.choice(blocks)
-            path.extend(amount for day in block[:remaining] for amount in day)
+            block = generator.choice(blocks)[:remaining]
+            path.extend(amount for day in block for amount in day)
+            daily_path.extend(sum(day) for day in block)
             remaining -= len(block)
         drawdowns.append(max_drawdown(path))
-        endings.append(sum(path))
-    endings.sort()
+        fan.trials.append(fan.curve(daily_path))
+    equity_fan = fan.result()
     return simulation_result(drawdowns, settings).model_copy(update={
         "blockSessions": settings.blockSessions,
-        "p05EndingPnlCents": endings[(5 * len(endings) + 99) // 100 - 1],
-        "medianEndingPnlCents": endings[(50 * len(endings) + 99) // 100 - 1],
-        "p95EndingPnlCents": endings[(95 * len(endings) + 99) // 100 - 1],
+        "equityFan": equity_fan,
+        "p05EndingPnlCents": equity_fan.p05[-1],
+        "medianEndingPnlCents": equity_fan.p50[-1],
+        "p95EndingPnlCents": equity_fan.p95[-1],
     })
 
 

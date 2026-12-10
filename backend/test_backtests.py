@@ -8,7 +8,7 @@ from backend.equity_calendar import session_close
 from backend.historical_bars import Bar
 from backend.nq_structure_shift import (
     CUTOFF, Entry, active_front_month_symbol, aggregate, evaluate, find_entry, find_exit,
-    resolve_contract_for_day, scheduled_days,
+    choose_data_contract, resolve_contract_for_day, scheduled_days,
 )
 
 
@@ -23,6 +23,11 @@ class AnalysisTests(unittest.TestCase):
         result = simulate_trade_order(pnl, SimulationRequest(trials=100))
         self.assertEqual(pnl, [-10, -20])
         self.assertEqual(result.p95DrawdownCents, 30)
+        fan = result.equityFan
+        self.assertIsNotNone(fan)
+        self.assertEqual(fan.indices, [0, 1, 2])
+        self.assertEqual(fan.actual, [0, -10, -30])
+        self.assertTrue(all(max_drawdown([path[1], path[2] - path[1]]) == 30 for path in fan.samples))
         self.assertEqual([(item.fromCents, item.toCents, item.count) for item in result.bins], [(30, 30, 100)])
         with self.assertRaisesRegex(ValueError, "At least two"):
             simulate_trade_order([10], SimulationRequest())
@@ -49,6 +54,13 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(sum(bucket.count for bucket in actual.bins), 100)
         self.assertGreaterEqual(actual.worstSampledDrawdownCents, 150)
         self.assertLess(actual.p05EndingPnlCents, actual.p95EndingPnlCents)
+        fan = actual.equityFan
+        self.assertIsNotNone(fan)
+        self.assertEqual(fan.indices, [0, 1, 2, 3])
+        self.assertEqual(fan.actual, [0, -50, -50, 150])
+        self.assertEqual(fan.p05[-1], actual.p05EndingPnlCents)
+        self.assertEqual(fan.p50[-1], actual.medianEndingPnlCents)
+        self.assertEqual(fan.p95[-1], actual.p95EndingPnlCents)
         with self.assertRaisesRegex(ValueError, "consecutive covered sessions"):
             simulate_backtest(run, request.model_copy(update={"blockSessions": 2}))
 
@@ -555,6 +567,12 @@ class StructureShiftTests(unittest.TestCase):
         self.assertTrue(capped_lean_label.startswith("LEAN · NQ ($20/pt)"))
         self.assertIn("max 5 ct", capped_lean_label)
 
+    def test_archive_contract_selection_requires_explicit_proxy_and_prefers_native(self):
+        self.assertEqual(choose_data_contract(["MNQ", "NQ"], "MNQ", True), "MNQ")
+        self.assertEqual(choose_data_contract(["NQ"], "MNQ", True), "NQ")
+        with self.assertRaisesRegex(ValueError, "Native MNQ"):
+            choose_data_contract(["NQ"], "MNQ", False)
+
     def test_lean_runner_serialization_validation_and_zero_trade_skip(self):
         import json
         import tempfile
@@ -596,7 +614,7 @@ class StructureShiftTests(unittest.TestCase):
             datasetId="a" * 64,
             months=["2022-06"],
             settings=OpeningSettings(
-                contract="MNQ", stopMode="morning_extreme", targetMode="or_midpoint", timedExit="09:45",
+                contract="MNQ", allowProxy=True, stopMode="morning_extreme", targetMode="or_midpoint", timedExit="09:45",
                 sizingMode="risk_percent", accountSizeUsd=50_000, riskPercent=1.0,
                 maxContracts=10, breakevenAtR=0.5, feeCentsPerContractPerSide=62, slippageTicksPerSide=1,
             ),
@@ -619,7 +637,7 @@ class StructureShiftTests(unittest.TestCase):
             def run_with_fills(fills, day_bars=seconds):
                 with (
                     patch("backend.lean_runner.runtime_path", return_value=runtime),
-                    patch("backend.lean_runner.archive_header", return_value=MagicMock()),
+                    patch("backend.lean_runner.archive_header", return_value=MagicMock(stype_in="parent", symbols=["NQ.FUT"])),
                     patch("backend.lean_runner.scheduled_days", return_value=[day]),
                     patch("backend.lean_runner.read_sessions", return_value=iter([(day, day_bars, "", "NQM2")])),
                     patch("backend.lean_runner.launch", return_value=fills) as mock_launch,
@@ -632,6 +650,7 @@ class StructureShiftTests(unittest.TestCase):
             self.assertEqual(len(runs), 1)
             replay = runs[0].trades[0].replay
             self.assertEqual(runs[0].trades[0].symbol, "MNQ (NQM2)")
+            self.assertEqual(runs[0].historical.dataContract, "NQ")
             self.assertEqual(replay.shares, 10)
             self.assertEqual(replay.pointMultiplier, 2)
             self.assertEqual(replay.modeledEntryAt - replay.entryTime, 1)
@@ -667,7 +686,7 @@ class StructureShiftTests(unittest.TestCase):
         # Multi-month execute_months() returns 1 unified run spanning periodStart..periodEnd
         from backend.nq_structure_shift import execute_months
         with (
-            patch("backend.nq_structure_shift.archive_header", return_value=MagicMock()),
+            patch("backend.nq_structure_shift.archive_header", return_value=MagicMock(stype_in="parent", symbols=["NQ.FUT"])),
             patch("backend.nq_structure_shift.scheduled_days", side_effect=lambda m: [date(2022, 5, 2)] if m == "2022-05" else [date(2022, 6, 7)]),
             patch("backend.nq_structure_shift.read_sessions", return_value=iter([
                 (date(2022, 5, 2), seconds, "", "NQM2"),
@@ -676,7 +695,7 @@ class StructureShiftTests(unittest.TestCase):
         ):
             unified = execute_months(
                 Path("nq.dbn.zst"), ["2022-05", "2022-06"],
-                OpeningSettings(timedExit="09:45"), lambda d, t: None, {},
+                OpeningSettings(timedExit="09:45", allowProxy=True), lambda d, t: None, {},
             )
             self.assertEqual(len(unified), 1)
             self.assertEqual((unified[0].periodStart, unified[0].periodEnd), ("2022-05-01", "2022-06-30"))
@@ -766,7 +785,7 @@ class StructureShiftTests(unittest.TestCase):
         req = HistoricalRunRequest(
             engine="lean", datasetId="a" * 64, months=["2021-06", "2022-06"],
             settings=OpeningSettings(
-                stopMode="morning_extreme", targetMode="fixed_rr", minRewardRisk=1.0, timedExit="09:45",
+                stopMode="morning_extreme", targetMode="fixed_rr", minRewardRisk=1.0, timedExit="09:45", allowProxy=True,
             ),
         )
         with TemporaryDirectory() as tmp:
@@ -789,7 +808,7 @@ class StructureShiftTests(unittest.TestCase):
 
             with (
                 patch("backend.lean_runner.runtime_path", return_value=runtime),
-                patch("backend.lean_runner.archive_header", return_value=MagicMock()),
+                patch("backend.lean_runner.archive_header", return_value=MagicMock(stype_in="parent", symbols=["NQ.FUT"])),
                 patch("backend.lean_runner.scheduled_days", side_effect=lambda m: [d1] if m == "2021-06" else [d2]),
                 patch("backend.lean_runner.read_sessions", return_value=iter([
                     (d1, seconds, "", "NQM1"),

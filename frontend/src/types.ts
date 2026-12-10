@@ -182,6 +182,9 @@ export type BacktestSummary = {
   coveredSessions: number | null
   unavailableSessions: number | null
   settingsLabel: string | null
+  selectedMonths: number | null
+  dataInstrument: string | null
+  executionInstrument: string | null
   saved: boolean
 }
 
@@ -195,6 +198,7 @@ export type SizingMode = 'fixed_contracts' | 'risk_percent'
 
 export type OpeningSettings = {
   contract: ContractCode
+  allowProxy: boolean
   entryStart: string
   entryEnd: string
   triggerSeconds: TriggerInterval
@@ -254,7 +258,7 @@ export type StrategyCatalogEntry = {
 export type BacktestOptions = {
   engines: { id: BacktestEngineId; name: string; available: boolean; detail: string }[]
   settings: OpeningSettings
-  datasets: { id: string; label: string; archiveSizeBytes: number; archiveModifiedAt: string; months: { month: string; coverage: 'in-range' | 'partial' | 'outside-range' }[] }[]
+  datasets: { id: string; label: string; dataContracts: ContractCode[]; archiveSizeBytes: number; archiveModifiedAt: string; months: { month: string; coverage: 'in-range' | 'partial' | 'outside-range' }[] }[]
   strategies: StrategyCatalogEntry[]
   blueprintPath: string
 }
@@ -299,6 +303,7 @@ export type SimulationResult = {
   p95DrawdownCents: number
   worstSampledDrawdownCents: number
   bins: { fromCents: number; toCents: number; count: number }[]
+  equityFan?: { indices: number[]; actual: number[]; p05: number[]; p50: number[]; p95: number[]; samples: number[][] } | null
 }
 
 export type ReplayBar = { time: number; open: number; high: number; low: number; close: number }
@@ -359,5 +364,6 @@ export type SavedBacktest = Omit<BacktestImport, 'tradeCsv'> & {
   sessions: { date: string; outcome: 'traded' | 'skipped' | 'unavailable'; reason: string }[]
   metrics: BacktestMetrics
   simulation: SimulationResult | null
-  historical: { batchId: string; month: string; request: HistoricalRunRequest; archiveSizeBytes: number; archiveModifiedAt: string } | null
+  historical: { batchId: string; month: string; request: HistoricalRunRequest; archiveSizeBytes: number; archiveModifiedAt: string; dataContract: ContractCode | null } | null
+  legacyQqq: { batchId: string; month: string; request: Omit<HistoricalRunRequest, 'settings'> & { settings: Record<string, unknown> }; archiveSizeBytes: number; archiveModifiedAt: string } | null
 }

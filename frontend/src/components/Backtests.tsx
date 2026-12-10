@@ -254,6 +254,15 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
     })
   }
 
+  function selectFromHistory(id: string) {
+    setDetailError('')
+    setActionError('')
+    setSelected(id)
+    const result = document.getElementById('selected-backtest-result')
+    result?.focus({ preventScroll: true })
+    result?.scrollIntoView({ block: 'start' })
+  }
+
   async function editRunFromList(item: BacktestSummary) {
     setActionError('')
     setDetailError('')
@@ -482,9 +491,27 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
 
       {savedRuns && allRuns.length > 0 && (
         <>
-          <section className="panel runs-library" aria-label="Backtest runs">
+          <div id="selected-backtest-result" tabIndex={-1}>
+          {run?.summary.id === selected ? (
+            <div className="selected-backtest-result">
+              {compareOpen && <RunComparison key={selected} run={run} runs={allRuns} />}
+              <RunDetails
+                key={selected}
+                run={run}
+                compareOpen={compareOpen}
+                onToggleCompare={() => setCompareOpen((v) => !v)}
+                onExportCsv={run.trades.length > 0 ? exportCsv : undefined}
+                onSaveDraft={!run.summary.saved ? () => void saveDraft(run.summary.id) : undefined}
+                savingDraft={savingId === run.summary.id}
+                onPlanBot={() => onPlanBot(run.summary)}
+              />
+            </div>
+          ) : !detailError && <p role="status">Loading run…</p>}
+          </div>
+
+          <details className="panel desk-details runs-library">
+            <summary>Run history ({allRuns.length})</summary>
             <div className="panel-header runs-library-head">
-              <h2>Backtest runs</h2>
               <div className="row-actions">
                 {runStrategies.length > 1 && (
                   <select
@@ -536,13 +563,11 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
                       tabIndex={0}
                       aria-selected={isActive}
                       className={`run-card-row${isActive ? ' run-card-row-active' : ''}`}
-                      onClick={() => { setDetailError(''); setActionError(''); setSelected(item.id) }}
+                      onClick={() => selectFromHistory(item.id)}
                       onKeyDown={(event) => {
-                        if (event.key === 'Enter' || event.key === ' ') {
+                        if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                           event.preventDefault()
-                          setDetailError('')
-                          setActionError('')
-                          setSelected(item.id)
+                          selectFromHistory(item.id)
                         }
                       }}
                     >
@@ -554,7 +579,10 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
                           <strong className="run-card-strategy">{item.strategyName}</strong>
                           <span className="run-card-sep" aria-hidden="true">·</span>
                           <span className="run-card-period">{span.label}</span>
-                          <span className="run-card-span mono">{span.shortSpan}</span>
+                          {item.selectedMonths != null && <span className="run-card-span mono">{item.selectedMonths} selected {item.selectedMonths === 1 ? 'month' : 'months'}</span>}
+                          {item.coveredSessions != null && <span className="run-card-span mono">{item.coveredSessions} covered sessions</span>}
+                          {item.dataInstrument && item.executionInstrument && item.dataInstrument !== item.executionInstrument &&
+                            <span className="status-pill status-pill-draft">{item.dataInstrument} → {item.executionInstrument} proxy</span>}
                         </div>
                         {tags.length > 0 && (
                           <div className="run-tag-strip mono">
@@ -604,10 +632,10 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
                                 setDeleteError('')
                                 setConfirmClear('one')
                               }}>Delete</button>
-                            <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction}
+                            {item.executionInstrument !== 'QQQ' && <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction}
                               onClick={() => void editRunFromList(item)}>
                               {editingRunId === item.id ? 'Loading…' : 'Edit'}
-                            </button>
+                            </button>}
                           </>
                         )}
                       </div>
@@ -616,23 +644,7 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
                 })}
               </div>
             )}
-          </section>
-
-          {run?.summary.id === selected ? (
-            <>
-              {compareOpen && <RunComparison key={selected} run={run} runs={allRuns} />}
-              <RunDetails
-                key={selected}
-                run={run}
-                compareOpen={compareOpen}
-                onToggleCompare={() => setCompareOpen((v) => !v)}
-                onExportCsv={run.trades.length > 0 ? exportCsv : undefined}
-                onSaveDraft={!run.summary.saved ? () => void saveDraft(run.summary.id) : undefined}
-                savingDraft={savingId === run.summary.id}
-                onPlanBot={() => onPlanBot(run.summary)}
-              />
-            </>
-          ) : !detailError && <p role="status">Loading run…</p>}
+          </details>
         </>
       )}
 
@@ -1177,11 +1189,14 @@ function RunDetails({
   ]
   const maxAbsMonthNet = Math.max(1, ...yearMonths.map((row) => Math.abs(row.netCents)))
   const maxAbsYearNet = Math.max(1, ...yearlyRows.map((row) => Math.abs(row.netCents)))
+  const totalMonths = summary.selectedMonths
+  const hasProxyPrices = summary.dataInstrument && summary.executionInstrument &&
+    summary.dataInstrument !== summary.executionInstrument
   const activeScopeLabel = activeMonth
     ? monthLabel(activeMonth)
     : activeYear
       ? activeYear
-      : `${periodSpan.label} · ${periodSpan.shortSpan}`
+      : totalMonths != null ? `${totalMonths} selected ${totalMonths === 1 ? 'month' : 'months'}` : periodSpan.label
 
   const enrichedTrades = useMemo(() => scopedTrades.map((item, index) => {
     const rep = item.replay
@@ -1331,10 +1346,14 @@ function RunDetails({
           </div>
           <p className="panel-sub mono">
             {compactSummaryLine || strategy.name}
-            {scopedSessions.length > 0 && ` · ${scopedStats.coveredSessions} sessions`}
+            {scopedSessions.length > 0 && ` · ${scopedStats.coveredSessions} covered sessions`}
+            {scopedStats.unavailableSessions > 0 && ` · ${scopedStats.unavailableSessions} unavailable`}
           </p>
         </div>
         <div className="row-actions">
+          {hasProxyPrices &&
+            <span className="status-pill status-pill-draft">{summary.dataInstrument} prices · {summary.executionInstrument} sizing/costs · Proxy</span>}
+          {run.legacyQqq && <span className="status-pill">QQQ research archive · Shares</span>}
           {onSaveDraft && (
             <button type="button" className="btn btn-primary btn-xs" disabled={savingDraft} onClick={onSaveDraft}>
               {savingDraft ? 'Saving…' : 'Save run'}
@@ -1346,15 +1365,17 @@ function RunDetails({
           {onExportCsv && (
             <button type="button" className="btn btn-ghost btn-xs" onClick={onExportCsv}>CSV</button>
           )}
-          <button
-            type="button"
-            className="btn btn-ghost btn-xs"
-            disabled={!summary.saved}
-            title={summary.saved ? undefined : 'Save this run first before planning a bot setup'}
-            onClick={onPlanBot}
-          >
-            Plan Bot
-          </button>
+          {!hasProxyPrices && summary.executionInstrument !== 'QQQ' && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              disabled={!summary.saved}
+              title={summary.saved ? undefined : 'Save this run first before planning a bot setup'}
+              onClick={onPlanBot}
+            >
+              Plan Bot
+            </button>
+          )}
         </div>
       </div>
 
@@ -1367,7 +1388,7 @@ function RunDetails({
               aria-pressed={activeYear === null}
               onClick={() => focusYear(null)}
             >
-              <strong>All {yearlyRows.length} yrs</strong>
+              <strong>All selected months</strong>
               <span className={`mono ${summary.netPnlCents > 0 ? 'tone-green' : summary.netPnlCents < 0 ? 'tone-red' : ''}`}>
                 {dollars(summary.netPnlCents)}
               </span>
@@ -1509,7 +1530,7 @@ function RunDetails({
             ? `${monthLabel(activeMonth)} · ${scopedTrades.length} closed trades · UTC`
             : activeYear
               ? `${activeYear} · ${scopedTrades.length} closed trades · UTC`
-              : `${periodSpan.label} (${periodSpan.shortSpan}) · ${scopedTrades.length} closed trades · UTC`}
+              : `${periodSpan.label} · ${scopedTrades.length} closed trades · UTC`}
         />
         <aside className="telemetry-rail" aria-label={activeCurveDay ? 'Selected day trades' : 'Trade statistics'}>
           {activeCurveDay && curveDate ? (
@@ -2199,8 +2220,9 @@ function RunDetails({
     {tab === 'settings' && (() => {
       const p = strategy.parameters
       const isOpeningStruct = typeof p.triggerSeconds === 'number' && typeof p.stopMode === 'string'
-      const engineName = run.historical
-        ? ({ 'primus-python': 'Primus Python', lumibot: 'LumiBot', lean: 'LEAN' } as Record<string, string>)[run.historical.request.engine] ?? run.historical.request.engine
+      const source = run.historical ?? run.legacyQqq
+      const engineName = source
+        ? ({ 'primus-python': 'Primus Python', lumibot: 'LumiBot', lean: 'LEAN' } as Record<string, string>)[source.request.engine] ?? source.request.engine
         : 'Imported'
       const archiveShort = run.dataset.includes(' · ') ? run.dataset.split(' · ').slice(-1)[0] : run.dataset
       const dirLabel = p.direction === 'long_only' ? 'Long fades only' : p.direction === 'short_only' ? 'Short fades only' : 'Both (Long & Short)'
@@ -2288,6 +2310,8 @@ function RunDetails({
                 <dl className="rules-kv">
                   <div><dt>Engine</dt><dd>{engineName}</dd></div>
                   <div><dt>Archive</dt><dd className="mono rules-path" title={run.dataset}>{archiveShort}</dd></div>
+                  <div><dt>Price data</dt><dd>{summary.dataInstrument ?? 'Unknown'}</dd></div>
+                  <div><dt>Execution sizing</dt><dd>{summary.executionInstrument ?? 'Unknown'}</dd></div>
                   <div><dt>Rollover</dt><dd>CME quarterly H/M/U/Z (outrights only)</dd></div>
                   <div><dt>Lookahead checks</dt><dd className="mono tone-green">{typeof p.entryLookaheadChecks === 'number' ? `${p.entryLookaheadChecks.toLocaleString('en-US')} verified` : 'Verified'}</dd></div>
                   <div><dt>Coverage</dt><dd className="mono">{scopedStats.coveredSessions} covered · {scopedStats.unavailableSessions} unav</dd></div>

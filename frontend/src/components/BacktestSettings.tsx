@@ -9,6 +9,7 @@ import type {
   HistoricalJob,
   MinStopMode,
   SavedBacktest,
+  SizingMode,
   OpeningSettings,
   StopMode,
   StrategyCatalogEntry,
@@ -74,6 +75,9 @@ export function BacktestSettings({
   const [activeYear, setActiveYear] = useState('2026')
   const [anchorMonth, setAnchorMonth] = useState<string | null>(null)
   const [contract, setContract] = useState<ContractCode>('MNQ')
+  const [allowProxy, setAllowProxy] = useState(false)
+  const [sizingMode, setSizingMode] = useState<SizingMode>('risk_percent')
+  const [contracts, setContracts] = useState('1')
   const [entryStart, setEntryStart] = useState('09:40')
   const [entryEnd, setEntryEnd] = useState('09:45')
   const [timedExit, setTimedExit] = useState('09:55')
@@ -101,6 +105,9 @@ export function BacktestSettings({
   const [restoreIssue, setRestoreIssue] = useState('')
   const engine = options?.engines.find((item) => item.id === engineId)
   const dataset = options?.datasets.find((item) => item.id === datasetId)
+  const dataMatches = dataset?.dataContracts.includes(contract)
+  const proxySource = !dataMatches && dataset?.dataContracts.length === 1 ? dataset.dataContracts[0] : null
+  const instrumentReady = Boolean(dataMatches || (proxySource && allowProxy))
   const busy = starting || Boolean(jobId)
 
   useEffect(() => {
@@ -118,6 +125,8 @@ export function BacktestSettings({
 
   function selectDataset(item: BacktestOptions['datasets'][number] | undefined) {
     setRestoreIssue('')
+    setAllowProxy(false)
+    if (item?.dataContracts.length === 1) handleContractChange(item.dataContracts[0])
     setDatasetId(item?.id || '')
     const selectable = item?.months.filter(({ coverage }) => coverage !== 'outside-range') ?? []
     const full = selectable.filter(({ coverage }) => coverage === 'in-range')
@@ -257,6 +266,9 @@ export function BacktestSettings({
 
   function hydrateOpeningSettings(defaults: OpeningSettings) {
     setContract(defaults.contract)
+    setAllowProxy(defaults.allowProxy ?? false)
+    setSizingMode(defaults.sizingMode)
+    setContracts(String(defaults.contracts))
     setEntryStart(defaults.entryStart)
     setEntryEnd(defaults.entryEnd)
     setTimedExit(defaults.timedExit)
@@ -279,20 +291,31 @@ export function BacktestSettings({
   }
 
   function handleContractChange(next: ContractCode) {
+    if (next === contract) return
     setContract(next)
+    setAllowProxy(false)
     if (next === 'NQ' && feeUsd === '0.62') setFeeUsd('2.25')
     else if (next === 'MNQ' && feeUsd === '2.25') setFeeUsd('0.62')
   }
 
   useEffect(() => {
     if (!options) return
-    if (!preset && !datasetId && options.datasets.length) {
-      selectDataset(options.datasets[0])
-    }
+    if (preset) return
     const targetId = strategy?.id ?? 'default'
     if (hydratedStrategy !== targetId) {
-      hydrateOpeningSettings(strategy?.defaultSettings ?? options.settings)
+      const defaults = strategy?.defaultSettings ?? options.settings
+      const archive = dataset ?? options.datasets[0]
+      hydrateOpeningSettings(defaults)
+      if (archive?.dataContracts.length === 1 && archive.dataContracts[0] !== defaults.contract) {
+        const native = archive.dataContracts[0]
+        setContract(native)
+        setAllowProxy(false)
+        setFeeUsd(native === 'NQ' ? '2.25' : '0.62')
+      }
       setHydratedStrategy(targetId)
+    }
+    if (!datasetId && options.datasets.length) {
+      selectDataset(options.datasets[0])
     }
   }, [options, strategy, datasetId, hydratedStrategy, preset])
 
@@ -303,6 +326,7 @@ export function BacktestSettings({
     }
     if (!options) return
     const { request } = preset
+    setHydratedStrategy('')
     hydrateOpeningSettings(request.settings)
     setEngineId(request.engine)
     const archive = options.datasets.find((item) => item.id === request.datasetId)
@@ -396,7 +420,8 @@ export function BacktestSettings({
 
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || restoreIssue || !engine?.available || !datasetId || !months.length || !strategy?.runnable) return
+    if (busy || restoreIssue || !engine?.available || !datasetId || !months.length || !strategy?.runnable || !instrumentReady || !options) return
+    const base = preset?.request.settings ?? strategy.defaultSettings ?? options.settings
     setStarting(true)
     setError('')
     try {
@@ -406,31 +431,28 @@ export function BacktestSettings({
         datasetId,
         months,
         settings: {
+          ...base,
           contract,
+          allowProxy: Boolean(proxySource && allowProxy),
           entryStart,
           entryEnd,
           triggerSeconds,
           direction,
           stopMode,
           stopReference,
-          stopBufferTicks: 0,
           targetMode,
           targetRangePercent: Number(targetRangePercent || 50),
-          breakevenAtR: null,
-          minRewardRisk: targetMode === 'fixed_rr' ? Number(targetRr || 1.5) : 0,
-          minTargetPoints: null,
+          minRewardRisk: targetMode === 'fixed_rr' ? Number(targetRr || 1.5) : base.targetMode === 'fixed_rr' ? 0 : base.minRewardRisk,
           minStopPoints: optionalNum(minStopPoints),
           minStopMode,
-          maxStopPoints: null,
-          maxStopRangeMultiple: null,
           maxMoveToRange: pctToRatio(maxMovePct, preset?.request.settings.maxMoveToRange),
           timedExit,
           postExitMinutes: Number(postExitMinutes || 0),
-          sizingMode: 'risk_percent',
+          sizingMode,
           accountSizeUsd: Math.round(Number(accountSizeUsd || 50000)),
           maxContracts: optionalInt(maxContracts),
           riskPercent: Number(riskPercent || 1),
-          contracts: 1,
+          contracts: Number(contracts),
           feeCentsPerContractPerSide: Math.round(Number(feeUsd || 0) * 100),
           slippageTicksPerSide: Math.round(Number(slippageTicks || 0)),
         },
@@ -700,7 +722,26 @@ export function BacktestSettings({
               </button>
             </div>
           </div>
+          {proxySource && (
+            <label className="runner-proxy">
+              <input type="checkbox" checked={allowProxy} onChange={(event) => setAllowProxy(event.target.checked)} />
+              Use {proxySource} prices with {contract} sizing and costs (research proxy)
+            </label>
+          )}
+          {dataset && !dataMatches && !proxySource && <p className="form-error">Select a contract supported by this archive.</p>}
           <div className="runner-grid">
+            <label className="field">
+              Sizing method
+              <select value={sizingMode} onChange={(event) => setSizingMode(event.target.value as SizingMode)}>
+                <option value="risk_percent">Percent of account</option>
+                <option value="fixed_contracts">Fixed contracts</option>
+              </select>
+            </label>
+            {sizingMode === 'fixed_contracts' && <label className="field">
+              Contracts
+              <input type="number" min="1" max="1000" step="1" value={contracts}
+                onChange={(event) => setContracts(event.target.value)} required />
+            </label>}
             <label className="field">
               Account size (USD)
               <input name="accountSizeUsd" type="number" min="100" max="100000000" step="1"
@@ -713,7 +754,7 @@ export function BacktestSettings({
                 value={maxContracts} onChange={(e) => setMaxContracts(e.target.value)} placeholder="Off" />
               <span className="field-hint">Optional hard contract cap (e.g. prop limit)</span>
             </label>
-            <label className="field">
+            {sizingMode === 'risk_percent' && <><label className="field">
               Risk per trade (%)
               <input name="riskPercent" type="number" min="0.01" max="25" step="any"
                 value={riskPercent} onChange={(e) => setRiskPercent(e.target.value)} required />
@@ -725,7 +766,7 @@ export function BacktestSettings({
                 ${((Number(accountSizeUsd || 0) * Number(riskPercent || 0)) / 100).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} / trade
               </div>
               <span className="field-hint">At initial stop · {contract} tick = ${contract === 'NQ' ? '5.00' : '0.50'}</span>
-            </div>
+            </div></>}
           </div>
         </div>
 
@@ -868,9 +909,19 @@ export function BacktestSettings({
             </label>
           </div>
         </details>
+        {preset && <details className="desk-details">
+          <summary>Additional rules from the saved run</summary>
+          <dl className="rules-kv">
+            <div><dt>Stop buffer</dt><dd>{preset.request.settings.stopBufferTicks} ticks</dd></div>
+            <div><dt>Move stop to breakeven</dt><dd>{preset.request.settings.breakevenAtR ?? 'Off'}</dd></div>
+            <div><dt>Minimum target</dt><dd>{preset.request.settings.minTargetPoints ?? 'Off'}</dd></div>
+            <div><dt>Maximum stop</dt><dd>{preset.request.settings.maxStopPoints ?? 'Off'}</dd></div>
+            <div><dt>Maximum stop / opening range</dt><dd>{preset.request.settings.maxStopRangeMultiple ?? 'Off'}</dd></div>
+          </dl>
+        </details>}
       </fieldset>
       <div className="runner-footer">
-        <button type="submit" className="btn btn-primary" disabled={busy || !!restoreIssue || !engine?.available || !months.length}>
+        <button type="submit" className="btn btn-primary" disabled={busy || !!restoreIssue || !engine?.available || !months.length || !instrumentReady}>
           {busy ? (
             <>
               <span className="btn-spinner" aria-hidden="true" />

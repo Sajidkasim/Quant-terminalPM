@@ -3378,3 +3378,30 @@ code {
   .run-card-stat { align-items: flex-start; }
   .compact-search { margin-left: 0; max-width: none; }
 }
+
+.selected-backtest-result,
+#selected-backtest-result {
+  scroll-margin-top: 1rem;
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+
+@media (max-width: 600px) {
+  .runs-library-head .row-actions,
+  .replay-scrubber {
+    flex-wrap: wrap;
+  }
+
+  .scrubber-track-wrap {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+}
+
+.runner-proxy {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-block: 0.5rem 1rem;
+}

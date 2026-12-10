@@ -34,6 +34,8 @@ from .nq_structure_shift import (
     SUPPORTED_CONTINUOUS,
     SUPPORTED_PARENTS,
     archive_header,
+    archive_contracts,
+    choose_data_contract,
     load_degraded_dates,
     resolve_contract_for_day,
     scheduled_days,
@@ -64,6 +66,7 @@ class DatasetOption(BacktestModel):
     months: list[MonthCoverage]
     archiveSizeBytes: int
     archiveModifiedAt: str
+    dataContracts: list[str]
 
 
 class EngineOption(BacktestModel):
@@ -176,6 +179,7 @@ def local_archives(store: DeskStore) -> dict[str, LocalArchive]:
             if path.resolve() != path or not path.is_file():
                 continue
             header = archive_header(path)
+            data_contracts = archive_contracts(header)
             degraded_dates = load_degraded_dates(path)
             # Metadata bounds are nominal. Only replay can establish actual bar coverage.
             start = datetime.fromtimestamp(header.start // PRICE_SCALE, timezone.utc).date()
@@ -191,8 +195,7 @@ def local_archives(store: DeskStore) -> dict[str, LocalArchive]:
                         continue
                     if day.isoformat() in degraded_dates:
                         continue
-                    _, inst_id, err = resolve_contract_for_day(header, day)
-                    if not err and inst_id is not None:
+                    if any(resolve_contract_for_day(header, day, root)[1] is not None for root in data_contracts):
                         count += 1
                 coverage = "outside-range" if not count else "in-range" if count == len(sessions) else "partial"
                 months.append(MonthCoverage(month=key, coverage=coverage))
@@ -208,6 +211,7 @@ def local_archives(store: DeskStore) -> dict[str, LocalArchive]:
                 LocalArchive(path, DatasetOption(
                     id=dataset_id, label=path.name, months=months,
                     archiveSizeBytes=info.st_size, archiveModifiedAt=str(info.st_mtime_ns),
+                    dataContracts=data_contracts,
                 )),
             ))
         except (OSError, OverflowError, TypeError, ValueError, RuntimeError, ZstdError):
@@ -401,6 +405,10 @@ def pick_archive(store: DeskStore, request: HistoricalRunRequest) -> LocalArchiv
     archive = local_archives(store).get(request.datasetId)
     if archive is None:
         raise DomainError(404, "backtest_dataset_missing", "The selected NQ archive is no longer available.")
+    try:
+        choose_data_contract(archive.option.dataContracts, request.settings.contract, request.settings.allowProxy)
+    except ValueError as exc:
+        raise DomainError(422, "backtest_instrument_mismatch", str(exc)) from exc
     eligible = {month.month for month in archive.option.months if month.coverage != "outside-range"}
     if any(month not in eligible for month in request.months):
         raise DomainError(422, "backtest_month_unavailable", "Select months within the archive's available date range.")

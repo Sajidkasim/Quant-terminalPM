@@ -13,7 +13,7 @@ from zstandard import ZstdCompressor, ZstdDecompressor
 
 from .backtests import (
     BacktestCreate, BacktestDetail, RunSummary, SimulationResult, TradeReplay,
-    build_backtest_detail, performance, summarize_run_settings,
+    build_backtest_detail, performance, summarize_run_settings, snapshot_labels,
 )
 from .datasets import DatasetPathError, Scan, scan_data_path
 from .models import (
@@ -896,17 +896,19 @@ class DeskStore:
     @staticmethod
     def _hydrate_summary(summary_json: str, run_json: Optional[Union[str, bytes]]) -> RunSummary:
         summary = RunSummary.model_validate_json(summary_json)
-        if summary.settingsLabel is not None or run_json is None:
+        if run_json is None or {"settingsLabel", "selectedMonths"} <= summary.model_fields_set:
             return summary
         try:
             raw = json.loads(_decode_run_json(run_json))
             params = raw.get("strategy", {}).get("parameters", {})
-            engine = (raw.get("historical") or {}).get("request", {}).get("engine")
+            engine = (raw.get("historical") or raw.get("legacyQqq") or {}).get("request", {}).get("engine")
+            labels = snapshot_labels(raw)
         except (ValueError, AttributeError):
             params = {}
             engine = None
+            labels = {}
         label = summarize_run_settings(params, engine=engine if isinstance(engine, str) else None) if isinstance(params, dict) else None
-        return summary.model_copy(update={"settingsLabel": label}) if label else summary
+        return summary.model_copy(update={**labels, "settingsLabel": summary.settingsLabel or label})
 
     def list_backtests(self) -> list[RunSummary]:
         with self._conn(write=False) as conn:
@@ -916,7 +918,7 @@ class DeskStore:
             out: list[RunSummary] = []
             for row in rows:
                 summary = RunSummary.model_validate_json(row["summary_json"])
-                if summary.settingsLabel is None:
+                if not {"settingsLabel", "selectedMonths"} <= summary.model_fields_set:
                     blob_row = conn.execute("SELECT run_json FROM backtest_runs WHERE id = ?", (row["id"],)).fetchone()
                     if blob_row is not None:
                         summary = self._hydrate_summary(row["summary_json"], blob_row["run_json"])
