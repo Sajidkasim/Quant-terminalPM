@@ -132,7 +132,7 @@ export function EquityChart({
     const baseUsd = activeView === 'balance' && hasBalance ? startingBalanceUsd : 0
     const dayTotals = new Map<string, { pnlCents: number; count: number }>()
     for (const trade of trades) {
-      const date = trade.closedAt.slice(0, 10)
+      const date = (trade.sessionDate ?? trade.closedAt).slice(0, 10)
       const prev = dayTotals.get(date) ?? { pnlCents: 0, count: 0 }
       dayTotals.set(date, { pnlCents: prev.pnlCents + trade.netPnlCents, count: prev.count + 1 })
     }
@@ -147,7 +147,7 @@ export function EquityChart({
       peak = Math.max(peak, cumulative)
       const val = activeView === 'drawdown' ? (cumulative - peak) / 100 : baseUsd + cumulative / 100
       const ts = Math.floor(Date.parse(trade.closedAt) / 1000)
-      const date = trade.closedAt.slice(0, 10)
+      const date = (trade.sessionDate ?? trade.closedAt).slice(0, 10)
       const dayInfo = dayTotals.get(date) ?? { pnlCents: trade.netPnlCents, count: 1 }
       data.set(ts, val)
       pointByTime.set(ts, { date, dayPnlCents: dayInfo.pnlCents, dayCount: dayInfo.count, valueUsd: val })
@@ -345,12 +345,15 @@ export function TradeChart({
   const baseInterval = replay.barIntervalSeconds
   const isSubMinute = baseInterval < 60
   const [timeframe, setTimeframe] = useState<'base' | '1m'>(isSubMinute ? 'base' : '1m')
-  const [zoomMode, setZoomMode] = useState<'aftermath' | 'trade' | 'session'>(isSubMinute ? 'aftermath' : 'session')
+  const [zoomMode, setZoomMode] = useState<'aftermath' | 'trade' | 'session' | 'event'>(isSubMinute ? 'aftermath' : 'session')
   const [stepMs, setStepMs] = useState<number>(loadSavedSpeed)
   const [hoveredBar, setHoveredBar] = useState<ReplayBar | null>(null)
   const indicators = replay.indicators
   const [showVwap, setShowVwap] = useState(indicators?.showVwap ?? false)
   const [showPivots, setShowPivots] = useState(indicators?.showPivots ?? false)
+  const [showKey, setShowKey] = useState(true)
+  const [showLeg, setShowLeg] = useState(false)
+  const [showGap, setShowGap] = useState(false)
 
   const bars = useMemo(
     () => (isSubMinute && timeframe === '1m' ? aggregateBars(replay.bars, 60) : replay.bars),
@@ -391,14 +394,15 @@ export function TradeChart({
   const alignTime = (t: number) => t - (t % bucketSeconds)
   const entryAligned = alignTime(replay.entryTime)
   const exitAligned = alignTime(replay.exitTime)
-  const signalAligned = replay.signalTime != null ? alignTime(replay.signalTime) : null
+  const signalAligned = replay.htf?.fillMode === 'limit' ? entryAligned : replay.htf && replay.signalConfirmedAt != null
+    ? alignTime(replay.signalConfirmedAt - 1) : replay.signalTime != null ? alignTime(replay.signalTime) : null
 
   const entered = timestamp >= entryAligned
   const exited = timestamp >= exitAligned
   const isLong = replay.side === 'long'
   const showSeconds = isSubMinute && timeframe === 'base'
   const clock = showSeconds ? nyTimeWithSeconds : nyTime
-  const exitLabel = exitLabels[replay.exitKind]
+  const exitLabel = replay.htf?.weekendExit ? 'Weekend exit' : exitLabels[replay.exitKind]
   const vwapPoints = useMemo(() => {
     const byCandle = new Map<number, number>()
     for (const point of indicators?.vwap ?? []) {
@@ -507,6 +511,37 @@ export function TradeChart({
     }
   }, [clock, showSeconds, isLong, replay.entryPrice, showPivots, indicators])
 
+  const h = replay.htf
+  const known = !!h && timestamp + bucketSeconds > h.knownAt
+  const shifted = !!h && timestamp + bucketSeconds >= h.structureAt
+  const verified = !!h?.gapAt && timestamp + bucketSeconds >= h.gapAt
+  useEffect(() => {
+    const ref = instance.current
+    if (!ref || !h) return
+    const lines: IPriceLine[] = []
+    const add = (level: number, title: string, color: string, label = true) => {
+      lines.push(ref.series.createPriceLine({ price: level, title, color, lineStyle: LineStyle.Dotted,
+        lineWidth: 1, axisLabelVisible: label }))
+    }
+    if (known && showKey) {
+      add(h.levelLow, h.levelKind === 'Swing' ? 'Swing' : h.levelKind + ' low', '#eab308')
+      if (h.levelHigh !== h.levelLow) add(h.levelHigh, h.levelKind + ' high', '#eab308')
+    }
+    if (showLeg && shifted) {
+      for (const pct of [0, 25, 50, 75, 100]) {
+        const px = Math.round(4 * (h.legLow + (h.legHigh - h.legLow) * pct / 100)) / 4
+        add(px, pct + '%', pct === 50 ? '#a78bfa' : '#9286b6', !entered || px !== replay.entryPrice)
+      }
+    }
+    if (showGap && verified && h.gapLow != null && h.gapHigh != null) {
+      add(h.gapLow, 'Shift FVG low', '#2dd4bf')
+      add(h.gapHigh, 'Shift FVG high', '#2dd4bf')
+    }
+    return () => {
+      if (instance.current === ref) lines.forEach(line => ref.series.removePriceLine(line))
+    }
+  }, [clock, showSeconds, isLong, replay.entryPrice, h, known, shifted, verified, entered, showKey, showLeg, showGap])
+
   useEffect(() => {
     const ref = instance.current
     if (!ref) return
@@ -560,17 +595,38 @@ export function TradeChart({
 
     const markerTimes = new Set(visibleBars.map((bar) => bar.time))
     const markers: SeriesMarker<Time>[] = []
-    if (signalAligned != null && timestamp >= signalAligned && markerTimes.has(signalAligned)) {
+    if (replay.htf) {
+      const h = replay.htf
+      const tap = alignTime(h.tapAt)
+      const shift = alignTime(h.structureAt - 1)
+      if (markerTimes.has(tap)) markers.push({
+        time: tap as UTCTimestamp, position: isLong ? 'belowBar' : 'aboveBar',
+        color: '#eab308', shape: 'circle', size: 1, text: h.levelKind + (h.sweepAt === h.tapAt ? ' sweep' : ' tap'),
+      })
+      if (h.sweepAt != null && alignTime(h.sweepAt) !== tap && markerTimes.has(alignTime(h.sweepAt))) markers.push({
+        time: alignTime(h.sweepAt) as UTCTimestamp, position: isLong ? 'belowBar' : 'aboveBar',
+        color: '#eab308', shape: 'circle', size: 1, text: 'Sweep',
+      })
+      if (markerTimes.has(shift)) markers.push({
+        time: shift as UTCTimestamp, position: isLong ? 'aboveBar' : 'belowBar',
+        color: '#a78bfa', shape: 'square', size: 1, text: h.confirmation,
+      })
+      if (h.gapAt && markerTimes.has(alignTime(h.gapAt - 1))) markers.push({
+        time: alignTime(h.gapAt - 1) as UTCTimestamp, position: isLong ? 'belowBar' : 'aboveBar',
+        color: '#2dd4bf', shape: 'square', size: 1, text: 'FVG confirmed',
+      })
+    }
+    if (signalAligned != null && timestamp >= signalAligned && markerTimes.has(signalAligned) && replay.htf?.fillMode !== 'limit') {
       markers.push({
         time: signalAligned as UTCTimestamp, position: isLong ? 'aboveBar' : 'belowBar',
-        color: '#60a5fa', shape: 'square', size: 1, text: replay.signalKind ?? 'SHIFT',
+        color: '#60a5fa', shape: 'square', size: 1, text: replay.htf?.entryModel ?? replay.signalKind ?? 'SHIFT',
       })
     }
     if (entered && markerTimes.has(entryAligned)) {
       markers.push({
         time: entryAligned as UTCTimestamp, position: isLong ? 'belowBar' : 'aboveBar',
         color: '#c8f169', shape: isLong ? 'arrowUp' : 'arrowDown', size: 2,
-        text: `${isLong ? 'LONG' : 'SHORT'} ${price.format(replay.entryPrice)}`,
+        text: `${isLong ? 'LONG' : 'SHORT'} ${replay.htf?.fillMode === 'limit' ? 'LIMIT ' : ''}${price.format(replay.entryPrice)}`,
       })
     }
     if (exited && markerTimes.has(exitAligned)) {
@@ -579,7 +635,7 @@ export function TradeChart({
         color: exitMarkerColor, shape: 'circle', size: 2, text: `${exitLabel.toUpperCase()}${pnlTag}`,
       })
     }
-    ref.markers.setMarkers(markers)
+    ref.markers.setMarkers(markers.sort((a, b) => Number(a.time) - Number(b.time)))
 
     if (ref.entry) {
       ref.series.removePriceLine(ref.entry)
@@ -637,11 +693,11 @@ export function TradeChart({
         })
       }
     }
-  }, [bars, safeCursor, timestamp, entered, exited, isLong, exitLabel, entryAligned, exitAligned, signalAligned, replay.signalKind, replay.entryPrice, replay.stopPrice, replay.targetPrice, replay.exitPrice, replay.exitKind, replay.shares, replay.pointMultiplier, netPnlCents])
+  }, [bars, safeCursor, timestamp, entered, exited, isLong, exitLabel, entryAligned, exitAligned, signalAligned, replay.htf, bucketSeconds, replay.signalKind, replay.entryPrice, replay.stopPrice, replay.targetPrice, replay.exitPrice, replay.exitKind, replay.shares, replay.pointMultiplier, netPnlCents])
 
   useEffect(() => {
     const ref = instance.current
-    if (!ref || !bars.length) return
+    if (!ref || !bars.length || zoomMode === 'event') return
     if (zoomMode === 'session' || bars.length <= 45) {
       ref.chart.timeScale().fitContent()
       return
@@ -699,6 +755,21 @@ export function TradeChart({
   const exitPct = Math.max(0, Math.min(100, ((stopDist + exitDelta) / totalSpan) * 100))
   const exitTone = exitDelta > 0 ? 'win' : exitDelta < 0 ? 'loss' : 'flat'
 
+  function jump(name: string, time: number) {
+    const at = bars.findIndex(bar => bar.time === alignTime(time))
+    return <button className="btn btn-ghost btn-xs" key={name} type="button" disabled={at < 0}
+      title={at < 0 ? 'Outside the recorded replay' : 'Show candles through ' + name.toLowerCase()}
+      onClick={() => {
+        setPlaying(false)
+        setHoveredBar(null)
+        setCursor(at)
+        setZoomMode('event')
+        requestAnimationFrame(() => instance.current?.chart.timeScale().setVisibleLogicalRange({
+          from: Math.max(-1, at - 60), to: at + 4,
+        }))
+      }}>{name}</button>
+  }
+
   return (
     <div className="replay-stage">
       <div className="bracket-gauge" aria-label="Trade bracket position from stop to target">
@@ -732,6 +803,21 @@ export function TradeChart({
         </div>
       </div>
 
+      {h && <div className="htf-chart-tools">
+        <div role="group" aria-label="Jump to setup event"><span>Jump to</span>
+          {jump('Tap', h.tapAt)}
+          {h.sweepAt != null && h.sweepAt !== h.tapAt && jump('Sweep', h.sweepAt)}
+          {jump('Shift', h.structureAt - 1)}
+          {h.gapAt != null && jump('FVG close', h.gapAt - 1)}
+          {signalAligned != null && signalAligned !== entryAligned && jump('Trigger', signalAligned)}
+          {jump('Entry', entryAligned)}{jump('Exit', exitAligned)}
+        </div>
+        <div role="group" aria-label="HTF chart levels">
+          <label><input type="checkbox" checked={showKey} onChange={e => setShowKey(e.target.checked)} />Key level</label>
+          <label><input type="checkbox" checked={showLeg} onChange={e => setShowLeg(e.target.checked)} />Leg quadrants</label>
+          {h.gapAt != null && <label><input type="checkbox" checked={showGap} onChange={e => setShowGap(e.target.checked)} />Shift FVG</label>}
+        </div>
+      </div>}
       <div className="replay-toolbar">
         <div className="replay-toolbar-group">
           <button className="btn btn-primary btn-sm" type="button" onClick={togglePlayback} disabled={last === 0}>
@@ -761,7 +847,7 @@ export function TradeChart({
                 onClick={() => setTimeframe('1m')}>1m</button>
             </div>
           )}
-          {isSubMinute && timeframe === 'base' && (
+          {(replay.htf || (isSubMinute && timeframe === 'base')) && (
             <div className="seg-control" role="group" aria-label="Chart zoom">
               <button type="button" className={`seg-btn${zoomMode === 'trade' ? ' seg-btn-active' : ''}`}
                 onClick={() => setZoomMode('trade')}>Trade</button>
@@ -770,7 +856,7 @@ export function TradeChart({
                   onClick={() => setZoomMode('aftermath')}>+{postExitTotalMin}m</button>
               )}
               <button type="button" className={`seg-btn${zoomMode === 'session' ? ' seg-btn-active' : ''}`}
-                onClick={() => setZoomMode('session')}>Morning</button>
+                onClick={() => setZoomMode('session')}>{replay.htf ? 'Full setup' : 'Morning'}</button>
             </div>
           )}
         </div>
@@ -816,7 +902,7 @@ export function TradeChart({
             {hasPostExit && dotLeft(exitIdx) && (
               <span className="scrubber-aftermath" style={{ left: dotLeft(exitIdx)! }} />
             )}
-            {dotLeft(signalIdx) && <span className="scrubber-dot scrubber-dot-signal" style={{ left: dotLeft(signalIdx)! }} title={replay.signalKind ?? 'Structure shift'} />}
+            {dotLeft(signalIdx) && <span className="scrubber-dot scrubber-dot-signal" style={{ left: dotLeft(signalIdx)! }} title={replay.htf?.entryModel ?? replay.signalKind ?? 'Structure shift'} />}
             {dotLeft(entryIdx) && <span className="scrubber-dot scrubber-dot-entry" style={{ left: dotLeft(entryIdx)! }} title="Entry" />}
             {dotLeft(exitIdx) && <span className="scrubber-dot scrubber-dot-exit" style={{ left: dotLeft(exitIdx)! }} title={exitLabel} />}
           </div>

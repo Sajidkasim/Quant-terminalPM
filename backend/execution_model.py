@@ -8,7 +8,7 @@ stay consistent across the entire backtesting desk.
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from typing import Literal, Optional
+from typing import Iterable, Literal, Optional
 
 from .historical_bars import Bar, PRICE_SCALE
 
@@ -113,6 +113,7 @@ class ExitConfig:
     cutoff_label: str
     breakeven_at_r: Optional[float] = None
     tick_scale: int = CENT_SCALE
+    resting_limit: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,15 @@ def simulate_bracket_exit(seconds: dict[int, Bar], plan: TradePlan, config: Exit
       4. Favorable touch of target fills at plan.target_price (kind='target').
       5. Only after the second survives, arm breakeven stop for subsequent seconds.
     """
+    result = scan_bracket(seconds, plan, config, range(plan.entry_second, config.cutoff_second))
+    if result is not None:
+        return result
+    return timed_exit(seconds, config)
+
+
+def scan_bracket(seconds: dict[int, Bar], plan: TradePlan, config: ExitConfig,
+                 timestamps: Iterable[int]) -> Optional[ExitOutcome]:
+    """Scan ordered prints. A caller carrying across sessions supplies one continuous sequence."""
     error = validate_bracket(plan.side, plan.entry_price, plan.stop_price, plan.target_price, plan.stop_label)
     if error:
         raise ValueError(f"Invalid TradePlan: {error}")
@@ -171,7 +181,7 @@ def simulate_bracket_exit(seconds: dict[int, Bar], plan: TradePlan, config: Exit
         exact_trigger = Decimal(plan.entry_price) + plan.side * Decimal(plan.risk) * Decimal(str(config.breakeven_at_r))
         be_trigger = round_tick_away(exact_trigger, plan.side, config.tick_scale)
 
-    for second in range(plan.entry_second, config.cutoff_second):
+    for second in timestamps:
         bar = seconds.get(second)
         if bar is None:
             continue
@@ -181,6 +191,11 @@ def simulate_bracket_exit(seconds: dict[int, Bar], plan: TradePlan, config: Exit
         if plan.target_price is not None and (bar.open - plan.target_price) * plan.side >= 0:
             return ExitOutcome(second, plan.target_price, "target", f"Price reached the {plan.target_label}.")
         adverse, favorable = (bar.low, bar.high) if plan.side > 0 else (bar.high, bar.low)
+        if (config.resting_limit and second == plan.entry_second
+                and (bar.open - plan.entry_price) * plan.side > 0):
+            # The high/low on the profitable side may precede an intrasecond
+            # limit fill. Only the close is known to be after that touch.
+            favorable = bar.close
         if (adverse - active_stop) * plan.side <= 0:
             if at_breakeven:
                 return ExitOutcome(
@@ -194,6 +209,10 @@ def simulate_bracket_exit(seconds: dict[int, Bar], plan: TradePlan, config: Exit
             active_stop = plan.entry_price
             at_breakeven = True
 
+    return None
+
+
+def timed_exit(seconds: dict[int, Bar], config: ExitConfig) -> ExitOutcome:
     if config.cutoff_second not in seconds:
         raise ValueError(f"Missing cutoff bar at offset {config.cutoff_second} ({config.cutoff_label}).")
     return ExitOutcome(

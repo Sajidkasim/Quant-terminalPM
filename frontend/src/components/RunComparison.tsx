@@ -34,7 +34,7 @@ function metrics(run: SavedBacktest): string[] {
   let sumR = 0
   let measured = 0
   for (const trade of run.trades) {
-    const day = trade.closedAt.slice(0, 10)
+    const day = (trade.sessionDate ?? trade.closedAt).slice(0, 10)
     daily.set(day, (daily.get(day) ?? 0) + trade.netPnlCents)
     const replay = trade.replay
     if (!replay?.shares) continue
@@ -78,7 +78,7 @@ function SessionCell({ session, run, date, side, onReplay }: {
     {isCovered(session.status) && <strong className="comparison-cell-pnl">{usd(session.pnlCents)}</strong>}
     {session.trades.map(({ index, trade }, position) => trade.replay && <div className="comparison-trade" key={index}>
       <span className="panel-sub">{trade.replay.side} · {trade.replay.shares ?? '—'} × {trade.replay.entryPrice.toFixed(2)} → {trade.replay.exitPrice.toFixed(2)}</span>
-      <span className="panel-sub">{nyClock.format((trade.replay.modeledEntryAt ?? trade.replay.entryTime) * 1000)} → {nyClock.format(new Date(trade.closedAt))} · {exitLabels[trade.replay.exitKind]}</span>
+      <span className="panel-sub">{nyClock.format((trade.replay.modeledEntryAt ?? trade.replay.entryTime) * 1000)} → {nyClock.format(new Date(trade.closedAt))} · {trade.replay.htf?.weekendExit ? 'Weekend cutoff' : exitLabels[trade.replay.exitKind]}</span>
       <button type="button" className="btn-link comparison-replay-link"
         aria-label={`${side} replay for ${date}${session.trades.length > 1 ? `, trade ${position + 1}` : ''}`}
         onClick={() => onReplay({ run, index, date, side })}>
@@ -97,7 +97,7 @@ export function RunComparison({ run, runs, id, baseline, error, onBaseline, onSw
   baseline?: SavedBacktest; error: string;
   onBaseline: (id: string) => void; onSwap: (baselineId: string) => void
 }) {
-  const choices = runs.filter((item) => item.saved && item.id !== run.summary.id)
+  const choices = runs.filter((item) => item.id !== run.summary.id)
   const [inspection, setInspection] = useState<ReplaySelection>()
   const [filter, setFilter] = useState<'all' | SessionChange['kind']>('all')
   const [rowLimit, setRowLimit] = useState(30)
@@ -139,18 +139,18 @@ export function RunComparison({ run, runs, id, baseline, error, onBaseline, onSw
 
   return <section className="panel" aria-label="Compare runs">
     <div className="panel-header"><h2>Compare runs</h2>
-      {base && candidate.saved && <button className="btn btn-ghost btn-xs" type="button" onClick={() => onSwap(base.summary.id)}>Swap runs</button>}
+      {base && <button className="btn btn-ghost btn-xs" type="button" onClick={() => onSwap(base.summary.id)}>Swap runs</button>}
     </div>
     <div className="field">
-      <label htmlFor="baseline-run">Saved baseline</label>
+      <label htmlFor="baseline-run">Comparison baseline</label>
       <select id="baseline-run" value={available ? id : ''} onChange={(event) => { setRowLimit(30); setFilter('all'); onBaseline(event.target.value) }}>
-        <option value="">Select a saved run</option>
+        <option value="">Select a draft or saved run</option>
         {choices.map((item) => <option key={item.id} value={item.id}>
-          {item.periodStart} – {item.periodEnd} · {item.strategyName} · {item.settingsLabel?.replace('trend≤', 'move/range ≤ ') ?? item.id}
+          {item.saved ? 'Saved' : 'Draft'} · {item.tradeCount} {item.tradeCount === 1 ? 'trade' : 'trades'} · {formatUsd(item.netPnlCents / 100)} · {item.periodStart} – {item.periodEnd} · {item.strategyName} · {item.settingsLabel?.replace('trend≤', 'move/range ≤ ') ?? item.id}
         </option>)}
       </select>
     </div>
-    {!choices.length && <p className="panel-sub">Save a different run before comparing it with this one.</p>}
+    {!choices.length && <p className="panel-sub">A second run is needed for comparison.</p>}
     {error && <p className="form-error" role="alert">{error}</p>}
     {available && !base && !error && <p role="status">Loading baseline…</p>}
     {base && left && <>

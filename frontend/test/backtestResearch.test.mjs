@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildAiReview, compareSessions, costStress } from '../src/backtestResearch.ts'
+import { buildAiReview, compareSessions, costStress, htfReport } from '../src/backtestResearch.ts'
 
 const pnl = (closedAt, netPnlCents) => ({ closedAt, netPnlCents, symbol: 'NQ', replay: null })
 const session = (date, outcome) => ({ date, outcome })
@@ -104,4 +104,30 @@ test('disjoint records have no shared delta and swaps reverse the outside contri
   assert.equal(compareSessions(b, a).fullDelta, 620)
   assert.equal(compareSessions(b, a).reconciled, true)
   assert.equal(compareSessions(a, { ...b, pnlBasis: 'unknown' }).fullDelta, null)
+})
+
+test('a Sunday evening HTF close belongs to the Monday futures session', () => {
+  const row = { ...pnl('2026-10-04T23:10:00Z', 900), sessionDate: '2026-10-05' }
+  const result = compareSessions(
+    { pnlBasis: 'net', trades: [], sessions: [session(row.sessionDate, 'skipped')] },
+    { pnlBasis: 'net', trades: [row], sessions: [session(row.sessionDate, 'traded')] },
+  )
+  assert.deepEqual(result.rows.map(r => [r.date, r.deltaCents]), [['2026-10-05', 900]])
+})
+
+test('HTF breakdown counts each entry once and removes only one largest trade', () => {
+  const fill = (levelKind, netPnlCents) => ({
+    netPnlCents, sessionDate: '2026-10-06', replay: { signalTime: 16, signalConfirmedAt: 17,
+      modeledEntryAt: 17, modeledExitAt: 20, htf: { levelKind, knownAt: 1, tapAt: 2, structureAt: 15 } },
+  })
+  const ob = fill('OB', -40000)
+  const swing = fill('Swing', 51000)
+  const report = htfReport([ob, ob, swing, swing])
+  assert.equal(report.ordered, 4)
+  assert.equal(report.rest, -29000)
+  assert.equal(report.bestDate, '2026-10-06')
+  assert.deepEqual(report.levels[0], ['Order block', { count: 2, wins: 0, net: -80000 }])
+  ob.replay.signalTime = 10
+  assert.equal(htfReport([ob]).ordered, 0)
+  assert.equal(htfReport([]), null)
 })

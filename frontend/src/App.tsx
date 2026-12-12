@@ -80,12 +80,18 @@ function UtcClock() {
   </div>
 }
 
+// Read-only entry points for a laptop connected to the desk's local tunnel.
+// These links select a screen. Starting a job always requires the Run button.
+const initialView = new URLSearchParams(window.location.search).get('view')
+
 export default function App() {
   const [desk, setDesk] = useState<DeskState | null>(null)
   const [section, setSection] = useState<NavSection>(() =>
+    initialView === 'htf' || initialView === 'backtests' ||
     sessionStorage.getItem('primus-active-replay') ? 'backtests' : 'overview')
   const [visitedBacktests, setVisitedBacktests] = useState(section === 'backtests')
-  const [backtestTarget, setBacktestTarget] = useState<BacktestTarget>({})
+  const [backtestTarget, setBacktestTarget] = useState<BacktestTarget>(() =>
+    initialView === 'htf' ? { runnerId: 'nq-htf-precision-v1' } : {})
   const [referenceRun, setReferenceRun] = useState<BacktestSummary | null>(null)
   const [savedBacktests, setSavedBacktests] = useState<BacktestSummary[]>()
   const runCount = savedBacktests?.length
@@ -321,7 +327,7 @@ export default function App() {
     { id: 'audit', label: 'Activity', icon: <IconTerminal /> },
   ]
   const nextStep = !runCount
-    ? { title: 'Run a backtest', description: 'Test your NQ / MNQ opening reversal rules on local 1-second archives.', label: 'Open Backtests', action: () => openBacktests() }
+    ? { title: 'Run a backtest', description: 'Test NQ / MNQ setups on local one-second archives.', label: 'Open Backtests', action: () => openBacktests() }
     : !desk?.strategies.length
       ? { title: 'Add a strategy', description: 'Record the markets, rules, and settings you want to test.', label: 'Add Strategy', action: () => openModal({ kind: 'add-strategy' }) }
       : !desk.accounts.length
@@ -467,6 +473,9 @@ export default function App() {
                       <p className="view-sub">Research backtests, strategy profiles, and account guardrails in one place.</p>
                     </div>
                     <div className="header-actions">
+                      <button type="button" className="btn btn-ghost" onClick={() => openBacktests({ runnerId: 'nq-htf-precision-v1' })}>
+                        HTF Precision
+                      </button>
                       <button type="button" className="btn btn-primary" onClick={() => openBacktests()}>
                         <IconChart size={14} />
                         <span>Open Backtests</span>
@@ -477,7 +486,7 @@ export default function App() {
                     <button type="button" className="kpi-card kpi-card-btn" onClick={() => openBacktests()}>
                       <span className="kpi-label">SAVED BACKTESTS</span>
                       <span className="kpi-value mono">{runCount ?? '—'}</span>
-                      <span className="kpi-meta">Inspect runs &amp; 5s replay</span>
+                      <span className="kpi-meta">Inspect runs &amp; replay</span>
                     </button>
                     <button type="button" className="kpi-card kpi-card-btn" onClick={() => goToSection('strategies')}>
                       <span className="kpi-label">STRATEGIES</span>

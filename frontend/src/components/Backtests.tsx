@@ -21,11 +21,23 @@ import { MonteCarloCharts } from './MonteCarloCharts'
 import { RunComparison } from './RunComparison'
 import { BacktestSettings, monthLabel } from './BacktestSettings'
 import { BacktestDiagnostics } from './BacktestDiagnostics'
+import { TargetComparison, HtfSequence, htfExitSummary } from './HtfPrecision'
+import { HtfStudy, SetupActivity, type Trial } from './HtfStudy'
 import { RunRobustness } from './RunRobustness'
 
 const nyClock = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', second: '2-digit',
 })
+
+const nyDateClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/New_York', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit',
+})
+
+function runTitle(item: BacktestSummary) {
+  if (item.strategyVersion !== 'nq-htf-precision-v1') return item.strategyName
+  return item.strategyName.replace(/(\d+)m \/ (\d+)m \/ (\d+)m/, (_, key, structure, entry) =>
+    [key, structure, entry].map(n => n === '1440' ? '1D' : Number(n) >= 60 ? Number(n) / 60 + 'H' : n + 'm').join(' → '))
+}
 
 function formatHold(seconds: number): string {
   const safe = Math.max(0, Math.round(seconds))
@@ -149,6 +161,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
   const [draftRuns, setDraftRuns] = useState<BacktestSummary[]>([])
   const [runSearch, setRunSearch] = useState('')
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [wide, setWide] = useState(false)
   const [listFilter, setListFilter] = useState<'all' | 'drafts' | 'saved'>('all')
   const [runnerStrategyId, setRunnerStrategyId] = useState(initialRunnerId ?? 'nq-opening-structure-shift-v1')
   const [selected, setSelected] = useState(initialRunId ?? '')
@@ -157,7 +170,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
   const [loadedBaseline, setLoadedBaseline] = useState<SavedBacktest>()
   const [baselineError, setBaselineError] = useState('')
   const [newSetupNumber, setNewSetupNumber] = useState(0)
-  const [preset, setPreset] = useState<NonNullable<SavedBacktest['historical']>>()
+  const [preset, setPreset] = useState<NonNullable<SavedBacktest['historical']> & { trial?: Trial; source?: string }>()
   const [frozenRunId, setFrozenRunId] = useState('')
   const [run, setRun] = useState<SavedBacktest>()
   const [listError, setListError] = useState('')
@@ -190,7 +203,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
       if ((listFilter === 'drafts' && item.saved) || (listFilter === 'saved' && !item.saved)) return false
       if (!query.length) return true
       const dates = formatRunPeriod(item.periodStart, item.periodEnd)
-      const search = [item.strategyName, item.settingsLabel, dates, item.periodStart, item.periodEnd,
+      const search = [item.strategyName, runTitle(item), item.settingsLabel, dates, item.periodStart, item.periodEnd,
         item.dataInstrument, item.executionInstrument, item.saved ? 'saved' : 'draft',
         item.dataInstrument && item.executionInstrument && item.dataInstrument !== item.executionInstrument ? 'proxy' : '',
       ].join(' ').toLowerCase()
@@ -199,24 +212,26 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
   }, [allRuns, listFilter, runSearch])
   const selectedSummary = allRuns.find((item) => item.id === selected)
   const isDraftSelected = selectedSummary ? !selectedSummary.saved : selected.startsWith('draft_')
-  const activeBaselineId = compareOpen && compareBaselineId !== selected &&
-    savedRuns?.some((item) => item.id === compareBaselineId) ? compareBaselineId : ''
+  const baselineRow = compareOpen && compareBaselineId !== selected
+    ? allRuns.find((item) => item.id === compareBaselineId) : undefined
+  const activeBaselineId = baselineRow?.id ?? ''
   const comparisonBaseline = activeBaselineId && loadedBaseline?.summary.id === activeBaselineId ? loadedBaseline : undefined
 
   useEffect(() => {
     setBaselineError('')
     if (!activeBaselineId || comparisonBaseline) return
     const controller = new AbortController()
-    void api.getBacktest(activeBaselineId, controller.signal).then((baseline) => {
+    const read = baselineRow?.saved ? api.getBacktest : api.getBacktestDraft
+    void read(activeBaselineId, controller.signal).then((baseline) => {
       if (!controller.signal.aborted) setLoadedBaseline(baseline)
     }).catch((failure: unknown) => {
       if (!controller.signal.aborted) setBaselineError(errorText(failure))
     })
     return () => controller.abort()
-  }, [activeBaselineId, comparisonBaseline])
+  }, [activeBaselineId, baselineRow?.saved, comparisonBaseline])
 
   useEffect(() => {
-    if (!settingsOpen || options) return
+    if (options) return
     const controller = new AbortController()
     setOptionsError('')
     void api.backtestOptions(controller.signal).then((result) => {
@@ -228,7 +243,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
       if (!controller.signal.aborted) setOptionsError(errorText(failure))
     })
     return () => controller.abort()
-  }, [settingsOpen, options, optionsReload])
+  }, [options, optionsReload])
 
   const completed = useCallback((results: BacktestSummary[]) => {
     if (!results.length) return
@@ -239,11 +254,12 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
     setSelected(results[0].id)
     setSettingsOpen(false)
     setHistoryOpen(false)
-    setCompareOpen(false)
+    setCompareOpen(Boolean(preset?.trial && preset.source))
+    if (preset?.trial && preset.source) setCompareBaselineId(preset.source)
     focusRunResults()
     setNotice('Backtest complete · Draft ready')
     setReload((value) => value + 1)
-  }, [])
+  }, [preset])
 
   useEffect(() => {
     if (!active) return
@@ -314,11 +330,11 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
     focusRunResults()
   }
 
-  function editCurrentRun() {
+  function editCurrentRun(trial?: Trial) {
     if (!run?.historical) return
     setActionError('')
     setFrozenRunId('')
-    setPreset({ ...run.historical })
+    setPreset({ ...run.historical, trial, source: run.summary.id })
     setRunnerStrategyId(run.historical.request.strategy)
     setSettingsOpen(true)
     setHistoryOpen(false)
@@ -345,6 +361,8 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
       setNotice('Run saved')
       setDraftRuns((items) => items.filter((item) => item.id !== draftId))
       setSavedRuns((items) => [saved.summary, ...(items ?? []).filter((item) => item.id !== saved.summary.id)])
+      if (draftId === compareBaselineId) setCompareBaselineId(saved.summary.id)
+      if (preset?.source === draftId) setPreset({ ...preset, source: saved.summary.id })
       if (selected === draftId) {
         setRun(saved)
         setSelected(saved.summary.id)
@@ -412,9 +430,19 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
   function exportCsv() {
     if (!run) return
     const escapeCsv = (val: string) => (/[",\n]/.test(val) ? `"${val.replaceAll('"', '""')}"` : val)
-    const lines = ['closed_at,net_pnl,symbol,reason']
+    const hasHtf = run.trades.some(t => t.replay?.htf)
+    const extra = ['exit_session', 'side', 'quantity', 'level', 'tap_utc', 'sweep_utc', 'shift_utc',
+      'signals', 'body_percent', 'fvg_confirmed_utc', 'execution', 'trigger', 'entry_utc', 'entry', 'stop', 'target',
+      'exit', 'exit_type', 'best_move_r', 'worst_move_r', 'weekend_exit']
+    const iso = (n?: number | null) => n == null ? '' : new Date(n * 1000).toISOString()
+    const lines = [['closed_at','net_pnl','symbol','reason', ...(hasHtf ? extra : [])].join(',')]
     for (const t of run.trades) {
-      lines.push([t.closedAt, (t.netPnlCents / 100).toFixed(2), escapeCsv(t.symbol), escapeCsv(t.reason)].join(','))
+      const r = t.replay, h = r?.htf
+      const detail = hasHtf ? [t.sessionDate, r?.side, r?.shares, h?.levelKind, iso(h?.tapAt), iso(h?.sweepAt), iso(h?.structureAt),
+        h?.confirmation, h?.bodyPct, iso(h?.gapAt), h?.fillMode, h?.triggerPrice, iso(r?.modeledEntryAt), r?.entryPrice, r?.stopPrice,
+        r?.targetPrice, r?.exitPrice, r?.exitKind, h?.favorableR, h?.adverseR, h?.weekendExit] : []
+      lines.push([t.closedAt, (t.netPnlCents / 100).toFixed(2), t.symbol, t.reason, ...detail]
+        .map(x => escapeCsv(String(x ?? ''))).join(','))
     }
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' })
     const url = URL.createObjectURL(blob)
@@ -436,6 +464,10 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
           <p className="panel-sub backtests-local"><span aria-hidden="true" /> Local historical replay</p>
         </div>
         <div className="row-actions">
+          {catalog.some(item => item.runnerKind === 'htf_precision') &&
+            <button type="button" className="btn htf-launch" onClick={() => openRunnerForStrategy('nq-htf-precision-v1')}>
+              <IconChart /> HTF Precision
+            </button>}
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setBlueprintOpen(true)}>Strategy spec</button>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setImportOpen(true)}>Import CSV</button>
           <button type="button" className="btn btn-primary" aria-controls="backtest-settings"
@@ -456,6 +488,10 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
             <IconTerminal /> Setup
           </button>
         </div>
+        <button type="button" className="btn btn-ghost btn-sm backtests-expand"
+          aria-expanded={!wide} aria-controls="backtest-history" onClick={() => setWide(v => !v)}>
+          {wide ? 'Show run history' : 'Hide run history'}
+        </button>
         <button type="button" className="btn btn-ghost btn-sm backtests-history-toggle"
           aria-expanded={historyOpen} aria-controls="backtest-history" onClick={() => setHistoryOpen((value) => !value)}>
           <IconSearch /> Run history <span className="muted">{allRuns.length}</span>
@@ -467,7 +503,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
         <button type="button" className="btn-link" onClick={() => { setActionError(''); setReload((value) => value + 1) }}>Retry</button>
       </div>}
 
-      <div className="backtests-workspace">
+      <div className={`backtests-workspace${wide ? ' is-wide' : ''}`}>
         <aside id="backtest-history" aria-label="Run history" className={`panel backtests-history${historyOpen ? ' is-open' : ''}`}>
           <div className="backtests-history-title">
             <h2>Run history <span className="muted">{allRuns.length}</span></h2>
@@ -499,12 +535,18 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
           <ul className="backtests-run-list" aria-label="Backtest runs">
             {listedRuns.map((item) => {
               const hasProxy = item.dataInstrument && item.executionInstrument && item.dataInstrument !== item.executionInstrument
-              const exit = item.settingsLabel?.match(/\bexit \d{2}:\d{2}/)?.[0]
+              const exit = item.strategyVersion === 'nq-htf-precision-v1'
+                ? item.settingsLabel?.includes('ratio stop') ? 'Ratio stop' : 'Key-level stop'
+                : item.settingsLabel?.match(/\bexit \d{2}:\d{2}/)?.[0]
               return <li key={item.id}>
                 <button type="button" className="backtests-run-entry" aria-current={item.id === selected ? 'true' : undefined}
                   onClick={() => selectFromHistory(item.id)}>
-                  <span className="backtests-run-name">{item.strategyName}</span>
+                  <span className="backtests-run-name">{runTitle(item)}</span>
                   <span className="backtests-run-facts">{formatRunPeriod(item.periodStart, item.periodEnd)}{exit && ` · ${exit}`}</span>
+                  {item.strategyVersion === 'nq-htf-precision-v1' && <span className="backtests-run-facts">
+                    {item.tradeCount} {item.tradeCount === 1 ? 'trade' : 'trades'} · {item.settingsLabel?.includes('fixed_rr target') ? 'Fixed R' : item.settingsLabel?.includes('nearest target') ? 'Nearest' : 'Key target'}
+                    {item.settingsLabel?.includes('limit fill') ? ' · Limit' : item.settingsLabel?.includes('reaction fill') ? ' · Reaction' : ' · Next open'}
+                  </span>}
                   <span className="backtests-run-result">
                     <span className={`status-pill ${item.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>{item.saved ? 'Saved' : 'Draft'}</span>
                     {hasProxy && <span className="backtests-run-proxy">{item.dataInstrument} prices → {item.executionInstrument} sizing</span>}
@@ -542,7 +584,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
                 run={run}
                 compareOpen={compareOpen}
                 comparison={compareOpen && <RunComparison run={run} runs={allRuns} id={compareBaselineId}
-                  baseline={comparisonBaseline} error={baselineError}
+                  key={compareBaselineId} baseline={comparisonBaseline} error={baselineError}
                   onBaseline={setCompareBaselineId} onSwap={(baselineId) => {
                     if (!comparisonBaseline) return
                     setRun(comparisonBaseline)
@@ -795,7 +837,7 @@ function RunDetails({
   onExportCsv?: () => void
   onSaveDraft?: () => void
   savingDraft?: boolean
-  onEdit?: () => void
+  onEdit?: (trial?: Trial) => void
   onRemove: () => void
   busyAction: boolean
   onPlanBot: () => void
@@ -890,7 +932,7 @@ function RunDetails({
       }
     }
     for (const t of run.trades) {
-      const row = ensure(t.closedAt.slice(0, 7))
+      const row = ensure((t.sessionDate ?? t.closedAt).slice(0, 7))
       row.trades += 1
       if (t.netPnlCents > 0) row.wins += 1
       else if (t.netPnlCents < 0) row.losses += 1
@@ -958,9 +1000,9 @@ function RunDetails({
     for (let i = 0; i < run.trades.length; i++) {
       const t = run.trades[i]
       if (activeMonth) {
-        if (t.closedAt.slice(0, 7) !== activeMonth) continue
+        if ((t.sessionDate ?? t.closedAt).slice(0, 7) !== activeMonth) continue
       } else if (activeYear) {
-        if (t.closedAt.slice(0, 4) !== activeYear) continue
+        if ((t.sessionDate ?? t.closedAt).slice(0, 4) !== activeYear) continue
       }
       out.push({ trade: t, runIndex: i })
     }
@@ -980,7 +1022,7 @@ function RunDetails({
   const dailyTotals = useMemo(() => {
     const totals = new Map<string, { count: number; cents: number }>()
     for (const trade of scopedTrades) {
-      const date = trade.closedAt.slice(0, 10)
+      const date = (trade.sessionDate ?? trade.closedAt).slice(0, 10)
       const daily = totals.get(date) ?? { count: 0, cents: 0 }
       totals.set(date, { count: daily.count + 1, cents: daily.cents + trade.netPnlCents })
     }
@@ -992,7 +1034,7 @@ function RunDetails({
     setActiveMonth(null)
     setCurveDate(null)
     setVisible(200)
-    const targetTrades = year ? run.trades.filter((t) => t.closedAt.slice(0, 4) === year) : run.trades
+    const targetTrades = year ? run.trades.filter((t) => (t.sessionDate ?? t.closedAt).slice(0, 4) === year) : run.trades
     setSelectedTrade(targetTrades.findIndex((t) => t.replay))
     setPhase({ entered: true, exited: true })
     if (openTab) setTab(openTab)
@@ -1005,9 +1047,9 @@ function RunDetails({
     setCurveDate(null)
     setVisible(200)
     const targetTrades = ym
-      ? run.trades.filter((t) => t.closedAt.slice(0, 7) === ym)
+      ? run.trades.filter((t) => (t.sessionDate ?? t.closedAt).slice(0, 7) === ym)
       : activeYear
-        ? run.trades.filter((t) => t.closedAt.slice(0, 4) === activeYear)
+        ? run.trades.filter((t) => (t.sessionDate ?? t.closedAt).slice(0, 4) === activeYear)
         : run.trades
     setSelectedTrade(targetTrades.findIndex((t) => t.replay))
     setPhase({ entered: true, exited: true })
@@ -1028,6 +1070,8 @@ function RunDetails({
   const compactSummaryLine = compactSettingTags(summary.settingsLabel).join(' · ')
   const engine = run.historical?.request.engine ?? run.legacyQqq?.request.engine
   const lookahead = strategy.parameters.entryLookaheadChecks
+  const htfSettings = run.historical?.request.settings
+  const htf = htfSettings && 'keyMinutes' in htfSettings ? htfSettings : undefined
 
   const scopedStats = useMemo(() => {
     if (!activeMonth && !activeYear) {
@@ -1182,8 +1226,8 @@ function RunDetails({
     const riskPerUnit = rep ? Math.abs(rep.entryPrice - rep.stopPrice) : 0
     const totalRiskUsd = unitMultiplier && riskPerUnit > 0 ? riskPerUnit * unitMultiplier : null
     const netR = totalRiskUsd ? (item.netPnlCents / 100) / totalRiskUsd : null
-    const exitKind = rep?.exitKind ?? 'other'
-    const exitLabel = rep ? exitLabels[rep.exitKind] : 'Closed'
+    const exitKind = rep?.htf?.weekendExit ? 'weekend' : rep?.exitKind ?? 'other'
+    const exitLabel = rep?.htf?.weekendExit ? 'Weekend cutoff' : rep ? exitLabels[rep.exitKind] : 'Closed'
     const sizeLabel = rep?.shares
       ? `${rep.shares.toLocaleString('en-US')} ${rep.pointMultiplier ? 'ct' : 'sh'}`
       : unitMultiplier ? `${unitMultiplier}` : '—'
@@ -1198,7 +1242,7 @@ function RunDetails({
       totalRiskUsd,
       netR,
       sizeLabel,
-      date: item.closedAt.slice(0, 10),
+      date: (item.sessionDate ?? item.closedAt).slice(0, 10),
     }
   }), [scopedTrades, strategy.parameters])
 
@@ -1311,8 +1355,8 @@ function RunDetails({
 
   return <>
     <header className="run-pin" aria-label="Selected run" aria-live="polite">
-      <h2 title={summary.strategyName}>{summary.strategyName}
-        {run.historical && <span className="run-pin-exit"> · Exit {run.historical.request.settings.timedExit} NY</span>}
+      <h2 title={summary.strategyName}>{runTitle(summary)}
+        {run.historical && 'timedExit' in run.historical.request.settings && <span className="run-pin-exit"> · Exit {run.historical.request.settings.timedExit} NY</span>}
       </h2>
       <span className="mono">{activeMonth ?? activeYear ?? `${summary.periodStart} – ${summary.periodEnd}`}</span>
       <strong className={hasProxyPrices ? 'run-result-proxy' : ''}>
@@ -1345,7 +1389,7 @@ function RunDetails({
             Copy for AI review
           </button>
           {reviewCopy && <span role="status" className="desk-toast">{reviewCopy}</span>}
-          {onEdit && <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction} onClick={onEdit}>Edit settings</button>}
+          {onEdit && <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction} onClick={() => onEdit()}>Edit settings</button>}
           <details className="backtests-menu">
             <summary className="btn btn-ghost btn-xs" aria-label="More run actions">•••</summary>
             <div className="backtests-menu-items" onClick={closeActionMenu}>
@@ -1361,7 +1405,8 @@ function RunDetails({
       </div>
       <div className="run-result-quality" aria-label="Contract and data quality">
         <span>{coverageLabel(scopedStats.coveredSessions, scopedStats.unavailableSessions)}</span>
-        <span>{typeof lookahead === 'number' ? `${lookahead.toLocaleString('en-US')} lookahead checks · full run` : 'Lookahead unrecorded'}</span>
+        {htf ? <span>{htfExitSummary(htf)} · {htf.entryModel === 'quadrant' ? htf.quadrant + '% leg' : htf.entryModel.toUpperCase()} · {htf.fillMode === 'limit' ? 'Limit' : htf.fillMode === 'reaction' ? 'Reaction' : 'Next open'} · {htf.confirmationMode === 'two' ? '2+ signals' : htf.confirmationMode === 'all' ? 'All selected' : 'Any signal'}{htf.requireDisplacement && ' + displacement'} · {htf.maxSessions} session limit{htf.weekendMode === 'flat' && ' · Weekend exit'}</span>
+          : <span>{typeof lookahead === 'number' ? `${lookahead.toLocaleString('en-US')} lookahead checks · full run` : 'Lookahead unrecorded'}</span>}
       </div>
 
       {run.pnlBasis === 'gross' && <p className="backtest-basis">Before fees and slippage</p>}
@@ -1647,6 +1692,11 @@ function RunDetails({
       </div>
 
     {tab === 'performance' && <>
+      {htf && scopedTrades.some(t => t.replay?.htf) &&
+        <HtfStudy key={activeMonth ?? activeYear ?? 'all'} trades={scopedTrades} settings={htf}
+          replay={openTradeReplayFromCurve} edit={busyAction ? undefined : onEdit} />}
+      {htf && <SetupActivity sessions={scopedSessions} />}
+      <TargetComparison run={run} trades={scopedTrades} />
       {monthlyRows.length > 1 && (
         <section className="panel" aria-label={isMultiYear && !activeYear && breakdownMode === 'year' ? 'Yearly breakdown' : 'Monthly breakdown'}>
           <div className="panel-header">
@@ -1833,7 +1883,7 @@ function RunDetails({
           <section className="panel chart-stage-card">
             <div className="panel-header">
               <div>
-                <h2>Trade replay · {trade.closedAt.slice(0, 10)}</h2>
+                <h2>Trade replay · {(trade.sessionDate ?? trade.closedAt).slice(0, 10)}</h2>
                 <p className="panel-sub">
                   {selectedReplay.barIntervalSeconds < 60
                     ? `${selectedReplay.barIntervalSeconds}-second candles`
@@ -1866,7 +1916,7 @@ function RunDetails({
                   <label htmlFor="replay-trade">Select trade</label>
                   <select id="replay-trade" value={selectedTrade} onChange={(event) => inspectTrade(Number(event.target.value), false)}>
                     {replayOptions.map(({ item, index }) => <option key={index} value={index}>
-                      {item.closedAt.slice(0, 10)} · {item.symbol} · {item.replay?.side.toUpperCase()} · {dollars(item.netPnlCents)}
+                      {(item.sessionDate ?? item.closedAt).slice(0, 10)} · {item.symbol} · {item.replay?.side.toUpperCase()} · {dollars(item.netPnlCents)}
                     </option>)}
                   </select>
                 </div>
@@ -1910,7 +1960,7 @@ function RunDetails({
               </div>
               <div>
                 <span className="telemetry-label">Exit type</span>
-                <span className="telemetry-val mono">{phase.exited ? exitLabels[selectedReplay.exitKind] : 'Open…'}</span>
+                <span className="telemetry-val mono">{phase.exited ? (selectedReplay.htf?.weekendExit ? 'Weekend cutoff' : exitLabels[selectedReplay.exitKind]) : 'Open…'}</span>
               </div>
             </div>
             <div className="telemetry-tile">
@@ -1968,7 +2018,7 @@ function RunDetails({
             <div className="telemetry-tile">
               <div>
                 <span className="telemetry-label">Hold time</span>
-                <span className="telemetry-val mono">{formatHold(selectedReplay.exitTime - selectedReplay.entryTime)}</span>
+                <span className="telemetry-val mono">{formatHold((selectedReplay.modeledExitAt ?? selectedReplay.exitTime) - (selectedReplay.modeledEntryAt ?? selectedReplay.entryTime))}</span>
               </div>
               <div>
                 <span className="telemetry-label">Trigger bar</span>
@@ -1982,7 +2032,7 @@ function RunDetails({
           <section className="panel sequence-card">
             <h3><span className="seq-bullet seq-bullet-lime" /> Trade execution</h3>
             <dl className="sequence-kv">
-              <div><dt>Session date</dt><dd className="mono">{trade.closedAt.slice(0, 10)}</dd></div>
+              <div><dt>Session date</dt><dd className="mono">{(trade.sessionDate ?? trade.closedAt).slice(0, 10)}</dd></div>
               <div><dt>Position size</dt><dd className="mono">
                 {selectedReplay.shares
                   ? selectedReplay.pointMultiplier
@@ -1995,13 +2045,15 @@ function RunDetails({
               </dd></div>}
               <div><dt>Gross P&amp;L</dt><dd className="mono">{trade.grossPnlCents !== null ? dollars(trade.grossPnlCents) : '—'}</dd></div>
               <div><dt>Costs deducted</dt><dd className="mono">{selectedCostCents !== null ? dollars(-selectedCostCents) : '—'}</dd></div>
-              {phase.exited && excursion && excursion.interior > 0 && <>
+              {phase.exited && excursion && (excursion.interior > 0 || selectedReplay.htf?.favorableR != null) && <>
                 <div><dt>Best move while open (MFE)</dt><dd className="mono">{excursion.favorable.toFixed(2)} pt</dd></div>
                 <div><dt>Worst move while open (MAE)</dt><dd className="mono">{excursion.adverse.toFixed(2)} pt</dd></div>
                 <div><dt>Move given back by exit</dt><dd className="mono">{excursion.giveback.toFixed(2)} pt</dd></div>
               </>}
             </dl>
-            {phase.exited && excursion && (excursion.interior > 0
+            {phase.exited && excursion && (selectedReplay.htf?.favorableR != null
+              ? <p className="panel-sub">Best {selectedReplay.htf.favorableR.toFixed(2)}R · Worst −{selectedReplay.htf.adverseR?.toFixed(2)}R. One-second prices before costs. Unknown extremes in the fill seconds are excluded.</p>
+              : excursion.interior > 0
               ? <p className="panel-sub">Price moves use fills and complete candles between entry and exit. Extremes in the partial fill candles are excluded, so the measured moves can be smaller than the true moves.</p>
               : <p className="panel-sub">This trade closed before a complete candle formed between the fills. The chart can’t reliably estimate its intratrade extremes.</p>)}
           </section>
@@ -2015,7 +2067,8 @@ function RunDetails({
                   <span>{event.kind === 'CISD' ? 'Closed through the opposing sequence open' : 'Closed beyond the far edge of the opposing gap'} at {event.level.toFixed(2)}</span>
                 </li>
               ))}
-              {selectedReplay.signalTime != null && !selectedReplay.signalKind && (
+              {selectedReplay.htf && <HtfSequence trace={selectedReplay.htf} confirmed={selectedReplay.signalConfirmedAt!} />}
+              {selectedReplay.signalTime != null && !selectedReplay.signalKind && !selectedReplay.htf && (
                 <li>
                   <span className="seq-tag seq-tag-signal">SHIFT</span>
                   <span className="mono">{nyClock.format((selectedReplay.signalConfirmedAt ?? selectedReplay.signalTime + selectedReplay.barIntervalSeconds) * 1000)} NY</span>
@@ -2024,13 +2077,13 @@ function RunDetails({
               )}
               <li>
                 <span className="seq-tag seq-tag-entry">ENTRY</span>
-                <span className="mono">{nyClock.format(selectedReplay.entryTime * 1000)} NY</span>
+                <span className="mono">{(selectedReplay.htf ? nyDateClock : nyClock).format((selectedReplay.modeledEntryAt ?? selectedReplay.entryTime) * 1000)} NY</span>
                 <span>{selectedReplay.side === 'long' ? 'Long' : 'Short'} next-bar open @ {selectedReplay.pointMultiplier ? selectedReplay.entryPrice.toFixed(2) : `$${selectedReplay.entryPrice.toFixed(2)}`} (stop {selectedReplay.pointMultiplier ? selectedReplay.stopPrice.toFixed(2) : `$${selectedReplay.stopPrice.toFixed(2)}`})</span>
               </li>
               <li>
                 <span className="seq-tag seq-tag-exit">EXIT</span>
-                <span className="mono">{nyClock.format(selectedReplay.exitTime * 1000)} NY</span>
-                <span>{exitLabels[selectedReplay.exitKind]} @ {selectedReplay.pointMultiplier ? selectedReplay.exitPrice.toFixed(2) : `$${selectedReplay.exitPrice.toFixed(2)}`} · {dollars(trade.netPnlCents)}</span>
+                <span className="mono">{(selectedReplay.htf ? nyDateClock : nyClock).format((selectedReplay.modeledExitAt ?? selectedReplay.exitTime) * 1000)} NY</span>
+                <span>{(selectedReplay.htf?.weekendExit ? 'Weekend cutoff' : exitLabels[selectedReplay.exitKind])} @ {selectedReplay.pointMultiplier ? selectedReplay.exitPrice.toFixed(2) : `$${selectedReplay.exitPrice.toFixed(2)}`} · {dollars(trade.netPnlCents)}</span>
               </li>
             </ol>
             {trade.reason && <p className="trade-focus-reason">{trade.reason}</p>}

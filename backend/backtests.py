@@ -13,6 +13,7 @@ from typing import Annotated, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from .execution_model import ExitKind
+from .historical_bars import NY
 
 MAX_TRADES = 25000
 MAX_SESSIONS = 10000
@@ -151,12 +152,83 @@ class OpeningSettings(BacktestModel):
 BacktestEngineId = Literal["primus-python", "lumibot", "lean"]
 
 
+HTF_ID = "nq-htf-precision-v1"
+
+
+class HtfSettings(BacktestModel):
+    """Independent strategy profile. Never inherit opening-session constraints."""
+    keyMinutes: Literal[60, 120, 240, 1440]
+    structureMinutes: Literal[5, 15, 30, 60] = 15
+    entryMinutes: Literal[1, 3, 5] = 1
+    useFvg: bool = True
+    useOb: bool = True
+    useSwing: bool = True
+    # Missing fields must reproduce runs saved before these controls existed.
+    # The strategy registry sets the starting profile for new experiments.
+    sweepMode: Literal["off", "swings", "all"] = "off"
+    obMode: Literal["basic", "break", "fvg", "both"] = "basic"
+    invalidation: Literal["key", "structure"] = "key"
+    strength: int = Field(default=2, ge=1, le=10)
+    levelAge: int = Field(default=40, ge=3, le=120)
+    useMss: bool = True
+    useCisd: bool = True
+    useIfvg: bool = True
+    confirmationMode: Literal["any", "two", "all"] = "any"
+    requireDisplacement: bool = False
+    displacementBodyPct: int = Field(default=60, ge=1, le=100)
+    displacementMultiple: float = Field(default=1.25, ge=0, le=10)
+    confirmationBars: int = Field(default=8, ge=1, le=96)
+    entryModel: Literal["quadrant", "fvg", "cisd"] = "quadrant"
+    fillMode: Literal["next", "limit", "reaction"] = "next"
+    quadrant: float = Field(default=50, ge=0, le=100)
+    entryBars: int = Field(default=45, ge=1, le=240)
+    direction: DirectionFilter = "both"
+    stopMode: Literal["level", "ratio"] = "level"
+    stopBufferTicks: int = Field(default=1, ge=0, le=200)
+    targetMode: Literal["swing", "fvg", "nearest", "fixed_rr"] = "nearest"
+    rewardRisk: float = Field(default=3, ge=0.25, le=20)
+    minRewardRisk: float = Field(default=0, ge=0, le=20)
+    excludeOpenMinutes: int = Field(default=120, ge=0, le=600)
+    excludeCloseMinutes: int = Field(default=120, ge=0, le=600)
+    maxSessions: int = Field(default=2, ge=1, le=3)
+    weekendMode: Literal["hold", "flat"] = "hold"
+    weekendBufferMinutes: int = Field(default=5, ge=1, le=120)
+    contract: ContractCode = "MNQ"
+    allowProxy: bool = False
+    postExitMinutes: int = Field(default=10, ge=0, le=60)
+    sizingMode: SizingMode = "risk_percent"
+    accountSizeUsd: int = Field(default=50_000, ge=100, le=100_000_000)
+    maxContracts: Optional[int] = Field(default=10, ge=1, le=1000)
+    riskPercent: float = Field(default=1, gt=0, le=25)
+    contracts: int = Field(default=1, ge=1, le=1000)
+    feeCentsPerContractPerSide: int = Field(default=62, ge=0, le=10_000)
+    slippageTicksPerSide: int = Field(default=1, ge=0, le=40)
+
+    @model_validator(mode="after")
+    def coherent(self) -> "HtfSettings":
+        if not self.entryMinutes < self.structureMinutes < self.keyMinutes or self.structureMinutes % self.entryMinutes:
+            raise ValueError("Use descending timeframes with an integral number of entry bars per structure bar.")
+        if not any((self.useFvg, self.useOb, self.useSwing)):
+            raise ValueError("Choose at least one key level.")
+        if not any((self.useMss, self.useCisd, self.useIfvg)):
+            raise ValueError("Choose at least one structure confirmation.")
+        if self.confirmationMode == "two" and sum((self.useMss, self.useCisd, self.useIfvg)) < 2:
+            raise ValueError("Select at least two signals for the two-confirmation rule.")
+        if self.entryModel == "cisd" and self.fillMode != "next":
+            raise ValueError("CISD requires a confirmed close and a next-open entry.")
+        if self.stopMode == "ratio" and self.targetMode == "fixed_rr":
+            raise ValueError("A ratio-derived stop needs a swing or opposing gap target.")
+        if self.levelAge < self.strength and self.useSwing:
+            raise ValueError("Level life must allow time for swing confirmation.")
+        return self
+
+
 class HistoricalRunRequest(BacktestModel):
     engine: BacktestEngineId = "primus-python"
     strategy: str = Field(default="nq-opening-structure-shift-v1", min_length=1, max_length=80)
     datasetId: str = Field(pattern=r"^[a-f0-9]{64}$")
     months: list[Month] = Field(min_length=1, max_length=MAX_MONTHS)
-    settings: OpeningSettings = Field(default_factory=OpeningSettings)
+    settings: Union[HtfSettings, OpeningSettings] = Field(default_factory=OpeningSettings)
 
     @property
     def reversal_window(self) -> ReversalWindow:
@@ -164,6 +236,10 @@ class HistoricalRunRequest(BacktestModel):
 
     @model_validator(mode="after")
     def validate_strategy_window(self) -> "HistoricalRunRequest":
+        if (self.strategy == HTF_ID) != isinstance(self.settings, HtfSettings):
+            raise ValueError("Use the settings profile matching the selected strategy.")
+        if isinstance(self.settings, HtfSettings):
+            return self
         window = self.reversal_window
         if self.settings.entryStart < window.bias_end or self.settings.stopReference < window.start:
             raise ValueError(f"Set entry at or after {window.bias_end} and the stop reference at or after {window.start} New York time.")
@@ -309,7 +385,44 @@ class ReplayIndicators(BacktestModel):
     vwap: list[ReplayVwapPoint] = Field(default_factory=list, max_length=4681)
 
 
+class TargetResult(BacktestModel):
+    target: float
+    exitAt: int
+    exitKind: ExitKind
+    netPnlCents: int
+
+
+class HtfTrace(BacktestModel):
+    levelKind: Literal["FVG", "OB", "Swing"]
+    levelLow: float
+    levelHigh: float
+    knownAt: int
+    tapAt: int
+    structureAt: int
+    confirmation: str = Field(max_length=30)
+    legStart: int
+    legLow: float
+    legHigh: float
+    triggerPrice: float
+    entryModel: str = Field(max_length=40)
+    fillMode: Literal["next", "limit", "reaction"] = "next"
+    readyAt: Optional[int] = None
+    sweepAt: Optional[int] = None
+    sweepPrice: Optional[float] = None
+    bodyPct: Optional[float] = Field(default=None, ge=0, le=100)
+    gapAt: Optional[int] = None
+    gapLow: Optional[float] = None
+    gapHigh: Optional[float] = None
+    weekendExit: bool = False
+    heldWeekend: Optional[bool] = None
+    favorableR: Optional[float] = Field(default=None, ge=0)
+    adverseR: Optional[float] = Field(default=None, ge=0)
+    targetKind: Literal["swing", "fvg", "fixed_rr"]
+    comparisons: dict[Literal["swing", "fvg", "fixed_rr"], TargetResult]
+
+
 class ReplayMetadata(BacktestModel):
+    htf: Optional[HtfTrace] = None
     side: Literal["long", "short"]
     barIntervalSeconds: Literal[5, 15, 30, 60] = 60
     signalTime: Optional[int] = None
@@ -337,12 +450,37 @@ class TradeReplay(ReplayMetadata):
 
     @model_validator(mode="after")
     def valid_replay(self) -> "TradeReplay":
+        if self.htf:
+            h = self.htf
+            limit = h.fillMode == "limit"
+            if (self.signalTime is None or self.signalConfirmedAt is None or self.modeledEntryAt is None
+                    or self.modeledExitAt is None or not (
+                        h.knownAt <= h.tapAt < h.structureAt <= (h.readyAt or h.structureAt)
+                        <= self.signalTime <= self.signalConfirmedAt
+                        <= self.modeledEntryAt <= self.modeledExitAt
+                    ) or (not limit and self.signalTime == self.signalConfirmedAt)
+                    or (limit and (self.signalConfirmedAt != self.modeledEntryAt or self.signalTime != self.entryTime
+                                   or self.entryPrice != h.triggerPrice or h.readyAt is None))
+                    or (h.sweepAt is None) != (h.sweepPrice is None)
+                    or (h.sweepAt is not None and not h.tapAt <= h.sweepAt < h.structureAt)
+                    or (h.gapLow is None) != (h.gapHigh is None)
+                    or (h.gapLow is None) != (h.gapAt is None)
+                    or (h.gapLow is not None and (h.gapHigh <= h.gapLow
+                        or not h.structureAt < h.gapAt <= (h.readyAt or 0)))
+                    or h.legStart >= h.structureAt or h.legLow >= h.legHigh or h.levelLow > h.levelHigh):
+                raise ValueError("Invalid HTF level, structure, entry or exit sequence.")
+            selected = h.comparisons.get(h.targetKind)
+            if (not selected or selected.target != self.targetPrice or selected.exitAt != self.modeledExitAt
+                    or selected.exitKind != self.exitKind
+                    or any(result.exitAt < self.modeledEntryAt for result in h.comparisons.values())):
+                raise ValueError("HTF comparison must include the actual target and respect the entry time.")
         times = [bar.time for bar in self.bars]
         if times != sorted(set(times)) or self.entryTime not in times or self.exitTime not in times:
             raise ValueError("Replay bars must be unique and chronological and contain the entry and exit.")
         if self.entryTime > self.exitTime:
             raise ValueError("The replay exit cannot precede entry.")
-        if self.signalTime is not None and (self.signalTime not in times or self.signalTime >= self.entryTime):
+        if self.signalTime is not None and (self.signalTime not in times or (
+                self.signalTime >= self.entryTime and not (self.htf and self.htf.fillMode == "limit"))):
             raise ValueError("The replay signal must identify a bar before entry.")
         if any(event.confirmedAt > (self.signalConfirmedAt or self.entryTime) for event in self.entryConfirmations):
             raise ValueError("Entry confirmations must be known by the signal close.")
@@ -366,9 +504,29 @@ class BacktestSession(BacktestModel):
     outcome: Literal["traded", "skipped", "unavailable"]
     reason: str = Field(min_length=1, max_length=500)
     referenceContext: Optional[ReferenceContext] = None
+    htfStats: Optional[dict[str, Annotated[int, Field(ge=0)]]] = None
 
 
 class ClosedTrade(BacktestModel):
+    sessionDate: Optional[str] = None
+
+    @property
+    def accounting_day(self) -> str:
+        return self.sessionDate or self.closedAt[:10]
+
+    @model_validator(mode="after")
+    def validate_session(self) -> "ClosedTrade":
+        if self.replay and self.replay.htf:
+            trace = self.replay.htf
+            if trace.comparisons[trace.targetKind].netPnlCents != self.netPnlCents:
+                raise ValueError("HTF target comparison does not match the trade's net result.")
+        if self.sessionDate is not None:
+            closed = datetime.fromisoformat(self.closedAt.replace("Z", "+00:00")).astimezone(NY)
+            expected = closed.date() + timedelta(days=int(closed.hour >= 18))
+            if self.sessionDate != expected.isoformat():
+                raise ValueError("The reported ETH session must match the close timestamp.")
+        return self
+
     closedAt: str = Field(min_length=19, max_length=40)
     netPnlCents: int = Field(ge=-MAX_TRADE_CENTS, le=MAX_TRADE_CENTS)
     grossPnlCents: Optional[int] = Field(default=None, ge=-MAX_TRADE_CENTS, le=MAX_TRADE_CENTS)
@@ -391,17 +549,17 @@ class BacktestCreate(BacktestConfig):
 
     @model_validator(mode="after")
     def validate_trade_period(self) -> "BacktestCreate":
-        if any(not self.periodStart <= trade.closedAt[:10] <= self.periodEnd for trade in self.trades):
-            raise ValueError("Every trade close must fall inside the run's UTC date range.")
+        if any(not self.periodStart <= trade.accounting_day <= self.periodEnd for trade in self.trades):
+            raise ValueError("Every trade close must fall inside the run's date range.")
         if self.sessions:
-            trade_days = {trade.closedAt[:10] for trade in self.trades}
+            trade_days = {trade.accounting_day for trade in self.trades}
             dates = {session.date for session in self.sessions}
             if len(dates) != len(self.sessions) or any(
                 not self.periodStart <= date.fromisoformat(day).isoformat() <= self.periodEnd for day in dates
             ):
-                raise ValueError("Coverage dates must be unique and inside the run's UTC date range.")
+                raise ValueError("Coverage dates must be unique and inside the run's date range.")
             if trade_days != {session.date for session in self.sessions if session.outcome == "traded"}:
-                raise ValueError("Coverage must mark the UTC dates with closed trades as traded.")
+                raise ValueError("Coverage must mark the accounting dates with closed trades as traded.")
         return self
 
 
@@ -466,6 +624,16 @@ def summarize_run_settings(
     contract = parameters.get("contract")
     if isinstance(contract, str) and contract in CONTRACT_MULTIPLIERS:
         parts.append(f"{contract} (${CONTRACT_MULTIPLIERS[contract]}/pt)")
+    if "keyMinutes" in parameters:
+        parts.extend([f"{parameters.get('keyMinutes')}m / {parameters.get('structureMinutes')}m / {parameters.get('entryMinutes')}m",
+                      f"{parameters.get('entryModel')} entry", f"{parameters.get('stopMode')} stop",
+                      f"{parameters.get('targetMode')} target", f"{parameters.get('rewardRisk')}R benchmark"])
+        if "confirmationMode" in parameters:
+            names = [name for name in ("MSS", "CISD", "IFVG") if parameters.get("use" + name.title())]
+            parts.extend([f"{parameters['confirmationMode']} of {'/'.join(names)}",
+                          f"{parameters.get('fillMode', 'next')} fill", f"weekends {parameters.get('weekendMode', 'hold')}"])
+            if parameters.get("requireDisplacement"):
+                parts.append("displacement")
     trigger = parameters.get("triggerSeconds")
     if isinstance(trigger, int) and not isinstance(trigger, bool) and trigger != 5:
         parts.append(f"{trigger}s trigger")
@@ -497,7 +665,7 @@ def summarize_run_settings(
     if target_mode == "or_midpoint":
         pct_val = rng_pct if isinstance(rng_pct, (int, float)) and not isinstance(rng_pct, bool) else 50
         parts.append(f"{pct_val:g}% OR target")
-    elif target_mode == "fixed_rr" and isinstance(min_rr, (int, float)) and not isinstance(min_rr, bool):
+    elif target_mode == "fixed_rr" and "keyMinutes" not in parameters and isinstance(min_rr, (int, float)) and not isinstance(min_rr, bool):
         parts.append(f"{min_rr:g}R target")
     elif target_mode == "opening_open":
         window = str(parameters.get("openingWindow", OPENING_REVERSAL.label))
@@ -640,7 +808,7 @@ def performance(run: BacktestCreate) -> BacktestMetrics:
     daily = {session.date: 0 for session in run.sessions if session.outcome != "unavailable"}
     if daily:
         for trade in run.trades:
-            daily[trade.closedAt[:10]] += trade.netPnlCents
+            daily[trade.accounting_day] += trade.netPnlCents
     values = list(daily.values())
     sharpe = sortino = None
     if len(values) >= 2:
@@ -806,7 +974,7 @@ def simulate_backtest(run: BacktestCreate, settings: SimulationRequest) -> Simul
         raise ValueError("Block length must be shorter than the covered sample.")
     daily: dict[str, list[int]] = {}
     for trade in sorted(run.trades, key=lambda trade: trade.closedAt):
-        daily.setdefault(trade.closedAt[:10], []).append(trade.netPnlCents)
+        daily.setdefault(trade.accounting_day, []).append(trade.netPnlCents)
     blocks: list[list[list[int]]] = []
     segment: list[list[int]] = []
     prev_date: Optional[date] = None

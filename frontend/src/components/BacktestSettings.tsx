@@ -1,5 +1,8 @@
 import { flushSync } from 'react-dom'
 import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from 'react'
+import { HtfControls, htfSummary } from './HtfPrecision'
+import type { Trial } from './HtfStudy'
+import { changedSettings, settingLabel } from '../backtestResearch'
 import { api, ApiError } from '../api'
 import { ENTRY_CONFIRMATION_LABELS, PIVOT_LABELS, formatUsd } from '../format'
 import type {
@@ -14,6 +17,7 @@ import type {
   SavedBacktest,
   SizingMode,
   OpeningSettings,
+  HtfSettings,
   PivotLevel,
   StopMode,
   StrategyCatalogEntry,
@@ -140,7 +144,7 @@ export function BacktestSettings({
   open: boolean
   newSetupNumber: number
   strategy: StrategyCatalogEntry | undefined
-  preset?: NonNullable<SavedBacktest['historical']>
+  preset?: NonNullable<SavedBacktest['historical']> & { trial?: Trial }
   frozenRunId?: string
   options: BacktestOptions | undefined
   optionsError: string
@@ -148,6 +152,11 @@ export function BacktestSettings({
   onStrategyChange: (id: string) => void
   onComplete: (results: BacktestSummary[]) => void
 }) {
+  const [profile, setProfile] = useState<HtfSettings>()
+  const isHtf = strategy?.runnerKind === 'htf_precision'
+  const oldEngine = isHtf && strategy.defaultHtf && !strategy.defaultHtf.fillMode
+  const htf = isHtf ? profile ?? strategy.defaultHtf : null
+  const openingPreset = preset && !('keyMinutes' in preset.request.settings) ? preset.request.settings : undefined
   const [hydratedStrategy, setHydratedStrategy] = useState('')
   const [engineId, setEngineId] = useState<BacktestEngineId>('primus-python')
   const [datasetId, setDatasetId] = useState('')
@@ -349,11 +358,25 @@ export function BacktestSettings({
   const isFullYearSelected = currentYearSelectable.length > 0 && selectedInCurrentYear === currentYearSelectable.length
   const wouldExceedCap = months.length - selectedInCurrentYear + currentYearSelectable.length > MAX_MONTHS
 
-  function hydrateOpeningSettings(defaults: OpeningSettings) {
+  function hydrateSettings(defaults: OpeningSettings | HtfSettings) {
     setContract(defaults.contract)
     setAllowProxy(defaults.allowProxy ?? false)
     setSizingMode(defaults.sizingMode)
     setContracts(String(defaults.contracts))
+    setPostExitMinutes(String(defaults.postExitMinutes))
+    setAccountSizeUsd(String(defaults.accountSizeUsd))
+    setMaxContracts(defaults.maxContracts == null ? '' : String(defaults.maxContracts))
+    setRiskPercent(String(defaults.riskPercent))
+    setFeeUsd((defaults.feeCentsPerContractPerSide / 100).toFixed(2))
+    setSlippageTicks(String(defaults.slippageTicksPerSide))
+    if ('keyMinutes' in defaults) {
+      setProfile(defaults)
+      setEntryConfirmation('mss_only')
+      setEngineId('primus-python')
+      setAdvancedPanel(null)
+      return
+    }
+    setProfile(undefined)
     setEntryStart(defaults.entryStart)
     setEntryEnd(defaults.entryEnd)
     setTimedExit(defaults.timedExit)
@@ -368,12 +391,6 @@ export function BacktestSettings({
     setMinStopPoints(defaults.minStopPoints == null ? '' : String(defaults.minStopPoints))
     setMinStopMode(defaults.minStopMode ?? 'skip')
     setMaxMovePct(ratioToPct(defaults.maxMoveToRange))
-    setPostExitMinutes(String(defaults.postExitMinutes))
-    setAccountSizeUsd(String(defaults.accountSizeUsd))
-    setMaxContracts(defaults.maxContracts == null ? '' : String(defaults.maxContracts))
-    setRiskPercent(String(defaults.riskPercent))
-    setFeeUsd((defaults.feeCentsPerContractPerSide / 100).toFixed(2))
-    setSlippageTicks(String(defaults.slippageTicksPerSide))
     setShowSessionVwap(defaults.showSessionVwap ?? false)
     setVwapDistance(defaults.vwapMaxDistancePoints?.toString() ?? '')
     setShowPriorPivots(defaults.showPriorPivots ?? false)
@@ -393,6 +410,8 @@ export function BacktestSettings({
     if (validating.current || !(event.target instanceof HTMLInputElement)) return
     validating.current = true
     window.requestAnimationFrame(() => { validating.current = false })
+    const advanced = event.target.closest<HTMLDetailsElement>('details.htf-advanced')
+    if (advanced) advanced.open = true
     const panel = event.target.closest<HTMLElement>('.runner-option-panel')
     if (panel?.hidden) {
       const section = advancedSections.find(([id]) => panel.id === `runner-${id}`)
@@ -404,8 +423,8 @@ export function BacktestSettings({
     if (!options || preset || busy) return
     const targetId = `${strategy?.id ?? 'default'}:${newSetupNumber}`
     if (hydratedStrategy !== targetId) {
-      const defaults = strategy?.defaultSettings ?? options.settings
-      hydrateOpeningSettings({ ...defaults, contract: 'MNQ', allowProxy: true, feeCentsPerContractPerSide: 62 })
+      const defaults = strategy?.defaultHtf ?? strategy?.defaultSettings ?? options.settings
+      hydrateSettings({ ...defaults, contract: 'MNQ', allowProxy: true, feeCentsPerContractPerSide: 62 })
       setHydratedStrategy(targetId)
     }
     if (!datasetId && options.datasets.length) {
@@ -421,7 +440,7 @@ export function BacktestSettings({
     if (!options) return
     const { request } = preset
     setHydratedStrategy('')
-    hydrateOpeningSettings(request.settings)
+    hydrateSettings('keyMinutes' in request.settings ? { ...request.settings, ...preset.trial } : request.settings)
     setEngineId(request.engine)
     const archive = options.datasets.find((item) => item.id === request.datasetId)
     const eligible = new Set(archive?.months.filter(({ coverage }) => coverage !== 'outside-range').map(({ month }) => month))
@@ -518,10 +537,28 @@ export function BacktestSettings({
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [jobId, onComplete])
 
+  const common = {
+      contract, allowProxy: Boolean(proxySource && proxyAllowed),
+      postExitMinutes: Number(postExitMinutes), sizingMode,
+      accountSizeUsd: Number(accountSizeUsd), maxContracts: optionalInt(maxContracts),
+      riskPercent: Number(riskPercent || 1), contracts: Number(contracts || 1),
+      feeCentsPerContractPerSide: Math.round(Number(feeUsd) * 100),
+      slippageTicksPerSide: Number(slippageTicks),
+  }
+  const proposed = htf && { ...htf, ...common }
+  const prior = preset?.request.settings
+  const edits = proposed && prior && 'keyMinutes' in prior && !testAfter
+    ? [...changedSettings(prior, proposed).map(key => {
+      const k = key as keyof HtfSettings
+      return settingLabel(k) + ' · ' + String(prior[k]) + ' → ' + String(proposed[k])
+    }), ...(months.join() !== preset.request.months.join() ? ['Month selection changed'] : []),
+      ...(datasetId !== preset.request.datasetId ? ['Archive changed'] : [])] : null
+
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (launchLock.current || busy || restoreIssue || !engine?.available || !datasetId || !months.length || !strategy?.runnable || !instrumentReady || !options || !entryConfirmation) return
-    const base = preset?.request.settings ?? strategy.defaultSettings ?? options.settings
+    if (isHtf && !htf) return
+    const base = openingPreset ?? strategy.defaultSettings ?? options.settings
     launchLock.current = true
     const start = Date.now()
     setStartedAt(start)
@@ -534,10 +571,8 @@ export function BacktestSettings({
         strategy: strategy.id,
         datasetId,
         months,
-        settings: {
-          ...base,
-          contract,
-          allowProxy: Boolean(proxySource && proxyAllowed),
+        settings: proposed ?? {
+          ...base, ...common,
           entryStart,
           entryEnd,
           triggerSeconds,
@@ -555,16 +590,8 @@ export function BacktestSettings({
           minRewardRisk: targetMode === 'fixed_rr' ? Number(targetRr || 1.5) : base.targetMode === 'fixed_rr' ? 0 : base.minRewardRisk,
           minStopPoints: optionalNum(minStopPoints),
           minStopMode,
-          maxMoveToRange: pctToRatio(maxMovePct, preset?.request.settings.maxMoveToRange),
+          maxMoveToRange: pctToRatio(maxMovePct, openingPreset?.maxMoveToRange),
           timedExit,
-          postExitMinutes: Number(postExitMinutes || 0),
-          sizingMode,
-          accountSizeUsd: Math.round(Number(accountSizeUsd || 50000)),
-          maxContracts: optionalInt(maxContracts),
-          riskPercent: Number(riskPercent || 1),
-          contracts: Number(contracts),
-          feeCentsPerContractPerSide: Math.round(Number(feeUsd || 0) * 100),
-          slippageTicksPerSide: Math.round(Number(slippageTicks || 0)),
         },
       }))
       setJob(current)
@@ -640,14 +667,68 @@ export function BacktestSettings({
     {error && <p className="form-error" role="alert">{error}</p>}
   </>
 
+  const executionControls = <>
+    {htf && <h3>Risk &amp; sizing</h3>}
+    <RunnerSection id="risk" title="Risk & sizing" shown={!!htf || advancedPanel === 'risk'} overview={sizingOverview}>
+      <div className="runner-grid">
+        <RunnerChoices label="Sizing method" value={sizingMode} choose={setSizingMode}
+          choices={[["risk_percent", 'Percent of account'], ["fixed_contracts", 'Fixed contracts']]} />
+        {sizingMode === 'fixed_contracts' && <label className="field">
+          Contracts
+          <input type="number" min="1" max="1000" step="1" value={contracts}
+            onChange={(event) => setContracts(event.target.value)} required />
+        </label>}
+        <label className="field">
+          Account size (USD)
+          <input name="accountSizeUsd" type="number" min="100" max="100000000" step="1"
+            value={accountSizeUsd} onChange={(e) => setAccountSizeUsd(e.target.value)} required />
+          <span className="field-hint">Reference balance for sizing</span>
+        </label>
+        <label className="field">
+          Max contracts
+          <input name="maxContracts" type="number" min="1" max="1000" step="1"
+            value={maxContracts} onChange={(e) => setMaxContracts(e.target.value)} placeholder="Off" />
+          <span className="field-hint">Optional hard contract cap (e.g. prop limit)</span>
+        </label>
+        {sizingMode === 'risk_percent' && <><label className="field">
+          Risk per trade (%)
+          <input name="riskPercent" type="number" min="0.01" max="25" step="any"
+            value={riskPercent} onChange={(e) => setRiskPercent(e.target.value)} required />
+          <span className="field-hint">Whole {contract} = floor(risk $ ÷ (stop pts × ${contract === 'NQ' ? 20 : 2}))</span>
+        </label>
+        <div className="field">
+          <label>Risk budget / trade</label>
+          <div className="risk-preview-pill mono">
+            {formatUsd(riskBudget)} / trade
+          </div>
+          <span className="field-hint">At initial stop · {contract} tick = ${contract === 'NQ' ? '5.00' : '0.50'}</span>
+        </div></>}
+      </div>
+    </RunnerSection>
+    {htf && <h3>Costs &amp; replay</h3>}
+    <RunnerSection id="costs" title="Costs & replay" shown={!!htf || advancedPanel === 'costs'}
+      overview={`$${Number(feeUsd || 0).toFixed(2)} fee/side · ${slippageTicks || 0}t slip/side · +${postExitMinutes || 0}m replay`}>
+      <div className="runner-grid optional-fields">
+        <label className="field">Fee / contract / side (USD)<input name="feeUsd" type="number" min="0" max="100" step="0.01" value={feeUsd} onChange={(e) => setFeeUsd(e.target.value)} required /></label>
+        <label className="field">Slippage / side (ticks)<input name="slippageTicks" type="number" min="0" max="40" step="1" value={slippageTicks} onChange={(e) => setSlippageTicks(e.target.value)} required /><span className="field-hint">1 tick = 0.25 pt (${contract === 'NQ' ? '5.00' : '0.50'}/side)</span></label>
+        <label className="field">
+          Post-exit replay (min)
+          <input name="postExitMinutes" type="number" min="0" max="60" step="1"
+            value={postExitMinutes} onChange={(e) => setPostExitMinutes(e.target.value)} required />
+          <span className="field-hint">Extra candles shown after exit / SL</span>
+        </label>
+      </div>
+    </RunnerSection>
+  </>
+
   return <section id="backtest-settings" className="panel runner-panel" hidden={!open} aria-label="Backtest Settings">
     <div className="panel-header">
       <div>
         <h2>{testAfter ? 'Frozen out-of-sample test' : preset ? 'Edit backtest setup' : 'Backtest setup'}</h2>
         <p className="panel-sub">
           {testAfter ? `Settings frozen from the saved tuning run. Select months after ${monthLabel(testAfter)}.` : preset
-            ? 'Loaded from saved run'
-            : `Fade the ${referenceStart}–${referenceEnd} New York move.`}
+            ? 'Loaded from selected run'
+            : isHtf ? 'Full electronic session · New York time · Primus Python' : `Fade the ${referenceStart}–${referenceEnd} New York move.`}
         </p>
       </div>
     </div>
@@ -659,7 +740,7 @@ export function BacktestSettings({
       {runnableStrategies.map((item) => <button key={item.id} type="button" aria-pressed={item.id === strategy?.id}
         disabled={busy || !!testAfter} onClick={() => { if (item.id !== strategy?.id) onStrategyChange(item.id) }}>
         <strong>{item.shortName}</strong>
-        {item.referenceStart && item.referenceEnd && <span>{item.referenceStart}–{item.referenceEnd} NY</span>}
+        {item.runnerKind === 'htf_precision' ? <span>4H → 15m → 1m · Full session</span> : item.referenceStart && item.referenceEnd && <span>{item.referenceStart}–{item.referenceEnd} NY</span>}
       </button>)}
     </div>}
     {options && strategy && !strategy.runnable && (
@@ -670,12 +751,19 @@ export function BacktestSettings({
     {options && strategy?.runnable && !options.datasets.length && <p>No local NQ 1-second Databento archives found in your local data folder. Drop the download folder in <code>Primus-data</code>, then{' '}
       <button type="button" className="btn-link" onClick={onRetryOptions}>check again</button>.
     </p>}
-    {options && strategy?.runnable && options.datasets.length > 0 && strategy.runnerKind === 'opening_structure_shift' && <form onSubmit={(event) => void run(event)} onInvalidCapture={revealInvalidSetting}>
+    {oldEngine && <aside className="htf-edits" role="status">
+      <strong>Previous engine</strong>
+      <span>This server predates the new execution rules. Your original drafts are still available in Results.</span>
+      {location.hostname === '127.0.0.1' && location.port === '8034'
+        ? <a className="btn btn-primary btn-sm" href="http://127.0.0.1:8035/?view=htf">Open updated Primus →</a>
+        : <span>Save your drafts and restart the backend to use the new rules.</span>}
+    </aside>}
+    {options && !oldEngine && strategy?.runnable && options.datasets.length > 0 && (strategy.runnerKind === 'opening_structure_shift' || htf) && <form onSubmit={(event) => void run(event)} onInvalidCapture={revealInvalidSetting}>
       <fieldset className="runner-fields" disabled={busy}>
-        <div className="runner-section">
+        <div className="runner-section runner-period">
           <div className="runner-section-title">Contract &amp; period</div>
           <div className="runner-contract">
-            <span id="runner-contract-label">Contract</span>
+            <span id="runner-contract-label" className="sr-only">Contract</span>
             <div className="seg-control" role="group" aria-labelledby="runner-contract-label">
               <button
                 type="button"
@@ -718,7 +806,7 @@ export function BacktestSettings({
               choices={options.datasets.map((item) => [item.id, item.label] as const)}
               choose={(id) => selectDataset(options.datasets.find((item) => item.id === id))} />
             <RunnerChoices label="Engine" value={engineId} disabled={!!testAfter}
-              choices={options.engines.map((item) => [item.id, item.available ? item.name : `${item.name} (unavailable)`] as const)}
+              choices={options.engines.filter((item) => !isHtf || item.id === 'primus-python').map((item) => [item.id, item.available ? item.name : `${item.name} (unavailable)`] as const)}
               choose={setEngineId} />
             <p className="field-hint">{engine?.detail}</p>
           </RunnerSection>
@@ -877,13 +965,22 @@ export function BacktestSettings({
           </RunnerSection>
         </div>
 
+        {edits && <aside className="htf-edits" aria-live="polite">
+          <strong>{edits.length === 0 ? 'Original settings' : edits.length === 1 ? 'One change' : edits.length + ' changes'}</strong>
+          <span>{edits.length ? edits.join(' · ') : 'This rerun matches the original configuration.'}</span>
+          {edits.length > 0 && preset && <button type="button" className="btn btn-ghost btn-xs"
+            onClick={() => { hydrateSettings(preset.request.settings); setMonths(preset.request.months); setDatasetId(preset.request.datasetId) }}>Restore original</button>}
+        </aside>}
+        {proposed && <HtfControls key={preset?.batchId ?? newSetupNumber} value={proposed} change={setProfile} frozen={!!testAfter}>
+          {executionControls}
+        </HtfControls>}
         {testAfter ? <div className="runner-section">
           <div className="runner-section-title">Frozen settings</div>
-          <span className="panel-sub">{triggerOverview} · {entryStart}–{entryEnd} NY · Exit {timedExit} NY</span>
-          <span className="panel-sub">{stopOverview} · {targetOverview} · {guardOverview}</span>
+          {!htf && <><span className="panel-sub">{triggerOverview} · {entryStart}–{entryEnd} NY · Exit {timedExit} NY</span>
+          <span className="panel-sub">{stopOverview} · {targetOverview} · {guardOverview}</span></>}
           <span className="panel-sub">{sizingOverview} · {formatUsd(Number(feeUsd))} fee/side · {slippageTicks}t slip/side</span>
-          <span className="panel-sub">Indicators · {indicatorOverview}</span>
-        </div> : <>
+          {!htf && <span className="panel-sub">Indicators · {indicatorOverview}</span>}
+        </div> : !htf && <>
         <div className="runner-section">
           <div className="runner-section-title">Entry &amp; timing <span>New York time</span></div>
           <fieldset className="entry-triggers" aria-describedby={entryConfirmation === null ? 'entry-trigger-help' : undefined}>
@@ -1024,66 +1121,18 @@ export function BacktestSettings({
                 <span className="field-hint">Blank turns it off. Compares the {referenceStart}–{referenceEnd} net move with its range.</span>
               </label>
             </div>
-            {preset && <details className="desk-details">
+            {openingPreset && <details className="desk-details">
               <summary>Additional rules from the saved run</summary>
               <dl className="rules-kv">
-                <div><dt>Stop buffer</dt><dd>{preset.request.settings.stopBufferTicks} ticks</dd></div>
-                <div><dt>Move stop to breakeven</dt><dd>{preset.request.settings.breakevenAtR ?? 'Off'}</dd></div>
-                <div><dt>Minimum target</dt><dd>{preset.request.settings.minTargetPoints ?? 'Off'}</dd></div>
-                <div><dt>Maximum stop</dt><dd>{preset.request.settings.maxStopPoints ?? 'Off'}</dd></div>
-                <div><dt>Maximum stop / opening range</dt><dd>{preset.request.settings.maxStopRangeMultiple ?? 'Off'}</dd></div>
+                <div><dt>Stop buffer</dt><dd>{openingPreset.stopBufferTicks} ticks</dd></div>
+                <div><dt>Move stop to breakeven</dt><dd>{openingPreset.breakevenAtR ?? 'Off'}</dd></div>
+                <div><dt>Minimum target</dt><dd>{openingPreset.minTargetPoints ?? 'Off'}</dd></div>
+                <div><dt>Maximum stop</dt><dd>{openingPreset.maxStopPoints ?? 'Off'}</dd></div>
+                <div><dt>Maximum stop / opening range</dt><dd>{openingPreset.maxStopRangeMultiple ?? 'Off'}</dd></div>
               </dl>
             </details>}
           </RunnerSection>
-          <RunnerSection id="risk" title="Risk & sizing" shown={advancedPanel === 'risk'} overview={sizingOverview}>
-            <div className="runner-grid">
-              <RunnerChoices label="Sizing method" value={sizingMode} choose={setSizingMode}
-                choices={[["risk_percent", 'Percent of account'], ["fixed_contracts", 'Fixed contracts']]} />
-              {sizingMode === 'fixed_contracts' && <label className="field">
-                Contracts
-                <input type="number" min="1" max="1000" step="1" value={contracts}
-                  onChange={(event) => setContracts(event.target.value)} required />
-              </label>}
-              <label className="field">
-                Account size (USD)
-                <input name="accountSizeUsd" type="number" min="100" max="100000000" step="1"
-                  value={accountSizeUsd} onChange={(e) => setAccountSizeUsd(e.target.value)} required />
-                <span className="field-hint">Reference balance for sizing</span>
-              </label>
-              <label className="field">
-                Max contracts
-                <input name="maxContracts" type="number" min="1" max="1000" step="1"
-                  value={maxContracts} onChange={(e) => setMaxContracts(e.target.value)} placeholder="Off" />
-                <span className="field-hint">Optional hard contract cap (e.g. prop limit)</span>
-              </label>
-              {sizingMode === 'risk_percent' && <><label className="field">
-                Risk per trade (%)
-                <input name="riskPercent" type="number" min="0.01" max="25" step="any"
-                  value={riskPercent} onChange={(e) => setRiskPercent(e.target.value)} required />
-                <span className="field-hint">Whole {contract} = floor(risk $ ÷ (stop pts × ${contract === 'NQ' ? 20 : 2}))</span>
-              </label>
-              <div className="field">
-                <label>Risk budget / trade</label>
-                <div className="risk-preview-pill mono">
-                  {formatUsd(riskBudget)} / trade
-                </div>
-                <span className="field-hint">At initial stop · {contract} tick = ${contract === 'NQ' ? '5.00' : '0.50'}</span>
-              </div></>}
-            </div>
-          </RunnerSection>
-          <RunnerSection id="costs" title="Costs & replay" shown={advancedPanel === 'costs'}
-            overview={`$${Number(feeUsd || 0).toFixed(2)} fee/side · ${slippageTicks || 0}t slip/side · +${postExitMinutes || 0}m replay`}>
-            <div className="runner-grid optional-fields">
-              <label className="field">Fee / contract / side (USD)<input name="feeUsd" type="number" min="0" max="100" step="0.01" value={feeUsd} onChange={(e) => setFeeUsd(e.target.value)} required /></label>
-              <label className="field">Slippage / side (ticks)<input name="slippageTicks" type="number" min="0" max="40" step="1" value={slippageTicks} onChange={(e) => setSlippageTicks(e.target.value)} required /><span className="field-hint">1 tick = 0.25 pt (${contract === 'NQ' ? '5.00' : '0.50'}/side)</span></label>
-              <label className="field">
-                Post-exit replay (min)
-                <input name="postExitMinutes" type="number" min="0" max="60" step="1"
-                  value={postExitMinutes} onChange={(e) => setPostExitMinutes(e.target.value)} required />
-                <span className="field-hint">Extra candles shown after exit / SL</span>
-              </label>
-            </div>
-          </RunnerSection>
+          {executionControls}
           <RunnerSection id="indicators" title="Indicators" shown={advancedPanel === 'indicators'} overview={indicatorOverview}>
             <div className="runner-grid indicator-settings">
               <fieldset>
@@ -1126,7 +1175,7 @@ export function BacktestSettings({
             : (months.length > 1 ? `Run backtest (${months.length} months)` : 'Run backtest')}
         </button>
         {!busy && <span className="runner-run-summary">
-          {strategy.shortName} · {monthOverview} · {instrumentOverview} · {triggerOverview} · Exit {timedExit || '—'} NY
+          {strategy.shortName} · {monthOverview} · {instrumentOverview} · {htf ? htfSummary(htf) : `${triggerOverview} · Exit ${timedExit} NY`}
         </span>}
         {busy && <JobProgress job={job} start={startedAt} />}
         {error && <p className="form-error" role="alert">{error}</p>}

@@ -22,7 +22,7 @@ function runSessions(run: SavedBacktest) {
     days.set(session.date, { status: session.outcome, trades: [], pnlCents: 0 })
   }
   run.trades.forEach((trade, index) => {
-    const date = nyDay.format(new Date(trade.closedAt))
+    const date = trade.sessionDate ?? nyDay.format(new Date(trade.closedAt))
     const day = days.get(date) ?? { status: 'traded', trades: [], pnlCents: 0 }
     day.status = 'traded'
     day.trades.push({ index, trade })
@@ -130,6 +130,114 @@ export function comparisonSummary(sessions: ReturnType<typeof compareSessions>) 
   return lines
 }
 
+// Work from the same scoped trades that drive the dashboard headline. Each trade
+// contributes once, even if several levels overlapped on the tap bar.
+export function htfReport(trades: ClosedTrade[]) {
+  const levels = new Map<string, { count: number; wins: number; net: number }>()
+  let net = 0
+  let best = -Infinity
+  let bestDate = ''
+  let ordered = 0
+  for (const trade of trades) {
+    const r = trade.replay
+    const h = r?.htf
+    if (!r || !h) return null
+    if (h.knownAt <= h.tapAt && h.tapAt < h.structureAt && r.signalTime != null &&
+        h.structureAt <= (h.readyAt ?? h.structureAt) && (h.readyAt ?? h.structureAt) <= r.signalTime &&
+        r.signalConfirmedAt != null && (h.fillMode === 'limit'
+          ? r.signalTime === r.entryTime && r.signalConfirmedAt === r.modeledEntryAt && h.triggerPrice === r.entryPrice
+          : r.signalTime < r.signalConfirmedAt) &&
+        r.modeledEntryAt != null && r.signalConfirmedAt <= r.modeledEntryAt &&
+        r.modeledExitAt != null && r.modeledEntryAt <= r.modeledExitAt) ordered++
+    const name = h.levelKind === 'OB' ? 'Order block' : h.levelKind
+    const row = levels.get(name) ?? { count: 0, wins: 0, net: 0 }
+    row.count++
+    if (trade.netPnlCents > 0) row.wins++
+    row.net += trade.netPnlCents
+    levels.set(name, row)
+    net += trade.netPnlCents
+    if (trade.netPnlCents > best) {
+      best = trade.netPnlCents
+      bestDate = trade.sessionDate ?? trade.closedAt.slice(0, 10)
+    }
+  }
+  return trades.length ? { levels: [...levels.entries()], best, bestDate, rest: net - best, ordered } : null
+}
+
+export const studyGroups = {
+  count: 'Signal count', pattern: 'Signal combination', level: 'Key level',
+  side: 'Direction', year: 'Exit year', exit: 'Exit type', weekend: 'Weekend exposure',
+  fill: 'Fill vs trigger',
+}
+export type StudyGroup = keyof typeof studyGroups
+export type StudyTrade = { trade: ClosedTrade; index: number }
+
+// The trading week starts on Sunday evening in New York. Old records lack
+// the holding flag, so compare the NY entry day with the assigned exit session.
+function weekStart(iso: string) {
+  const d = new Date(iso + 'T00:00:00Z')
+  return d.getTime() - d.getUTCDay() * 86400000
+}
+export function studyKey(trade: ClosedTrade, by: StudyGroup): string {
+  const r = trade.replay
+  const h = r?.htf
+  if (!r || !h) return 'Unknown'
+  switch (by) {
+    case 'count': return h.confirmation?.includes('+') ? '2+ signals' : '1 signal'
+    case 'pattern': return h.confirmation || 'Unknown'
+    case 'level': return h.levelKind === 'OB' ? 'Order block' : h.levelKind
+    case 'side': return r.side === 'long' ? 'Long' : 'Short'
+    case 'year': return (trade.sessionDate ?? trade.closedAt).slice(0, 4)
+    case 'exit': return h.weekendExit ? 'Weekend cutoff' : ({
+      stop: 'Stop', target: 'Target', gap_stop: 'Gap through stop', timed: 'Time cutoff', breakeven: 'Breakeven',
+    })[r.exitKind] ?? r.exitKind
+    case 'weekend': {
+      if (h.weekendExit) return 'Weekend cutoff'
+      if (h.heldWeekend != null) return h.heldWeekend ? 'Held over weekend' : 'Within week'
+      if (!trade.sessionDate || !r.entryTime) return 'Unknown'
+      return weekStart(nyDay.format(new Date(r.entryTime * 1000))) !== weekStart(trade.sessionDate)
+        ? 'Held over weekend' : 'Within week'
+    }
+    case 'fill': {
+      const delta = (r.entryPrice - h.triggerPrice) * (r.side === 'long' ? 1 : -1)
+      return delta === 0 ? 'At trigger' : delta > 0 ? 'Worse price' : 'Better price'
+    }
+  }
+}
+
+export function studyMetrics(items: StudyTrade[]) {
+  let net = 0, peak = 0, drawdown = 0, wins = 0, measured = 0
+  let best: StudyTrade | undefined, worst: StudyTrade | undefined
+  const reached = [0, 0, 0]
+  for (const item of items) {
+    const cents = item.trade.netPnlCents
+    if (!best || best.trade.netPnlCents < cents) best = item
+    if (!worst || worst.trade.netPnlCents > cents) worst = item
+    net += cents
+    peak = Math.max(peak, net)
+    drawdown = Math.max(drawdown, peak - net)
+    if (cents > 0) wins++
+    const move = item.trade.replay?.htf?.favorableR
+    if (move != null) {
+      measured++
+      for (let n = 1; n <= 3; n++) if (move >= n) reached[n - 1]++
+    }
+  }
+  return { net, drawdown, wins, measured, reached, count: items.length, best, worst,
+    withoutBest: items.length > 1 && best ? net - best.trade.netPnlCents : null }
+}
+
+export function groupStudy(items: StudyTrade[], by: StudyGroup) {
+  const groups = new Map<string, StudyTrade[]>()
+  for (const item of items) {
+    const name = studyKey(item.trade, by)
+    if (!groups.has(name)) groups.set(name, [])
+    groups.get(name)!.push(item)
+  }
+  return Array.from(groups, ([name, rows]) => ({ name, rows, ...studyMetrics(rows) }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
 export function costStress(run: SavedBacktest) {
   const settings = run.historical?.request.settings
   if (!settings || run.pnlBasis !== 'net') return null
@@ -152,6 +260,9 @@ export function costStress(run: SavedBacktest) {
 
 export function runSettings(run: SavedBacktest): Record<string, unknown> {
   const source = run.historical ?? run.legacyQqq
+  if (run.historical && 'keyMinutes' in run.historical.request.settings) {
+    return { strategyVersion: run.strategy.version, engine: run.historical.request.engine, ...run.historical.request.settings }
+  }
   return source ? { strategyVersion: run.strategy.version, engine: source.request.engine,
     entryConfirmation: 'mss_only', ...(run.historical ? { showSessionVwap: false, vwapMaxDistancePoints: null,
       showPriorPivots: false, pivotLevel: 'pivot', pivotMaxDistancePoints: null } : {}), ...source.request.settings }
@@ -164,6 +275,10 @@ export function changedSettings(before: Record<string, unknown>, after: Record<s
 }
 
 const settingLabels: Record<string, string> = {
+  obMode: 'Order block qualification', sweepMode: 'Liquidity sweep', fillMode: 'Entry execution',
+  confirmationMode: 'Same-close confirmations', requireDisplacement: 'Displacement + FVG',
+  displacementBodyPct: 'Minimum body (%)', displacementMultiple: 'Body vs prior 10',
+  invalidation: 'Invalidation candle', weekendMode: 'Weekend rule', weekendBufferMinutes: 'Weekly cutoff (min)',
   strategyVersion: 'Strategy version', allowProxy: 'Allow proxy prices', maxMoveToRange: 'Max move / range',
   triggerSeconds: 'Trigger (seconds)', minRewardRisk: 'Minimum reward / risk', entryStart: 'Entry start (NY)',
   entryEnd: 'Entry end (NY)', stopReference: 'Stop reference (NY)', timedExit: 'Time exit (NY)', engine: 'Engine', contract: 'Execution contract',
@@ -212,7 +327,7 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
   const instrumentMode = [price, sizing].includes('Unknown') ? 'proxy status unknown' : price === sizing ? 'native' : 'proxy'
   const basis = run.pnlBasis === 'unknown' ? 'P&L (cost basis unknown)' : `${run.pnlBasis === 'net' ? 'Net' : 'Gross'} P&L`
   const settings = historical?.request.settings
-  const version = ['nq-opening-structure-shift-v1', 'nq-1120-structure-shift-v1', 'qqq-opening-structure-shift-v1']
+  const version = ['nq-htf-precision-v1', 'nq-opening-structure-shift-v1', 'nq-1120-structure-shift-v1', 'qqq-opening-structure-shift-v1']
     .find((value) => value === snapshot?.request.strategy) ?? 'Unknown'
   const notes = [
     `## ${heading}`,
@@ -226,7 +341,7 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
     notes.push(`- Risk sizing ${settings.sizingMode === 'risk_percent' ? `${settings.riskPercent}% of ${money.format(settings.accountSizeUsd)}` : `${settings.contracts} fixed contracts`} · max contracts ${recorded(settings.maxContracts)}.`)
     notes.push(`- Fee ${dollars(settings.feeCentsPerContractPerSide)} and slippage ${settings.slippageTicksPerSide} ticks per contract per side.`)
     const values = runSettings(run)
-    notes.push(`- Settings (times NY) ${reviewSettings.map((key) => `${key}=${recorded(values[key])}`).join(', ')}.`)
+    notes.push(`- Settings (times NY) ${('keyMinutes' in settings ? Object.keys(settings) : reviewSettings).map((key) => `${key}=${recorded(values[key])}`).join(', ')}.`)
   } else if (legacyQqq) {
     const { sizingMode, accountSizeUsd, riskPercent, shares, buyingPowerUsd, feeCentsPerOrder,
       slippageCentsPerSharePerSide, ...rules } = legacyReviewSettings(legacyQqq.request.settings)
@@ -238,6 +353,24 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
   } else {
     notes.push('- Structured strategy settings, costs and risk sizing unavailable in this brief.')
   }
+  if (settings && 'keyMinutes' in settings) {
+    const report = htfReport(run.trades)
+    if (report) {
+      notes.push(`- HTF sequence timestamps in order on ${report.ordered}/${run.trades.length} trades.`)
+      if (report.best > 0) notes.push(`- Best exit session ${report.bestDate} at ${dollars(report.best)}. Remaining trades ${dollars(report.rest)}.`)
+      for (const [name, row] of report.levels)
+        notes.push(`- ${name} entries · ${row.wins}/${row.count} wins · net ${dollars(row.net)}.`)
+      const trades = run.trades.map((trade, index) => ({ trade, index }))
+      for (const by of ['count', 'pattern', 'weekend', 'fill'] as const) {
+        for (const row of groupStudy(trades, by))
+          notes.push(`- ${row.name} · ${row.wins}/${row.count} wins · net ${dollars(row.net)}` +
+            (row.withoutBest != null ? ` · excluding best ${dollars(row.withoutBest)}.` : '.'))
+      }
+      const study = studyMetrics(trades)
+      if (study.measured) notes.push(`- Favorable price move before costs, measured on ${study.measured} trades · ` +
+        study.reached.map((count, i) => `${i + 1}R reached on ${count}`).join(', ') + '.')
+    }
+  }
   const stress = costStress(run)
   if (stress) {
     notes.push(`- Slippage stress (fixed fills and sizes) +1 tick/side ${dollars(stress.currentNetCents - stress.extraTickCents)}, +2 ticks/side ${dollars(stress.currentNetCents - 2 * stress.extraTickCents)}. Break-even extra ticks/side ${stress.breakEvenTicks?.toFixed(3) ?? 'not applicable'}.`)
@@ -248,7 +381,7 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
 export function buildAiReview(run: SavedBacktest, baseline?: SavedBacktest): string {
   const lines = ['# Primus backtest review', '', ...reviewRun(run, 'Selected run')]
   if (baseline) {
-    lines.push('', ...reviewRun(baseline, 'Saved baseline'), '', '## Selected minus baseline')
+    lines.push('', ...reviewRun(baseline, baseline.summary.saved === false ? 'Draft baseline' : 'Saved baseline'), '', '## Selected minus baseline')
     if (baseline.historical && run.historical) {
       const first = baseline.historical
       const second = run.historical
@@ -257,7 +390,7 @@ export function buildAiReview(run: SavedBacktest, baseline?: SavedBacktest): str
           first.archiveModifiedAt !== second.archiveModifiedAt) lines.push('- Archive versions differ.')
       const before = runSettings(baseline)
       const after = runSettings(run)
-      const keys = changedSettings(before, after).filter((key) => reviewSettings.includes(key as keyof OpeningSettings) ||
+      const keys = changedSettings(before, after).filter((key) => 'keyMinutes' in before || 'keyMinutes' in after || reviewSettings.includes(key as keyof OpeningSettings) ||
         ['contract', 'allowProxy', 'engine', 'sizingMode', 'riskPercent', 'accountSizeUsd', 'contracts', 'maxContracts',
           'feeCentsPerContractPerSide', 'slippageTicksPerSide'].includes(key))
       for (const key of keys) lines.push(`- ${settingLabel(key)} · ${recorded(before[key])} → ${recorded(after[key])}.`)

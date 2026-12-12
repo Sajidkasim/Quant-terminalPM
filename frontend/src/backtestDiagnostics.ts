@@ -77,7 +77,7 @@ export function diagnosticGroups(
     }
   }
   trades.forEach((trade, index) => {
-    const bucket = bucketFor(trade.closedAt.slice(0, 10), trade)
+    const bucket = bucketFor((trade.sessionDate ?? trade.closedAt).slice(0, 10), trade)
     bucket.trades += 1
     bucket.wins += Number(trade.netPnlCents > 0)
     bucket.pnl += trade.netPnlCents
@@ -91,7 +91,7 @@ export function diagnosticGroups(
 export function tradedDays(trades: ClosedTrade[]) {
   const byDate = new Map<string, { date: string; pnl: number; count: number; firstReplay: number | null }>()
   trades.forEach((trade, index) => {
-    const date = trade.closedAt.slice(0, 10)
+    const date = (trade.sessionDate ?? trade.closedAt).slice(0, 10)
     const day = byDate.get(date) ?? { date, pnl: 0, count: 0, firstReplay: null }
     day.pnl += trade.netPnlCents
     day.count += 1
@@ -109,8 +109,8 @@ export function rollingExpectancy(trades: ClosedTrade[]) {
     sum += trades[i].netPnlCents
     if (i >= ROLLING_TRADES) sum -= trades[i - ROLLING_TRADES].netPnlCents
     if (i >= ROLLING_TRADES - 1) {
-      windows.push({ firstIndex: i - ROLLING_TRADES + 1, start: trades[i - ROLLING_TRADES + 1].closedAt.slice(0, 10),
-        end: trades[i].closedAt.slice(0, 10), average: sum / ROLLING_TRADES })
+      windows.push({ firstIndex: i - ROLLING_TRADES + 1, start: (trades[i - ROLLING_TRADES + 1].sessionDate ?? trades[i - ROLLING_TRADES + 1].closedAt).slice(0, 10),
+        end: (trades[i].sessionDate ?? trades[i].closedAt).slice(0, 10), average: sum / ROLLING_TRADES })
     }
   }
   return windows
@@ -122,6 +122,13 @@ export function replayExcursions(replay: TradeReplay) {
   let favorable = Math.max(0, realizedMove)
   let adverse = Math.max(0, -realizedMove)
   let interior = 0
+  if (replay.htf?.favorableR != null && replay.htf.adverseR != null) {
+    const risk = Math.abs(replay.entryPrice - replay.stopPrice)
+    favorable = replay.htf.favorableR * risk
+    adverse = replay.htf.adverseR * risk
+    interior = replay.bars.filter(b => b.time > replay.entryTime && b.time < replay.exitTime).length
+    return { favorable, adverse, interior, giveback: Math.max(0, favorable - realizedMove) }
+  }
   for (const bar of replay.bars) {
     if (bar.time <= replay.entryTime || bar.time >= replay.exitTime) continue
     const best = sign > 0 ? bar.high : bar.low

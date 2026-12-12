@@ -144,7 +144,7 @@ export function BacktestDiagnostics({
         <tbody>{inspection.indices.slice(0, limit).map(index => {
           const trade = trades[index]
           return <tr key={index}>
-            <th scope="row">{trade.closedAt.slice(0, 10)}</th>
+            <th scope="row">{(trade.sessionDate ?? trade.closedAt).slice(0, 10)}</th>
             <td>{trade.replay?.side ?? '—'}</td>
             <td className={tone(trade.netPnlCents)}>{money(trade.netPnlCents)}</td>
             <td>{trade.reason || '—'}</td>

@@ -58,7 +58,7 @@ def diagnostic_context(run: BacktestDetail) -> DiagnosticContext:
         start, end = match.groups()
         if minute_of_day(end) - minute_of_day(start) == 10:
             for trade in run.trades:
-                day = trade.closedAt[:10]  # These US intraday replays close on the same NY and UTC date.
+                day = trade.accounting_day
                 if trade.replay is None or day in references:
                     continue
                 context = replay_reference(trade.replay, day, start, end)

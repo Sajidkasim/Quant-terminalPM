@@ -3558,3 +3558,35 @@ code {
 .backtests .data-table .btn-link { color: var(--primus-accent-text); }
 .backtests .run-result-scope[open] > p { overflow-wrap: anywhere; }
 .run-pin-exit { color: var(--primus-muted); font-size: .73rem; font-weight: 500; white-space: nowrap; }
+
+/* Make room for the rules and keep all run controls in reach. */
+.backtests .view-header .row-actions { flex-wrap:wrap; max-width:100%; }
+.runner-period { grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px 16px; }
+.runner-period > .runner-section-title, .runner-period > .runner-option-panel { grid-column:1/-1; }
+.runner-period .runner-contract { grid-row:2; grid-column:1; }
+.runner-period .runner-section-switches { grid-row:2; grid-column:2; justify-content:flex-end; }
+.runner-period .runner-proxy { grid-column:1/-1; grid-row:3; margin:0; align-items:center; font-size:.83rem; }
+.runner-period #runner-contract-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.backtests .backtests-history .backtests-run-facts { line-height:1.4; }
+.backtests .backtests-run-result { flex-wrap:wrap; }
+@media (min-width:1101px) {
+  .backtests-workspace.is-wide { grid-template-columns:minmax(0,1fr); }
+  .backtests-workspace.is-wide .backtests-history { display:none; }
+}
+@media (max-width:1100px) {
+  .backtests-expand.btn { display:none; }
+}
+@media (max-width:720px) {
+  .backtests .view-header { flex-wrap:wrap; align-items:flex-start; }
+  .runner-period { display:flex; flex-flow:column; align-items:stretch; }
+  .runner-period .runner-section-switches { justify-content:flex-start; }
+  .runner-period .runner-proxy { align-items:flex-start; gap:8px; }
+  .backtests .runner-footer { padding-bottom:8px; }
+}
+@media (max-width:540px) {
+  .backtests .view-header .row-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:100%; }
+  .backtests .view-header .row-actions button { justify-content:center; min-width:0; padding-inline:5px; }
+  .backtests .view-header .row-actions button:last-child { grid-area:1 / 2; }
+  .backtests .runner-strategy-picker button { flex-basis:100%; padding:9px; }
+  .backtests .runner-strategy-picker button[aria-pressed=false] span { display:none; }
+}

@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Callable, Literal, Optional
 
 from .backtests import (
-    BacktestCreate, BacktestModel, Clock, HistoricalRunRequest, LATE_MORNING_REVERSAL, OPENING_REVERSAL, OpeningSettings,
+    BacktestCreate, BacktestModel, Clock, HTF_ID, HtfSettings, HistoricalRunRequest, LATE_MORNING_REVERSAL, OPENING_REVERSAL, OpeningSettings,
 )
+from .htf_precision import run_request as run_htf
 from .nq_1120_reversal import DEFAULT_1120_SETTINGS, run_request as run_nq_1120
 from .nq_structure_shift import DEFAULT_NQ_SETTINGS, run_request as run_nq_structure_shift
 
@@ -32,7 +33,8 @@ class StrategyCatalogEntry(BacktestModel):
     entryModel: str
     stopModel: str
     targetModel: str
-    runnerKind: Literal["opening_structure_shift", "none"] = "none"
+    runnerKind: Literal["opening_structure_shift", "htf_precision", "none"] = "none"
+    defaultHtf: Optional[HtfSettings] = None
     defaultSettings: Optional[OpeningSettings] = None
     referenceStart: Clock = OPENING_REVERSAL.start
     referenceEnd: Clock = OPENING_REVERSAL.bias_end
@@ -86,6 +88,23 @@ STRATEGIES: tuple[StrategyRegistration, ...] = (
             referenceEnd=LATE_MORNING_REVERSAL.bias_end,
         ),
         runner=run_nq_1120,
+    ),
+    StrategyRegistration(
+        entry=StrategyCatalogEntry(
+            id=HTF_ID, name="NQ / MNQ · HTF Precision", shortName="HTF Precision",
+            category="custom", status="ready", runnable=True, symbol="MNQ / NQ",
+            datasetRequirement="Databento GLBX.MDP3 · full ETH ohlcv-1s",
+            modulePath="backend/htf_precision.py", runnerKind="htf_precision",
+            defaultHtf=HtfSettings(keyMinutes=240, allowProxy=True, sweepMode="swings",
+                                   confirmationMode="two", requireDisplacement=True,
+                                   fillMode="limit", weekendMode="flat"),
+            referenceStart="18:00", referenceEnd="17:00",
+            summary="Trade a fresh higher-timeframe level after a confirmed structure change. Overnight holds allowed.",
+            entryModel="Select same-close confirmations, displacement and a limit, reaction or next-open fill.",
+            stopModel="Key level plus a tick buffer or a stop derived from target distance.",
+            targetModel="Compare opposing swings, gaps and a fixed R multiple on identical entries.",
+        ),
+        runner=run_htf,
     ),
 )
 

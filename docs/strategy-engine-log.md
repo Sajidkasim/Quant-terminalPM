@@ -6,6 +6,20 @@ This file is the **source-of-truth architectural log** for adding new trading st
 
 ## 1. Architecture Decision Log
 
+### 2026-12-12 — HTF Precision controls and research
+
+New-run defaults live in the registry. The schema keeps legacy behavior for earlier requests and frozen holdouts. The key book can require a confirmed structural break and/or an imbalance for a block. Sweep references freeze before the touch. Signal counts apply to enabled events on one structure close. Displacement freezes the leg at the shift and defers eligibility until the third candle proves the gap.
+
+Resting orders use the state before the entry bar. A one-second touch may share the fill timestamp. The replay validator permits equality only for a recorded limit at the trigger. Next-open and reaction entries retain strict ordering. All alternative brackets use the same weekly closure rule. Settings, replay traces and activity counts travel with the result. Detailed definitions appear in the README.
+
+Verify with `.venv/bin/python -m unittest backend.test_htf_precision backend.test_htf_research`, `node --test frontend/test/*.test.mjs` on a TypeScript-capable Node release and a production UI build. Keep validation fixtures separate from saved research.
+
+### 2026-12-12 — HTF Precision
+
+The registered `nq-htf-precision-v1` profile has independent `HtfSettings`. The Primus Python runner uses `backend/eth_sessions.py` for session-aligned candles, `backend/htf_signals.py` for the closed-candle state machine, and `backend/htf_precision.py` for sizing, one-second limits, reaction and next-open fills, carried positions and matched target outcomes. The shared bracket scanner accepts ordered prints from successive sessions. Historical HTF records retain the ETH exit session, original UTC timestamp, trigger sequence and alternative exit results. Other profiles retain their original accounting rules.
+
+The editor, reports and chart use the catalog and the replay trace. The README describes rule definitions and limitations. Run `.venv/bin/python -m unittest backend.test_htf_precision` for focused tests on alignment, first touch, confirmation order, both stop methods, fees, rolls and overnight persistence.
+
 ### `2026-12-09` — Account risk sizing, optional buying-power cap, LEAN adapter & LumiBot engine slot
 - **Account & risk sizing:** Default QQQ settings target `1%` of a `$50,000` reference account (`$500` initial stop risk per trade) via `whole shares = floor(risk budget / stop distance per share)`. Every trade stores its actual `replay.shares` count and up to `10` extra minutes of real post-exit replay bars (`postExitMinutes=10`).
 - **Optional buying-power cap (`buyingPowerUsd`):** When omitted/blank (`None`), **no** position-value cap is applied. When set, share count is capped at `floor(buyingPowerUsd / entry_price)` across longs, shorts, and fixed-share sizing.

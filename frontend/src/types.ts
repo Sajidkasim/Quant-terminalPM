@@ -239,12 +239,80 @@ export type OpeningSettings = {
 
 export type BacktestEngineId = 'primus-python' | 'lumibot' | 'lean'
 
+export type HtfSettings = Pick<OpeningSettings,
+  'contract' | 'allowProxy' | 'direction' | 'sizingMode' | 'accountSizeUsd' | 'maxContracts' |
+  'riskPercent' | 'contracts' | 'feeCentsPerContractPerSide' | 'slippageTicksPerSide' |
+  'postExitMinutes' | 'minRewardRisk' | 'stopBufferTicks'> & {
+  keyMinutes: number
+  structureMinutes: number
+  entryMinutes: number
+  useFvg: boolean
+  useOb: boolean
+  useSwing: boolean
+  sweepMode: 'off' | 'swings' | 'all'
+  obMode: 'basic' | 'break' | 'fvg' | 'both'
+  invalidation: 'key' | 'structure'
+  strength: number
+  levelAge: number
+  useMss: boolean
+  useCisd: boolean
+  useIfvg: boolean
+  confirmationMode: 'any' | 'two' | 'all'
+  requireDisplacement: boolean
+  displacementBodyPct: number
+  displacementMultiple: number
+  confirmationBars: number
+  entryModel: 'quadrant' | 'fvg' | 'cisd'
+  fillMode: 'limit' | 'next' | 'reaction'
+  quadrant: number
+  entryBars: number
+  stopMode: 'level' | 'ratio'
+  targetMode: 'swing' | 'fvg' | 'nearest' | 'fixed_rr'
+  rewardRisk: number
+  excludeOpenMinutes: number
+  excludeCloseMinutes: number
+  maxSessions: number
+  weekendMode: 'hold' | 'flat'
+  weekendBufferMinutes: number
+}
+
+export type HtfTrace = {
+  levelKind: 'FVG' | 'OB' | 'Swing'
+  levelLow: number
+  levelHigh: number
+  knownAt: number
+  tapAt: number
+  structureAt: number
+  confirmation: string
+  legStart: number
+  legLow: number
+  legHigh: number
+  triggerPrice: number
+  entryModel: string
+  fillMode?: HtfSettings['fillMode']
+  readyAt?: number | null
+  sweepAt?: number | null
+  sweepPrice?: number | null
+  bodyPct?: number | null
+  gapAt?: number | null
+  gapLow?: number | null
+  gapHigh?: number | null
+  weekendExit?: boolean
+  heldWeekend?: boolean | null
+  favorableR?: number | null
+  adverseR?: number | null
+  targetKind: 'swing' | 'fvg' | 'fixed_rr'
+  comparisons: Partial<Record<'swing' | 'fvg' | 'fixed_rr', {
+    target: number; exitAt: number; exitKind: string; netPnlCents: number
+  }>>
+}
+
 export type HistoricalRunRequest = {
   engine: BacktestEngineId
   strategy: string
   datasetId: string
   months: string[]
-  settings: OpeningSettings
+  settings: OpeningSettings | HtfSettings
 }
 
 export type HoldoutBaseline = {
@@ -271,7 +339,8 @@ export type StrategyCatalogEntry = {
   entryModel: string
   stopModel: string
   targetModel: string
-  runnerKind: 'opening_structure_shift' | 'none'
+  runnerKind: 'opening_structure_shift' | 'htf_precision' | 'none'
+  defaultHtf?: HtfSettings | null
   defaultSettings: OpeningSettings | null
   referenceStart?: string
   referenceEnd?: string
@@ -332,6 +401,7 @@ export type SimulationResult = {
 export type ReplayBar = { time: number; open: number; high: number; low: number; close: number }
 
 export type TradeReplay = {
+  htf?: HtfTrace | null
   side: 'long' | 'short'
   barIntervalSeconds: TriggerInterval
   signalTime: number | null
@@ -367,6 +437,7 @@ export type TradeReplay = {
 }
 
 export type ClosedTrade = {
+  sessionDate?: string | null
   closedAt: string
   netPnlCents: number
   grossPnlCents: number | null
@@ -398,7 +469,7 @@ export type SavedBacktest = Omit<BacktestImport, 'tradeCsv'> & {
   summary: BacktestSummary
   pnlBasis: 'gross' | 'net' | 'unknown'
   trades: ClosedTrade[]
-  sessions: { date: string; outcome: 'traded' | 'skipped' | 'unavailable'; reason: string; referenceContext?: ReferenceContext | null }[]
+  sessions: { date: string; outcome: 'traded' | 'skipped' | 'unavailable'; reason: string; referenceContext?: ReferenceContext | null; htfStats?: Record<string, number> | null }[]
   metrics: BacktestMetrics
   simulation: SimulationResult | null
   historical: { batchId: string; month: string; request: HistoricalRunRequest; archiveSizeBytes: number; archiveModifiedAt: string; dataContract: ContractCode | null; holdoutBaseline?: HoldoutBaseline | null } | null
