@@ -5,7 +5,7 @@ from hashlib import sha256
 from itertools import islice
 from pathlib import Path
 from threading import Lock
-from typing import Literal
+from typing import Literal, Optional
 
 from zstandard import ZstdError
 
@@ -16,6 +16,8 @@ from .backtests import (
     BacktestModel,
     HistoricalJob,
     HistoricalRunRequest,
+    HistoricalRunSnapshot,
+    HoldoutBaseline,
     OpeningSettings,
     RunSummary,
     SimulationRequest,
@@ -139,7 +141,7 @@ def select_runner(request: HistoricalRunRequest) -> StrategyRunner:
         assert strategy.runner is not None
         return strategy.runner
     engine = next(option for option in engine_options() if option.id == request.engine)
-    if engine.id == "lean" and engine.available and strategy.entry.id == "nq-opening-structure-shift-v1":
+    if engine.id == "lean" and engine.available and strategy.entry.runnerKind == "opening_structure_shift":
         return run_lean
     if engine.available:
         raise DomainError(422, "backtest_engine_incompatible", f"{engine.name} does not support this strategy.")
@@ -367,38 +369,52 @@ class BacktestJobs:
                 current.detail = current.detail.model_copy(update={"simulation": result})
         return result
 
-    def execute(self, archive: LocalArchive, request: HistoricalRunRequest, job_id: str) -> None:
+    def execute(self, archive: LocalArchive, request: HistoricalRunRequest, job_id: str,
+                holdout_baseline: Optional[HoldoutBaseline] = None) -> None:
         def progress(done: int, total: int) -> None:
             message = (f"Checked {done} of {total} scheduled sessions." if done else
                        "Reading the archive up to the first selected session…")
-            self._set(job_id, status="running", sessionsRead=done, totalSessions=total, message=message)
+            self._set(job_id, status="running", phase="sessions" if done else "archive", sessionsRead=done, totalSessions=total, message=message)
 
         try:
             runner = select_runner(request)
-            self._set(job_id, status="running", message="Reading archive metadata…")
+            self._set(job_id, status="running", phase="metadata", message="Reading archive metadata…")
             if runner is run_lean:
                 runs = run_lean(
                     archive.path, request, job_id, progress,
-                    on_status=lambda msg: self._set(job_id, status="running", message=msg),
+                    on_status=lambda msg: self._set(job_id, status="running", phase="lean", message=msg),
                 )
             else:
                 runs = runner(archive.path, request, job_id, progress)
-            self._set(job_id, message="Preparing unsaved preview…")
+            if holdout_baseline is not None:
+                frozen_runs = []
+                for run in runs:
+                    if run.historical is None or run.historical.request != request or (
+                        run.historical.archiveSizeBytes != archive.option.archiveSizeBytes
+                        or run.historical.archiveModifiedAt != archive.option.archiveModifiedAt
+                    ):
+                        raise ValueError("The frozen test did not use the approved settings and archive version.")
+                    snapshot = HistoricalRunSnapshot.model_validate({
+                        **run.historical.model_dump(), "holdoutBaseline": holdout_baseline,
+                    })
+                    frozen_runs.append(run.model_copy(update={"historical": snapshot}))
+                runs = frozen_runs
+            self._set(job_id, phase="preview", message="Preparing unsaved preview…")
             drafts = self._store_drafts(runs)
             self._set(
                 job_id,
-                status="completed",
+                status="completed", phase="completed",
                 message="Finished as unsaved draft. Click Save run to keep.",
                 results=[item.summary for item in drafts],
             )
         except (ValueError, DomainError) as exc:
             message = exc.message if isinstance(exc, DomainError) else str(exc)
-            self._set(job_id, status="failed", message=message)
+            self._set(job_id, status="failed", phase="failed", message=message)
         except (OSError, ZstdError):
-            self._set(job_id, status="failed", message="The local archive could not be read. Check the file and try again.")
+            self._set(job_id, status="failed", phase="failed", message="The local archive could not be read. Check the file and try again.")
         except Exception:
             logger.exception("Unexpected backtest failure")
-            self._set(job_id, status="failed", message="The backtest failed unexpectedly. Check the local server log.")
+            self._set(job_id, status="failed", phase="failed", message="The backtest failed unexpectedly. Check the local server log.")
 
 
 def pick_archive(store: DeskStore, request: HistoricalRunRequest) -> LocalArchive:

@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from 'react'
 import { api } from '../api'
-import { formatUsd, formatUtcDateTime } from '../format'
+import { replayExcursions } from '../backtestDiagnostics'
+import { buildAiReview } from '../backtestResearch'
+import { formatEntryConfirmation, formatUsd, formatUtcDateTime } from '../format'
 import type {
   BacktestOptions,
   BacktestSummary,
   DataSource,
+  DiagnosticContext,
   SimulationMethod,
   SavedBacktest,
   Strategy,
@@ -12,10 +15,13 @@ import type {
   TradeReplay,
 } from '../types'
 import { ConfirmModal, ModalFrame } from './Modals'
+import { IconChart, IconPlus, IconSearch, IconTerminal } from './Icons'
 import { ChartCredit, EquityChart, TradeChart, exitLabels } from './BacktestCharts'
 import { MonteCarloCharts } from './MonteCarloCharts'
 import { RunComparison } from './RunComparison'
 import { BacktestSettings, monthLabel } from './BacktestSettings'
+import { BacktestDiagnostics } from './BacktestDiagnostics'
+import { RunRobustness } from './RunRobustness'
 
 const nyClock = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', second: '2-digit',
@@ -52,15 +58,10 @@ const dollars = (cents: number) => formatUsd(cents / 100)
 const shortMonthFmt = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' })
 const shortMonth = (ym: string) => shortMonthFmt.format(new Date(`${ym}-01T00:00:00Z`))
 
-function formatPeriodSpan(start: string, end: string): { label: string; months: number; shortSpan: string } {
+function formatRunPeriod(start: string, end: string): string {
   const sYm = start.slice(0, 7)
   const eYm = end.slice(0, 7)
-  if (sYm === eYm) return { label: monthLabel(sYm), months: 1, shortSpan: '1 mo' }
-  const [sy, sm] = sYm.split('-').map(Number)
-  const [ey, em] = eYm.split('-').map(Number)
-  const count = Math.max(1, (ey - sy) * 12 + (em - sm) + 1)
-  const shortSpan = count >= 24 ? `${(count / 12).toFixed(count % 12 === 0 ? 0 : 1)} yrs` : `${count} mo`
-  return { label: `${shortMonth(sYm)} – ${shortMonth(eYm)}`, months: count, shortSpan }
+  return sYm === eYm ? monthLabel(sYm) : `${shortMonth(sYm)} – ${shortMonth(eYm)}`
 }
 
 function calcMaxDrawdownCents(pnls: number[]): number {
@@ -78,6 +79,7 @@ function calcMaxDrawdownCents(pnls: number[]): number {
 function compactSettingTags(label: string | null): string[] {
   if (!label) return []
   return label
+    .replace('trend≤', 'move/range ≤ ')
     .split(' · ')
     .filter((tag) => !tag.endsWith('/side') && !tag.endsWith(' slip') && !tag.includes('risk ('))
     .map((tag) =>
@@ -91,6 +93,29 @@ function compactSettingTags(label: string | null): string[] {
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'The request could not be completed.'
 
+function focusReplay() {
+  requestAnimationFrame(() => {
+    const panel = document.getElementById('trade-replay-panel')
+    panel?.focus({ preventScroll: true })
+    panel?.scrollIntoView({ block: 'start' })
+  })
+}
+
+function focusRunResults() {
+  window.requestAnimationFrame(() => {
+    const result = document.getElementById('selected-backtest-result')
+    if (!result?.getClientRects().length) return
+    result?.focus({ preventScroll: true })
+    result?.scrollIntoView({ block: 'start' })
+  })
+}
+
+function closeActionMenu(event: MouseEvent<HTMLDivElement>) {
+  if (event.target instanceof Element && event.target.closest('button')) {
+    event.currentTarget.closest('details')?.removeAttribute('open')
+  }
+}
+
 function extractChatGptPrompt(markdown: string): string {
   const marker = '```text\n'
   const start = markdown.indexOf(marker)
@@ -100,24 +125,40 @@ function extractChatGptPrompt(markdown: string): string {
   return end === -1 ? body.trim() : body.slice(0, end).trim()
 }
 
-export function Backtests({ strategies, datasets, initialRunId, initialStrategy, onPlanBot }: {
+export function Backtests({ active, initialSaved, strategies, datasets, initialRunId, initialStrategy, initialRunnerId, onPlanBot }: {
+  active: boolean
+  initialSaved?: BacktestSummary[]
   strategies: Strategy[]
   datasets: DataSource[]
   initialRunId?: string
   initialStrategy?: Strategy
+  initialRunnerId?: string
   onPlanBot: (run: BacktestSummary) => void
 }) {
+  const firstList = useRef(initialSaved)
+  const [notice, setNotice] = useState('')
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => setNotice(''), 2400)
+    return () => window.clearTimeout(timer)
+  }, [notice])
   const [options, setOptions] = useState<BacktestOptions>()
   const [optionsError, setOptionsError] = useState('')
   const [optionsReload, setOptionsReload] = useState(0)
   const [savedRuns, setSavedRuns] = useState<BacktestSummary[]>()
   const [draftRuns, setDraftRuns] = useState<BacktestSummary[]>([])
-  const [strategyFilter, setStrategyFilter] = useState<string>('all')
+  const [runSearch, setRunSearch] = useState('')
+  const [historyOpen, setHistoryOpen] = useState(false)
   const [listFilter, setListFilter] = useState<'all' | 'drafts' | 'saved'>('all')
-  const [runnerStrategyId, setRunnerStrategyId] = useState('nq-opening-structure-shift-v1')
+  const [runnerStrategyId, setRunnerStrategyId] = useState(initialRunnerId ?? 'nq-opening-structure-shift-v1')
   const [selected, setSelected] = useState(initialRunId ?? '')
   const [compareOpen, setCompareOpen] = useState(false)
+  const [compareBaselineId, setCompareBaselineId] = useState('')
+  const [loadedBaseline, setLoadedBaseline] = useState<SavedBacktest>()
+  const [baselineError, setBaselineError] = useState('')
+  const [newSetupNumber, setNewSetupNumber] = useState(0)
   const [preset, setPreset] = useState<NonNullable<SavedBacktest['historical']>>()
+  const [frozenRunId, setFrozenRunId] = useState('')
   const [run, setRun] = useState<SavedBacktest>()
   const [listError, setListError] = useState('')
   const [detailError, setDetailError] = useState('')
@@ -126,11 +167,15 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
   const [reload, setReload] = useState(0)
   const [importOpen, setImportOpen] = useState(Boolean(initialStrategy))
   const [blueprintOpen, setBlueprintOpen] = useState(false)
-  const [settingsOpen, setSettingsOpen] = useState(() => Boolean(sessionStorage.getItem('primus-active-replay')))
+  const [settingsOpen, setSettingsOpen] = useState(() => Boolean(initialRunnerId || sessionStorage.getItem('primus-active-replay')))
   const [confirmClear, setConfirmClear] = useState<'one' | 'all' | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
-  const [editingRunId, setEditingRunId] = useState('')
+  useEffect(() => {
+    if (initialRunId) selectFromHistory(initialRunId)
+    if (initialRunnerId) openRunnerForStrategy(initialRunnerId)
+    if (initialStrategy) setImportOpen(true)
+  }, [initialRunId, initialRunnerId, initialStrategy])
 
   const catalog = options?.strategies ?? []
   const activeRunnerStrategy = useMemo(
@@ -139,36 +184,39 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
   )
 
   const allRuns = useMemo(() => [...draftRuns, ...(savedRuns ?? [])], [draftRuns, savedRuns])
-  const runStrategies = useMemo(() => {
-    const map = new Map<string, { id: string; label: string; count: number }>()
-    for (const item of allRuns) {
-      const key = item.strategyVersion || item.strategyName
-      const existing = map.get(key)
-      if (existing) existing.count += 1
-      else {
-        const cat = catalog.find((c) => c.id === item.strategyVersion)
-        map.set(key, { id: key, label: cat?.name ?? item.strategyName, count: 1 })
-      }
-    }
-    return Array.from(map.values())
-  }, [allRuns, catalog])
-  const filteredDrafts = useMemo(
-    () => (strategyFilter === 'all' ? draftRuns : draftRuns.filter((item) => (item.strategyVersion || item.strategyName) === strategyFilter)),
-    [draftRuns, strategyFilter],
-  )
-  const filteredSaved = useMemo(
-    () => (strategyFilter === 'all' ? (savedRuns ?? []) : (savedRuns ?? []).filter((item) => (item.strategyVersion || item.strategyName) === strategyFilter)),
-    [savedRuns, strategyFilter],
-  )
-  const visibleRuns = useMemo(() => [...filteredDrafts, ...filteredSaved], [filteredDrafts, filteredSaved])
-  const listedRuns = useMemo(
-    () => (listFilter === 'drafts' ? filteredDrafts : listFilter === 'saved' ? filteredSaved : visibleRuns),
-    [listFilter, filteredDrafts, filteredSaved, visibleRuns],
-  )
+  const listedRuns = useMemo(() => {
+    const query = runSearch.toLowerCase().trim().split(/\s+/).filter(Boolean)
+    return allRuns.filter((item) => {
+      if ((listFilter === 'drafts' && item.saved) || (listFilter === 'saved' && !item.saved)) return false
+      if (!query.length) return true
+      const dates = formatRunPeriod(item.periodStart, item.periodEnd)
+      const search = [item.strategyName, item.settingsLabel, dates, item.periodStart, item.periodEnd,
+        item.dataInstrument, item.executionInstrument, item.saved ? 'saved' : 'draft',
+        item.dataInstrument && item.executionInstrument && item.dataInstrument !== item.executionInstrument ? 'proxy' : '',
+      ].join(' ').toLowerCase()
+      return query.every((term) => search.includes(term))
+    })
+  }, [allRuns, listFilter, runSearch])
   const selectedSummary = allRuns.find((item) => item.id === selected)
   const isDraftSelected = selectedSummary ? !selectedSummary.saved : selected.startsWith('draft_')
+  const activeBaselineId = compareOpen && compareBaselineId !== selected &&
+    savedRuns?.some((item) => item.id === compareBaselineId) ? compareBaselineId : ''
+  const comparisonBaseline = activeBaselineId && loadedBaseline?.summary.id === activeBaselineId ? loadedBaseline : undefined
 
   useEffect(() => {
+    setBaselineError('')
+    if (!activeBaselineId || comparisonBaseline) return
+    const controller = new AbortController()
+    void api.getBacktest(activeBaselineId, controller.signal).then((baseline) => {
+      if (!controller.signal.aborted) setLoadedBaseline(baseline)
+    }).catch((failure: unknown) => {
+      if (!controller.signal.aborted) setBaselineError(errorText(failure))
+    })
+    return () => controller.abort()
+  }, [activeBaselineId, comparisonBaseline])
+
+  useEffect(() => {
+    if (!settingsOpen || options) return
     const controller = new AbortController()
     setOptionsError('')
     void api.backtestOptions(controller.signal).then((result) => {
@@ -180,24 +228,32 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
       if (!controller.signal.aborted) setOptionsError(errorText(failure))
     })
     return () => controller.abort()
-  }, [optionsReload])
+  }, [settingsOpen, options, optionsReload])
 
   const completed = useCallback((results: BacktestSummary[]) => {
     if (!results.length) return
     setActionError('')
     setDraftRuns((items) => [...results, ...items.filter((item) => !results.some((result) => result.id === item.id))])
-    setStrategyFilter('all')
+    setRunSearch('')
+    setListFilter('all')
     setSelected(results[0].id)
     setSettingsOpen(false)
+    setHistoryOpen(false)
+    setCompareOpen(false)
+    focusRunResults()
+    setNotice('Backtest complete · Draft ready')
     setReload((value) => value + 1)
   }, [])
 
   useEffect(() => {
+    if (!active) return
     const controller = new AbortController()
     setListError('')
-    void Promise.all([api.listBacktests(controller.signal), api.listBacktestDrafts(controller.signal)])
+    const savedList = reload === 0 && firstList.current ? firstList.current : api.listBacktests(controller.signal)
+    void Promise.all([savedList, api.listBacktestDrafts(controller.signal)])
       .then(([saved, drafts]) => {
         if (controller.signal.aborted) return
+        firstList.current = undefined
         setSavedRuns(saved)
         setDraftRuns(drafts)
         const combined = [...drafts, ...saved]
@@ -207,22 +263,16 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
         if (!controller.signal.aborted) setListError(errorText(error))
       })
     return () => controller.abort()
-  }, [reload])
-
-  useEffect(() => {
-    if (!visibleRuns.length) return
-    if (!visibleRuns.some((item) => item.id === selected)) {
-      setSelected(visibleRuns[0].id)
-    }
-  }, [visibleRuns, selected])
+  }, [active, reload])
 
   useEffect(() => {
     if (!selected) {
       setRun(undefined)
       return
     }
-    const controller = new AbortController()
     setDetailError('')
+    if (run?.summary.id === selected) return
+    const controller = new AbortController()
     const fetchRun = isDraftSelected ? api.getBacktestDraft : api.getBacktest
     void fetchRun(selected, controller.signal).then((item) => {
       if (!controller.signal.aborted) setRun(item)
@@ -230,27 +280,28 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
       if (!controller.signal.aborted) setDetailError(errorText(error))
     })
     return () => controller.abort()
-  }, [selected, isDraftSelected, reload])
+  }, [selected, isDraftSelected, reload, run?.summary.id])
 
   function imported(item: SavedBacktest) {
     setSavedRuns((items) => [item.summary, ...(items ?? []).filter((summary) => summary.id !== item.summary.id)])
     setRun(item)
-    setStrategyFilter('all')
+    setRunSearch('')
+    setListFilter('all')
     setSelected(item.summary.id)
+    setSettingsOpen(false)
+    setCompareOpen(false)
     setImportOpen(false)
   }
 
-  function closeSettings() {
-    setSettingsOpen(false)
-    setPreset(undefined)
-  }
-
   function openRunnerForStrategy(strategyId: string) {
+    setNewSetupNumber((number) => number + 1)
     setPreset(undefined)
+    setFrozenRunId('')
     setRunnerStrategyId(strategyId)
     setSettingsOpen(true)
+    setHistoryOpen(false)
     window.requestAnimationFrame(() => {
-      document.getElementById('backtest-settings')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      document.getElementById('backtest-settings')?.scrollIntoView({ block: 'start' })
     })
   }
 
@@ -258,47 +309,32 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
     setDetailError('')
     setActionError('')
     setSelected(id)
-    const result = document.getElementById('selected-backtest-result')
-    result?.focus({ preventScroll: true })
-    result?.scrollIntoView({ block: 'start' })
+    setSettingsOpen(false)
+    setHistoryOpen(false)
+    focusRunResults()
   }
 
-  async function editRunFromList(item: BacktestSummary) {
+  function editCurrentRun() {
+    if (!run?.historical) return
     setActionError('')
-    setDetailError('')
-    setSelected(item.id)
-    if (run?.summary.id === item.id) {
-      if (!run.historical) {
-        setActionError('This run was imported without editable strategy settings.')
-        return
-      }
-      setPreset({ ...run.historical })
-      setRunnerStrategyId(run.historical.request.strategy)
-      setSettingsOpen(true)
-      window.requestAnimationFrame(() => {
-        document.getElementById('backtest-settings')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-      })
-      return
-    }
-    setEditingRunId(item.id)
-    try {
-      const fetched = item.saved ? await api.getBacktest(item.id) : await api.getBacktestDraft(item.id)
-      setRun(fetched)
-      if (!fetched.historical) {
-        setActionError('This run was imported without editable strategy settings.')
-        return
-      }
-      setPreset({ ...fetched.historical })
-      setRunnerStrategyId(fetched.historical.request.strategy)
-      setSettingsOpen(true)
-      window.requestAnimationFrame(() => {
-        document.getElementById('backtest-settings')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-      })
-    } catch (error) {
-      setActionError(errorText(error))
-    } finally {
-      setEditingRunId('')
-    }
+    setFrozenRunId('')
+    setPreset({ ...run.historical })
+    setRunnerStrategyId(run.historical.request.strategy)
+    setSettingsOpen(true)
+    setHistoryOpen(false)
+    requestAnimationFrame(() => document.getElementById('backtest-settings')?.scrollIntoView({ block: 'start' }))
+  }
+
+  function openFrozenTest(tuning: SavedBacktest) {
+    if (!tuning.historical) return
+    setPreset({ ...tuning.historical })
+    setFrozenRunId(tuning.summary.id)
+    setRunnerStrategyId(tuning.historical.request.strategy)
+    setSettingsOpen(true)
+    setHistoryOpen(false)
+    window.requestAnimationFrame(() => {
+      document.getElementById('backtest-settings')?.scrollIntoView({ block: 'start' })
+    })
   }
 
   async function saveDraft(draftId: string) {
@@ -306,6 +342,7 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
     setActionError('')
     try {
       const saved = await api.saveBacktestDraft(draftId)
+      setNotice('Run saved')
       setDraftRuns((items) => items.filter((item) => item.id !== draftId))
       setSavedRuns((items) => [saved.summary, ...(items ?? []).filter((item) => item.id !== saved.summary.id)])
       if (selected === draftId) {
@@ -388,265 +425,152 @@ export function Backtests({ strategies, datasets, initialRunId, initialStrategy,
     URL.revokeObjectURL(url)
   }
 
-  const busyAction = Boolean(savingId) || deleting || Boolean(editingRunId)
+  const busyAction = Boolean(savingId) || deleting
 
   return (
     <div className="view-stack backtests">
-      <div className="view-header">
+      {notice && <span className="desk-toast" role="status">{notice}</span>}
+      <header className="view-header backtests-header">
         <div>
           <h1>Backtests</h1>
+          <p className="panel-sub backtests-local"><span aria-hidden="true" /> Local historical replay</p>
         </div>
         <div className="row-actions">
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setBlueprintOpen(true)}>Strategy spec</button>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setImportOpen(true)}>Import CSV</button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            aria-expanded={settingsOpen}
-            aria-controls="backtest-settings"
-            onClick={() => {
-              if (settingsOpen) closeSettings()
-              else openRunnerForStrategy(activeRunnerStrategy?.id ?? 'nq-opening-structure-shift-v1')
-            }}
-          >
-            {settingsOpen ? 'Close' : 'Run backtest'}
+          <button type="button" className="btn btn-primary" aria-controls="backtest-settings"
+            onClick={() => openRunnerForStrategy(activeRunnerStrategy?.id ?? 'nq-opening-structure-shift-v1')}>
+            <IconPlus /> New backtest
           </button>
         </div>
-      </div>
+      </header>
 
-      {optionsError && (
-        <div className="alert-strip alert-danger" role="alert">
-          <span>{optionsError}</span>
-          <button type="button" className="btn-link" onClick={() => setOptionsReload((v) => v + 1)}>Retry</button>
+      <div className="backtests-workspace-bar">
+        <div className="seg-control" role="group" aria-label="Backtests view">
+          <button type="button" aria-pressed={!settingsOpen}
+            className={`seg-btn${!settingsOpen ? ' seg-btn-active' : ''}`} onClick={() => setSettingsOpen(false)}>
+            <IconChart /> Results
+          </button>
+          <button type="button" aria-pressed={settingsOpen} aria-controls="backtest-settings"
+            className={`seg-btn${settingsOpen ? ' seg-btn-active' : ''}`} onClick={() => setSettingsOpen(true)}>
+            <IconTerminal /> Setup
+          </button>
         </div>
-      )}
-
-      {catalog.length > 0 && (
-        <section className="strategy-strip-list" aria-label="Registered backtest strategies">
-          {catalog.map((item) => {
-            const savedCount = (savedRuns ?? []).filter((r) => r.strategyVersion === item.id).length
-            const draftCount = draftRuns.filter((r) => r.strategyVersion === item.id).length
-            const isFiltered = strategyFilter === item.id
-            const isFreshOpen = settingsOpen && !preset && activeRunnerStrategy?.id === item.id
-            return (
-              <div key={item.id} className={`strategy-strip${isFreshOpen ? ' strategy-strip-active' : ''}`}>
-                <div className="strategy-strip-left">
-                  <strong>{item.name}</strong>
-                  <span className={`status-pill ${item.runnable ? 'status-pill-saved' : 'status-pill-muted'}`}>
-                    {item.runnable ? 'Ready' : 'CLI'}
-                  </span>
-                  <span className="mono panel-sub">{item.symbol} · {savedCount} saved{draftCount ? ` · ${draftCount} draft` : ''}</span>
-                </div>
-                {catalog.length > 1 && (
-                  <div className="row-actions">
-                    {(savedCount > 0 || draftCount > 0) && (
-                      <button
-                        type="button"
-                        className={`btn btn-xs ${isFiltered ? 'btn-primary' : 'btn-ghost'}`}
-                        onClick={() => setStrategyFilter(isFiltered ? 'all' : item.id)}
-                      >
-                        {isFiltered ? 'All runs' : `Filter (${savedCount + draftCount})`}
-                      </button>
-                    )}
-                    {item.runnable && (
-                      <button
-                        type="button"
-                        className={`btn ${isFreshOpen ? 'btn-ghost' : 'btn-primary'} btn-xs`}
-                        onClick={() => isFreshOpen ? closeSettings() : openRunnerForStrategy(item.id)}
-                      >
-                        {isFreshOpen ? 'Close' : 'Run backtest'}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )
-          })}
-        </section>
-      )}
-
-      <BacktestSettings
-        preset={preset}
-        open={settingsOpen}
-        strategy={activeRunnerStrategy}
-        options={options}
-        optionsError={optionsError}
-        onRetryOptions={() => setOptionsReload((v) => v + 1)}
-        onClose={closeSettings}
-        onComplete={completed}
-      />
+        <button type="button" className="btn btn-ghost btn-sm backtests-history-toggle"
+          aria-expanded={historyOpen} aria-controls="backtest-history" onClick={() => setHistoryOpen((value) => !value)}>
+          <IconSearch /> Run history <span className="muted">{allRuns.length}</span>
+        </button>
+      </div>
 
       {(listError || detailError || actionError) && <div className="alert-strip alert-danger" role="alert">
         <span>{actionError || listError || detailError}</span>
         <button type="button" className="btn-link" onClick={() => { setActionError(''); setReload((value) => value + 1) }}>Retry</button>
       </div>}
 
-      {!savedRuns && !listError && <p role="status">Loading runs…</p>}
+      <div className="backtests-workspace">
+        <aside id="backtest-history" aria-label="Run history" className={`panel backtests-history${historyOpen ? ' is-open' : ''}`}>
+          <div className="backtests-history-title">
+            <h2>Run history <span className="muted">{allRuns.length}</span></h2>
+            {(draftRuns.length > 1 || (savedRuns?.length ?? 0) > 1) && <details className="backtests-menu">
+              <summary className="btn btn-ghost btn-xs" aria-label="Manage run history">•••</summary>
+              <div className="backtests-menu-items" onClick={closeActionMenu}>
+                {draftRuns.length > 1 && <button type="button" disabled={busyAction} onClick={() => void clearAllDrafts()}>Discard all drafts</button>}
+                {(savedRuns?.length ?? 0) > 1 && <button type="button" disabled={busyAction}
+                  onClick={() => { setDeleteError(''); setConfirmClear('all') }}>Clear all saved runs</button>}
+              </div>
+            </details>}
+          </div>
+          <label className="backtests-history-search">
+            <IconSearch />
+            <input type="search" aria-label="Search runs" placeholder="Search name, month or settings…" value={runSearch}
+              onChange={(event) => setRunSearch(event.target.value)} />
+          </label>
+          <div className="seg-control backtests-history-filters" role="group" aria-label="Filter runs">
+            {([['all', 'All', allRuns.length], ['drafts', 'Drafts', draftRuns.length],
+              ['saved', 'Saved', savedRuns?.length ?? 0]] as const).map(([filter, label, count]) =>
+              <button key={filter} type="button" aria-pressed={listFilter === filter}
+                className={`seg-btn${listFilter === filter ? ' seg-btn-active' : ''}`}
+                onClick={() => setListFilter(filter)}>{label} <span>{count}</span></button>)}
+          </div>
+          {!savedRuns && !listError && <p className="panel-sub" role="status">Loading runs…</p>}
+          {savedRuns && !listedRuns.length && <p className="panel-sub" role="status">
+            {allRuns.length ? 'No matching runs.' : 'Your runs will appear here.'}
+          </p>}
+          <ul className="backtests-run-list" aria-label="Backtest runs">
+            {listedRuns.map((item) => {
+              const hasProxy = item.dataInstrument && item.executionInstrument && item.dataInstrument !== item.executionInstrument
+              const exit = item.settingsLabel?.match(/\bexit \d{2}:\d{2}/)?.[0]
+              return <li key={item.id}>
+                <button type="button" className="backtests-run-entry" aria-current={item.id === selected ? 'true' : undefined}
+                  onClick={() => selectFromHistory(item.id)}>
+                  <span className="backtests-run-name">{item.strategyName}</span>
+                  <span className="backtests-run-facts">{formatRunPeriod(item.periodStart, item.periodEnd)}{exit && ` · ${exit}`}</span>
+                  <span className="backtests-run-result">
+                    <span className={`status-pill ${item.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>{item.saved ? 'Saved' : 'Draft'}</span>
+                    {hasProxy && <span className="backtests-run-proxy">{item.dataInstrument} prices → {item.executionInstrument} sizing</span>}
+                    <strong className={item.netPnlCents > 0 ? 'tone-green' : item.netPnlCents < 0 ? 'tone-red' : ''}>{dollars(item.netPnlCents)}</strong>
+                  </span>
+                </button>
+              </li>
+            })}
+          </ul>
+        </aside>
 
-      {savedRuns && allRuns.length === 0 && <section className="panel empty-panel">
-        <h2>No backtests yet</h2>
-        <p>Click <strong>Run backtest</strong> above to preview a draft run, or import a CSV.</p>
-        <button type="button" className="btn btn-primary" onClick={() => setImportOpen(true)}>Import results</button>
-      </section>}
+        <div className="backtests-main">
+          <BacktestSettings
+            newSetupNumber={newSetupNumber}
+            preset={preset}
+            frozenRunId={frozenRunId}
+            open={settingsOpen}
+            strategy={activeRunnerStrategy}
+            options={options}
+            optionsError={optionsError}
+            onRetryOptions={() => setOptionsReload((v) => v + 1)}
+            onStrategyChange={(id) => { setPreset(undefined); setFrozenRunId(''); setRunnerStrategyId(id) }}
+            onComplete={completed}
+          />
+          <div id="selected-backtest-result" className="backtests-results" hidden={settingsOpen} tabIndex={-1}>
+            {!savedRuns && !listError && <p role="status">Loading runs…</p>}
+            {savedRuns && allRuns.length === 0 && <section className="panel empty-panel">
+              <h2>No backtests yet</h2>
+              <p>Start a historical replay from a local archive.</p>
 
-      {savedRuns && allRuns.length > 0 && (
-        <>
-          <div id="selected-backtest-result" tabIndex={-1}>
-          {run?.summary.id === selected ? (
-            <div className="selected-backtest-result">
-              {compareOpen && <RunComparison key={selected} run={run} runs={allRuns} />}
+            </section>}
+            {run?.summary.id === selected ? (
               <RunDetails
                 key={selected}
                 run={run}
                 compareOpen={compareOpen}
+                comparison={compareOpen && <RunComparison run={run} runs={allRuns} id={compareBaselineId}
+                  baseline={comparisonBaseline} error={baselineError}
+                  onBaseline={setCompareBaselineId} onSwap={(baselineId) => {
+                    if (!comparisonBaseline) return
+                    setRun(comparisonBaseline)
+                    setLoadedBaseline(run)
+                    setCompareBaselineId(selected)
+                    selectFromHistory(baselineId)
+                  }} />}
+                reviewBaseline={comparisonBaseline}
+                reviewBaselinePending={Boolean(activeBaselineId && !comparisonBaseline)}
                 onToggleCompare={() => setCompareOpen((v) => !v)}
                 onExportCsv={run.trades.length > 0 ? exportCsv : undefined}
                 onSaveDraft={!run.summary.saved ? () => void saveDraft(run.summary.id) : undefined}
                 savingDraft={savingId === run.summary.id}
+                onEdit={run.historical ? editCurrentRun : undefined}
+                onRemove={() => {
+                  if (!run.summary.saved) { void discardDraft(run.summary.id); return }
+                  setDeleteError('')
+                  setConfirmClear('one')
+                }}
+                busyAction={busyAction}
                 onPlanBot={() => onPlanBot(run.summary)}
+                onTestLater={run.summary.saved && run.historical && !run.historical.holdoutBaseline && run.pnlBasis === 'net'
+                  ? () => openFrozenTest(run) : undefined}
               />
-            </div>
-          ) : !detailError && <p role="status">Loading run…</p>}
+            ) : savedRuns && selected && !detailError && <p role="status">Loading run…</p>}
           </div>
-
-          <details className="panel desk-details runs-library">
-            <summary>Run history ({allRuns.length})</summary>
-            <div className="panel-header runs-library-head">
-              <div className="row-actions">
-                {runStrategies.length > 1 && (
-                  <select
-                    className="compact-select"
-                    aria-label="Filter by strategy"
-                    value={strategyFilter}
-                    onChange={(event) => setStrategyFilter(event.target.value)}
-                  >
-                    <option value="all">All strategies ({allRuns.length})</option>
-                    {runStrategies.map((s) => (
-                      <option key={s.id} value={s.id}>{s.label} ({s.count})</option>
-                    ))}
-                  </select>
-                )}
-                <div className="seg-control" role="group" aria-label="Filter runs">
-                  <button type="button" className={`seg-btn${listFilter === 'all' ? ' seg-btn-active' : ''}`}
-                    onClick={() => setListFilter('all')}>All ({visibleRuns.length})</button>
-                  {filteredDrafts.length > 0 && (
-                    <button type="button" className={`seg-btn${listFilter === 'drafts' ? ' seg-btn-active' : ''}`}
-                      onClick={() => setListFilter('drafts')}>Drafts ({filteredDrafts.length})</button>
-                  )}
-                  <button type="button" className={`seg-btn${listFilter === 'saved' ? ' seg-btn-active' : ''}`}
-                    onClick={() => setListFilter('saved')}>Saved ({filteredSaved.length})</button>
-                </div>
-                {draftRuns.length > 1 && (
-                  <button type="button" className="btn btn-ghost-danger btn-xs" disabled={busyAction}
-                    onClick={() => void clearAllDrafts()}>Discard drafts</button>
-                )}
-                {savedRuns.length > 1 && (
-                  <button type="button" className="btn btn-ghost-danger btn-xs" disabled={busyAction}
-                    onClick={() => { setDeleteError(''); setConfirmClear('all') }}>Clear saved</button>
-                )}
-              </div>
-            </div>
-
-            {listedRuns.length === 0 ? (
-              <p className="panel-sub">No runs match this filter.</p>
-            ) : (
-              <div className="runs-list" role="listbox" aria-label="Select a backtest run">
-                {listedRuns.map((item) => {
-                  const isActive = item.id === selected
-                  const span = formatPeriodSpan(item.periodStart, item.periodEnd)
-                  const tags = compactSettingTags(item.settingsLabel)
-                  const wr = item.tradeCount && item.wins !== null ? `${(100 * item.wins / item.tradeCount).toFixed(1)}%` : '—'
-                  return (
-                    <div
-                      key={item.id}
-                      role="option"
-                      tabIndex={0}
-                      aria-selected={isActive}
-                      className={`run-card-row${isActive ? ' run-card-row-active' : ''}`}
-                      onClick={() => selectFromHistory(item.id)}
-                      onKeyDown={(event) => {
-                        if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
-                          event.preventDefault()
-                          selectFromHistory(item.id)
-                        }
-                      }}
-                    >
-                      <div className="run-card-main">
-                        <div className="run-card-top">
-                          <span className={`status-pill ${item.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>
-                            {item.saved ? 'Saved' : 'Draft'}
-                          </span>
-                          <strong className="run-card-strategy">{item.strategyName}</strong>
-                          <span className="run-card-sep" aria-hidden="true">·</span>
-                          <span className="run-card-period">{span.label}</span>
-                          {item.selectedMonths != null && <span className="run-card-span mono">{item.selectedMonths} selected {item.selectedMonths === 1 ? 'month' : 'months'}</span>}
-                          {item.coveredSessions != null && <span className="run-card-span mono">{item.coveredSessions} covered sessions</span>}
-                          {item.dataInstrument && item.executionInstrument && item.dataInstrument !== item.executionInstrument &&
-                            <span className="status-pill status-pill-draft">{item.dataInstrument} → {item.executionInstrument} proxy</span>}
-                        </div>
-                        {tags.length > 0 && (
-                          <div className="run-tag-strip mono">
-                            {tags.map((tag, idx) => <span key={idx} className="run-tag">{tag}</span>)}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="run-card-metrics mono">
-                        <div className="run-card-stat">
-                          <span className="run-card-stat-label">NET P&amp;L</span>
-                          <strong className={item.netPnlCents > 0 ? 'tone-green' : item.netPnlCents < 0 ? 'tone-red' : ''}>
-                            {dollars(item.netPnlCents)}
-                          </strong>
-                        </div>
-                        <div className="run-card-stat">
-                          <span className="run-card-stat-label">MAX DD</span>
-                          <strong>{dollars(item.maxDrawdownCents)}</strong>
-                        </div>
-                        <div className="run-card-stat">
-                          <span className="run-card-stat-label">WIN RATE</span>
-                          <strong>{wr} <span className="muted">({item.tradeCount})</span></strong>
-                        </div>
-                      </div>
-
-                      <div className="run-card-actions run-card-actions-stack" onClick={(event) => event.stopPropagation()}>
-                        {!item.saved ? (
-                          <>
-                            <button type="button" className="btn btn-primary btn-xs" disabled={busyAction}
-                              onClick={() => void saveDraft(item.id)}>
-                              {savingId === item.id ? 'Saving…' : 'Save'}
-                            </button>
-                            <div className="run-card-actions-row">
-                              <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction}
-                                onClick={() => void editRunFromList(item)}>
-                                {editingRunId === item.id ? '…' : 'Edit'}
-                              </button>
-                              <button type="button" className="btn btn-ghost-danger btn-xs" disabled={busyAction}
-                                onClick={() => void discardDraft(item.id)}>Discard</button>
-                            </div>
-                          </>
-                        ) : (
-                          <>
-                            <button type="button" className="btn btn-ghost-danger btn-xs" disabled={busyAction}
-                              onClick={() => {
-                                setSelected(item.id)
-                                setDeleteError('')
-                                setConfirmClear('one')
-                              }}>Delete</button>
-                            {item.executionInstrument !== 'QQQ' && <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction}
-                              onClick={() => void editRunFromList(item)}>
-                              {editingRunId === item.id ? 'Loading…' : 'Edit'}
-                            </button>}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </details>
-        </>
-      )}
+        </div>
+      </div>
 
       {importOpen && <ImportResults strategies={strategies} datasets={datasets} initialStrategy={initialStrategy}
         onSaved={imported} onClose={() => setImportOpen(false)} />}
@@ -754,6 +678,7 @@ function ImportResults({ strategies, datasets, initialStrategy, onSaved, onClose
   strategies: Strategy[]
   datasets: DataSource[]
   initialStrategy?: Strategy
+  initialRunnerId?: string
   onSaved: (run: SavedBacktest) => void
   onClose: () => void
 }) {
@@ -837,31 +762,78 @@ function ImportResults({ strategies, datasets, initialStrategy, onSaved, onClose
   </ModalFrame>
 }
 
-const tabs = [
-  ['performance', 'Performance'], ['trades', 'Trades & replay'], ['simulation', 'Monte Carlo'], ['settings', 'Rules & data'],
+const resultTabs = [
+  ['performance', 'Performance'], ['trades', 'Trades & replay'], ['diagnostics', 'Diagnostics'],
+  ['robustness', 'Robustness'], ['simulation', 'Monte Carlo'], ['settings', 'Rules & data'],
 ] as const
-type RunTab = typeof tabs[number][0]
+type RunTab = typeof resultTabs[number][0]
 const moneyOrDash = (value: number | null) => value === null ? '—' : dollars(value)
 const ratio = (value: number | null) => value === null ? '—' : value.toFixed(2)
 
 function RunDetails({
   run,
   compareOpen,
+  comparison,
+  reviewBaseline,
+  reviewBaselinePending,
   onToggleCompare,
   onExportCsv,
   onSaveDraft,
   savingDraft,
+  onEdit,
+  onRemove,
+  busyAction,
   onPlanBot,
+  onTestLater,
 }: {
   run: SavedBacktest
   compareOpen: boolean
+  comparison?: ReactNode
+  reviewBaseline?: SavedBacktest
+  reviewBaselinePending: boolean
   onToggleCompare: () => void
   onExportCsv?: () => void
   onSaveDraft?: () => void
   savingDraft?: boolean
+  onEdit?: () => void
+  onRemove: () => void
+  busyAction: boolean
   onPlanBot: () => void
+  onTestLater?: () => void
 }) {
-  const [tab, setTab] = useState<RunTab>('performance')
+  const [tab, setTab] = useState<RunTab>(run.historical?.holdoutBaseline ? 'robustness' : 'performance')
+  const [context, setContext] = useState<DiagnosticContext>()
+  const [contextError, setContextError] = useState('')
+  useEffect(() => {
+    if (tab !== 'diagnostics' || compareOpen || context) return
+    const abort = new AbortController()
+    setContextError('')
+    void api.backtestDiagnostics(run.summary.id, run.summary.saved, abort.signal).then(result => {
+      if (!abort.signal.aborted) setContext(result)
+    }).catch((error: unknown) => {
+      if (!abort.signal.aborted) setContextError(errorText(error))
+    })
+    return () => abort.abort()
+  }, [tab, compareOpen, context, run.summary.id, run.summary.saved])
+  const [reviewCopy, setReviewCopy] = useState('')
+  useEffect(() => {
+    if (!reviewCopy) return
+    const timeout = window.setTimeout(() => setReviewCopy(''), 2400)
+    return () => window.clearTimeout(timeout)
+  }, [reviewCopy])
+  useEffect(() => setReviewCopy(''), [reviewBaseline, compareOpen])
+  const [reviewFallback, setReviewFallback] = useState('')
+
+  async function copyReview() {
+    const markdown = buildAiReview(run, reviewBaseline)
+    setReviewCopy('')
+    try {
+      await navigator.clipboard.writeText(markdown)
+      setReviewCopy(reviewBaseline ? 'Review with baseline copied.' : 'AI review copied.')
+    } catch {
+      setReviewFallback(markdown)
+    }
+  }
   const [activeYear, setActiveYear] = useState<string | null>(null)
   const [activeMonth, setActiveMonth] = useState<string | null>(null)
   const [breakdownMode, setBreakdownMode] = useState<'year' | 'month'>('year')
@@ -878,8 +850,9 @@ function RunDetails({
   const [error, setError] = useState('')
   const [visible, setVisible] = useState(200)
   const [selectedTrade, setSelectedTrade] = useState(() => run.trades.findIndex((trade) => trade.replay))
-  const [replayCache, setReplayCache] = useState<Record<number, TradeReplay>>({})
+  const [loadedReplay, setLoadedReplay] = useState<{ index: number; replay: TradeReplay }>()
   const [replayLoading, setReplayLoading] = useState(false)
+  const [replayAttempt, setReplayAttempt] = useState(0)
   const [replayLoadError, setReplayLoadError] = useState('')
   const [phase, setPhase] = useState({ entered: true, exited: true })
   const handlePhase = useCallback((next: { entered: boolean; exited: boolean }) => {
@@ -1039,21 +1012,22 @@ function RunDetails({
     setSelectedTrade(targetTrades.findIndex((t) => t.replay))
     setPhase({ entered: true, exited: true })
     if (openTab) setTab(openTab)
+    if (openTab === 'trades') focusReplay()
   }
 
   function openTradeReplayFromCurve(tradeIndex: number) {
     setSelectedTrade(tradeIndex)
     setPhase({ entered: true, exited: true })
     setTab('trades')
-    window.requestAnimationFrame(() => {
-      document.getElementById('trade-replay-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    })
+    focusReplay()
   }
 
   const simulation = latest?.method === method ? latest : null
   const { summary, strategy, metrics } = run
-  const periodSpan = formatPeriodSpan(summary.periodStart, summary.periodEnd)
+  const runPeriod = formatRunPeriod(summary.periodStart, summary.periodEnd)
   const compactSummaryLine = compactSettingTags(summary.settingsLabel).join(' · ')
+  const engine = run.historical?.request.engine ?? run.legacyQqq?.request.engine
+  const lookahead = strategy.parameters.entryLookaheadChecks
 
   const scopedStats = useMemo(() => {
     if (!activeMonth && !activeYear) {
@@ -1111,6 +1085,10 @@ function RunDetails({
     }
   }, [activeMonth, activeYear, summary, metrics, scopedTrades, scopedSessions])
 
+  const hasObservations = scopedStats.tradeCount > 0 || scopedStats.coveredSessions > 0
+  const fullRunView = compareOpen || tab === 'simulation' || tab === 'robustness'
+  const coverageLabel = (covered: number, unavailable: number) =>
+    run.sessions.length ? `${covered} covered · ${unavailable} unavailable` : 'Coverage unrecorded'
   const trade = scopedTrades[selectedTrade]
   const selectedRunIndex = scopedIndexedTrades[selectedTrade]?.runIndex ?? -1
   const pnlLabel = run.pnlBasis === 'gross' ? 'Gross P&L' : run.pnlBasis === 'net' ? 'Net P&L' : 'Reported P&L'
@@ -1118,11 +1096,13 @@ function RunDetails({
   const replayOptions = scopedTrades.flatMap((item, index) => item.replay ? [{ item, index }] : [])
   const replayPosition = replayOptions.findIndex((opt) => opt.index === selectedTrade)
   const rawReplay = trade?.replay ?? null
-  const selectedReplay = (selectedRunIndex >= 0 ? replayCache[selectedRunIndex] : undefined) ?? rawReplay
+  const selectedReplay = loadedReplay?.index === selectedRunIndex ? loadedReplay.replay : rawReplay
+  const excursion = useMemo(() => tab === 'trades' && selectedReplay?.bars.length
+    ? replayExcursions(selectedReplay) : null, [selectedReplay, tab])
 
   useEffect(() => {
-    if (tab !== 'trades' || selectedRunIndex < 0 || !rawReplay) return
-    if (rawReplay.bars.length > 0 || replayCache[selectedRunIndex]?.bars.length) {
+    if (compareOpen || tab !== 'trades' || selectedRunIndex < 0 || !rawReplay) return
+    if (selectedReplay?.bars.length) {
       setReplayLoading(false)
       setReplayLoadError('')
       return
@@ -1134,7 +1114,7 @@ function RunDetails({
     void fetchReplay(summary.id, selectedRunIndex, controller.signal)
       .then((loaded) => {
         if (controller.signal.aborted) return
-        setReplayCache((prev) => ({ ...prev, [selectedRunIndex]: loaded }))
+        setLoadedReplay({ index: selectedRunIndex, replay: loaded })
       })
       .catch((failure: unknown) => {
         if (!controller.signal.aborted) setReplayLoadError(errorText(failure))
@@ -1143,7 +1123,7 @@ function RunDetails({
         if (!controller.signal.aborted) setReplayLoading(false)
       })
     return () => controller.abort()
-  }, [tab, selectedRunIndex, rawReplay, replayCache, summary.id, summary.saved])
+  }, [replayAttempt, compareOpen, tab, selectedRunIndex, rawReplay, selectedReplay, summary.id, summary.saved])
   const selectedRisk = selectedReplay ? Math.abs(selectedReplay.entryPrice - selectedReplay.stopPrice) : 0
   const selectedReward = selectedReplay?.targetPrice != null ? Math.abs(selectedReplay.targetPrice - selectedReplay.entryPrice) : null
   const selectedPlannedR = selectedReward !== null && selectedRisk > 0 ? selectedReward / selectedRisk : null
@@ -1174,13 +1154,11 @@ function RunDetails({
     setSelectedTrade(index)
     setPhase({ entered: true, exited: true })
     if (scroll) {
-      window.requestAnimationFrame(() => {
-        document.getElementById('trade-replay-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      })
+      focusReplay()
     }
   }
   const statPairs: Array<[[string, string, string?], [string, string, string?]]> = [
-    [['Win rate', winRate], ['W / L / Flat', `${scopedStats.wins} / ${scopedStats.losses} / ${scopedStats.breakeven}`]],
+    [['Closed trades', String(scopedStats.tradeCount)], ['W / L / Flat', `${scopedStats.wins} / ${scopedStats.losses} / ${scopedStats.breakeven}`]],
     [['Profit factor', ratio(scopedStats.profitFactor)], ['Average trade', moneyOrDash(scopedStats.averageTradeCents), scopedStats.averageTradeCents !== null ? (scopedStats.averageTradeCents > 0 ? 'tone-green' : scopedStats.averageTradeCents < 0 ? 'tone-red' : '') : '']],
     [['Average win', moneyOrDash(scopedStats.averageWinCents), 'tone-green'], ['Average loss', moneyOrDash(scopedStats.averageLossCents), 'tone-red']],
     [['Best trade', moneyOrDash(scopedStats.bestTradeCents), 'tone-green'], ['Worst trade', moneyOrDash(scopedStats.worstTradeCents), 'tone-red']],
@@ -1196,7 +1174,7 @@ function RunDetails({
     ? monthLabel(activeMonth)
     : activeYear
       ? activeYear
-      : totalMonths != null ? `${totalMonths} selected ${totalMonths === 1 ? 'month' : 'months'}` : periodSpan.label
+      : totalMonths != null ? `${totalMonths} selected ${totalMonths === 1 ? 'month' : 'months'}` : runPeriod
 
   const enrichedTrades = useMemo(() => scopedTrades.map((item, index) => {
     const rep = item.replay
@@ -1332,54 +1310,100 @@ function RunDetails({
   }
 
   return <>
+    <header className="run-pin" aria-label="Selected run" aria-live="polite">
+      <h2 title={summary.strategyName}>{summary.strategyName}
+        {run.historical && <span className="run-pin-exit"> · Exit {run.historical.request.settings.timedExit} NY</span>}
+      </h2>
+      <span className="mono">{activeMonth ?? activeYear ?? `${summary.periodStart} – ${summary.periodEnd}`}</span>
+      <strong className={hasProxyPrices ? 'run-result-proxy' : ''}>
+        {summary.dataInstrument ?? 'Unknown'} prices → {summary.executionInstrument ?? 'unknown'} sizing &amp; costs
+      </strong>
+    </header>
     <section className="panel backtest-summary backtest-summary-compact" aria-label="Run results">
       <div className="panel-header">
-        <div>
-          <div className="strategy-catalog-top">
-            <h2>{summary.strategyName}</h2>
-            <span className={`status-pill ${summary.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>
-              {summary.saved ? 'Saved' : 'Draft'}
-            </span>
-            <span className="run-card-span mono">
-              {activeScopeLabel} · {scopedStats.tradeCount} trades
-            </span>
-          </div>
-          <p className="panel-sub mono">
-            {compactSummaryLine || strategy.name}
-            {scopedSessions.length > 0 && ` · ${scopedStats.coveredSessions} covered sessions`}
-            {scopedStats.unavailableSessions > 0 && ` · ${scopedStats.unavailableSessions} unavailable`}
-          </p>
+        <div className="run-result-context">
+          <span className={`status-pill ${summary.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>
+            {summary.saved ? 'Saved' : 'Draft'}
+          </span>
+          <span>{scopedStats.tradeCount} trades
+            {engine && ` · ${engine === 'primus-python' ? 'Primus Python' : engine === 'lean' ? 'LEAN' : 'LumiBot'}`}
+          </span>
         </div>
-        <div className="row-actions">
-          {hasProxyPrices &&
-            <span className="status-pill status-pill-draft">{summary.dataInstrument} prices · {summary.executionInstrument} sizing/costs · Proxy</span>}
-          {run.legacyQqq && <span className="status-pill">QQQ research archive · Shares</span>}
+        <div className="row-actions run-result-actions">
           {onSaveDraft && (
             <button type="button" className="btn btn-primary btn-xs" disabled={savingDraft} onClick={onSaveDraft}>
               {savingDraft ? 'Saving…' : 'Save run'}
             </button>
           )}
-          <button type="button" className="btn btn-ghost btn-xs" aria-expanded={compareOpen} onClick={onToggleCompare}>
+          <button type="button" className="btn btn-ghost btn-xs" aria-expanded={compareOpen} onClick={() => {
+            if (!compareOpen && (activeYear || activeMonth)) focusYear(null)
+            onToggleCompare()
+          }}>
             {compareOpen ? 'Hide compare' : 'Compare'}
           </button>
-          {onExportCsv && (
-            <button type="button" className="btn btn-ghost btn-xs" onClick={onExportCsv}>CSV</button>
-          )}
-          {!hasProxyPrices && summary.executionInstrument !== 'QQQ' && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-xs"
-              disabled={!summary.saved}
-              title={summary.saved ? undefined : 'Save this run first before planning a bot setup'}
-              onClick={onPlanBot}
-            >
-              Plan Bot
-            </button>
-          )}
+          <button type="button" className="btn btn-ghost btn-xs" title="Copy the full run and any selected baseline" disabled={reviewBaselinePending} onClick={() => void copyReview()}>
+            Copy for AI review
+          </button>
+          {reviewCopy && <span role="status" className="desk-toast">{reviewCopy}</span>}
+          {onEdit && <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction} onClick={onEdit}>Edit settings</button>}
+          <details className="backtests-menu">
+            <summary className="btn btn-ghost btn-xs" aria-label="More run actions">•••</summary>
+            <div className="backtests-menu-items" onClick={closeActionMenu}>
+              {onExportCsv && <button type="button" onClick={onExportCsv}>Export CSV</button>}
+              {!hasProxyPrices && summary.executionInstrument !== 'QQQ' && summary.saved &&
+                <button type="button" onClick={onPlanBot}>Plan bot</button>}
+              <button type="button" className="tone-red" disabled={busyAction} onClick={onRemove}>
+                {summary.saved ? 'Delete run' : 'Discard draft'}
+              </button>
+            </div>
+          </details>
         </div>
       </div>
+      <div className="run-result-quality" aria-label="Contract and data quality">
+        <span>{coverageLabel(scopedStats.coveredSessions, scopedStats.unavailableSessions)}</span>
+        <span>{typeof lookahead === 'number' ? `${lookahead.toLocaleString('en-US')} lookahead checks · full run` : 'Lookahead unrecorded'}</span>
+      </div>
 
-      {isMultiYear ? (
+      {run.pnlBasis === 'gross' && <p className="backtest-basis">Before fees and slippage</p>}
+      <dl className={`backtest-metrics backtest-key-metrics${endingBalanceUsd === null || riskBudgetUsd === null ? ' three-metrics' : ''}`}>
+        <div>
+          <dt>{activeMonth ? `${shortMonth(activeMonth)} ${pnlLabel}` : activeYear ? `${activeYear} ${pnlLabel}` : pnlLabel}</dt>
+          <dd className={scopedStats.netPnlCents < 0 ? 'tone-red' : scopedStats.netPnlCents > 0 ? 'tone-green' : ''}>
+            {hasObservations ? dollars(scopedStats.netPnlCents) : '—'}
+          </dd>
+          {hasObservations && returnPct !== null && (
+            <span className={`metric-sub mono ${returnPct > 0 ? 'tone-green' : returnPct < 0 ? 'tone-red' : ''}`}>
+              {returnPct >= 0 ? '+' : ''}{returnPct.toFixed(2)}% on ${(accountSizeUsd! / 1000).toFixed(accountSizeUsd! % 1000 === 0 ? 0 : 1)}k
+            </span>
+          )}
+        </div>
+        {endingBalanceUsd !== null && riskBudgetUsd !== null ? (
+          <div>
+            <dt>Ending balance</dt>
+            <dd className="mono">{hasObservations ? formatUsd(endingBalanceUsd) : '—'}</dd>
+            <span className="metric-sub mono">
+              {riskPercent}% risk{minStopRisk !== null && maxStopRisk !== null
+                ? Math.abs(maxStopRisk - minStopRisk) < 0.005
+                  ? ` · ${formatUsd(minStopRisk)}/tr`
+                  : ` · ${formatUsd(minStopRisk)}–${formatUsd(maxStopRisk)}`
+                : ''}
+            </span>
+          </div>
+        ) : null}
+        <div>
+          <dt>Max drawdown</dt>
+          <dd>{hasObservations ? dollars(scopedStats.maxDrawdownCents) : '—'}</dd>
+          {hasObservations && ddPct !== null && <span className="metric-sub mono">{ddPct.toFixed(2)}% of account</span>}
+        </div>
+        <div>
+          <dt>Win rate</dt>
+          <dd>{winRate}</dd>
+        </div>
+      </dl>
+      {(isMultiYear || monthlyRows.length > 1 || compactSummaryLine) && <details className="desk-details run-result-scope">
+        <summary>Period &amp; settings <span>{activeScopeLabel}</span></summary>
+        {compactSummaryLine && <p className="panel-sub">{compactSummaryLine}</p>}
+      {fullRunView ? <p className="panel-sub">This view uses the full run.</p> : isMultiYear ? (
         <div className="scope-stack">
           <div className="month-scope-bar" role="group" aria-label="Filter run by year">
             <button
@@ -1403,7 +1427,7 @@ function RunDetails({
               >
                 <span>{row.year}</span>
                 <span className={`mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
-                  {row.netCents >= 0 ? '+' : ''}{dollars(row.netCents)}
+                  {row.trades || row.covered ? `${row.netCents > 0 ? '+' : ''}${dollars(row.netCents)}` : '—'}
                 </span>
               </button>
             ))}
@@ -1428,7 +1452,7 @@ function RunDetails({
                 >
                   <span>{shortMonth(row.month).slice(0, 3)}</span>
                   <span className={`mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
-                    {row.netCents >= 0 ? '+' : ''}{dollars(row.netCents)}
+                    {row.trades || row.covered ? `${row.netCents > 0 ? '+' : ''}${dollars(row.netCents)}` : '—'}
                   </span>
                 </button>
               ))}
@@ -1458,69 +1482,37 @@ function RunDetails({
             >
               <span>{shortMonth(row.month)}</span>
               <span className={`mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
-                {row.netCents >= 0 ? '+' : ''}{dollars(row.netCents)}
+                {row.trades || row.covered ? `${row.netCents > 0 ? '+' : ''}${dollars(row.netCents)}` : '—'}
               </span>
             </button>
           ))}
         </div>
       )}
 
-      {run.pnlBasis === 'gross' && <p className="backtest-basis">Before fees and slippage</p>}
-      <dl className="backtest-metrics backtest-key-metrics">
-        <div>
-          <dt>{activeMonth ? `${shortMonth(activeMonth)} ${pnlLabel}` : activeYear ? `${activeYear} ${pnlLabel}` : pnlLabel}</dt>
-          <dd className={scopedStats.netPnlCents < 0 ? 'tone-red' : scopedStats.netPnlCents > 0 ? 'tone-green' : ''}>
-            {dollars(scopedStats.netPnlCents)}
-          </dd>
-          {returnPct !== null && (
-            <span className={`metric-sub mono ${returnPct > 0 ? 'tone-green' : returnPct < 0 ? 'tone-red' : ''}`}>
-              {returnPct >= 0 ? '+' : ''}{returnPct.toFixed(2)}% on ${(accountSizeUsd! / 1000).toFixed(accountSizeUsd! % 1000 === 0 ? 0 : 1)}k
-            </span>
-          )}
-        </div>
-        {endingBalanceUsd !== null && riskBudgetUsd !== null ? (
-          <div>
-            <dt>Ending balance</dt>
-            <dd className="mono">{formatUsd(endingBalanceUsd)}</dd>
-            <span className="metric-sub mono">
-              {riskPercent}% risk{minStopRisk !== null && maxStopRisk !== null
-                ? Math.abs(maxStopRisk - minStopRisk) < 0.005
-                  ? ` · ${formatUsd(minStopRisk)}/tr`
-                  : ` · ${formatUsd(minStopRisk)}–${formatUsd(maxStopRisk)}`
-                : ''}
-            </span>
-          </div>
-        ) : null}
-        <div>
-          <dt>Max drawdown</dt>
-          <dd>{dollars(scopedStats.maxDrawdownCents)}</dd>
-          {ddPct !== null && <span className="metric-sub mono">{ddPct.toFixed(2)}% of account</span>}
-        </div>
-        <div>
-          <dt>Win rate</dt>
-          <dd>{winRate}</dd>
-          {accountSizeUsd !== null && (
-            <span className="metric-sub mono">
-              {scopedStats.wins}W / {scopedStats.losses}L{scopedStats.sharpe !== null ? ` · Sharpe ${ratio(scopedStats.sharpe)}` : ''}
-            </span>
-          )}
-        </div>
-        {accountSizeUsd === null && <div><dt>Sharpe</dt><dd>{ratio(scopedStats.sharpe)}</dd></div>}
-      </dl>
+      </details>}
+      {reviewFallback && <ModalFrame title="AI review brief" subtitle="Automatic copy was unavailable. Select and copy this Markdown."
+        onClose={() => setReviewFallback('')}>
+        <label className="field">Review Markdown
+          <textarea data-initial-focus readOnly rows={16} value={reviewFallback} onFocus={(event) => event.currentTarget.select()} />
+        </label>
+      </ModalFrame>}
     </section>
 
-    <div className="filter-bar research-tabs" role="group" aria-label="Run view">
-      {tabs.map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key}
-        className={`filter-pill${tab === key ? ' filter-pill-active' : ''}`} onClick={() => setTab(key)}>{label}</button>)}
+    {!compareOpen && <div className="filter-bar research-tabs backtests-result-nav" role="group" aria-label="Run view">
+      {resultTabs.map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key}
+        className={`filter-pill${tab === key ? ' filter-pill-active' : ''}`} onClick={() => {
+          if (key === 'robustness' || key === 'simulation') focusYear(null)
+          setTab(key)
+        }}>{label}</button>)}
       {(activeMonth || activeYear) && (
-        <button type="button" className="mini-chip mini-chip-active" onClick={() => focusYear(null)}>
-          ← Back to full run ({isMultiYear ? `${yearlyRows.length} yrs` : `${monthlyRows.length} mo`})
-        </button>
+        <button type="button" className="mini-chip mini-chip-active" onClick={() => focusYear(null)}>Clear period</button>
       )}
-    </div>
+    </div>}
 
-    {tab === 'performance' && <>
-      <div className="chart-workbench">
+    {compareOpen ? comparison : <>
+    {tab === 'robustness' && <RunRobustness run={run} onTestLater={onTestLater} />}
+
+    <div className="performance-workbench" hidden={tab !== 'performance'}>
         <EquityChart
           trades={scopedTrades}
           startingBalanceUsd={accountSizeUsd}
@@ -1530,10 +1522,21 @@ function RunDetails({
             ? `${monthLabel(activeMonth)} · ${scopedTrades.length} closed trades · UTC`
             : activeYear
               ? `${activeYear} · ${scopedTrades.length} closed trades · UTC`
-              : `${periodSpan.label} · ${scopedTrades.length} closed trades · UTC`}
+              : `${runPeriod} · ${scopedTrades.length} closed trades · UTC`}
         />
-        <aside className="telemetry-rail" aria-label={activeCurveDay ? 'Selected day trades' : 'Trade statistics'}>
-          {activeCurveDay && curveDate ? (
+        <div className="performance-side">
+          <section className="panel backtests-advanced-metrics" aria-labelledby="advanced-metrics-title">
+            <h2 id="advanced-metrics-title">Advanced metrics</h2>
+            <dl className="backtests-stat-grid">
+              {statPairs.flat().map(([label, value, tone]) => (
+                <div key={label}>
+                  <dt>{label}</dt>
+                  <dd className={`mono ${tone ?? ''}`}>{value}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+          {activeCurveDay && curveDate &&
             <section className="day-inspector-card" aria-label={`Trades on ${curveDate}`}>
               <div className="day-inspector-head">
                 <div>
@@ -1563,9 +1566,9 @@ function RunDetails({
                   <button
                     type="button"
                     className="btn btn-ghost btn-xs"
-                    aria-label="Back to overall statistics"
+                    aria-label="Close selected day"
                     onClick={() => setCurveDate(null)}
-                  >Stats ×</button>
+                  >Close</button>
                 </div>
               </div>
 
@@ -1622,7 +1625,7 @@ function RunDetails({
                         className="btn btn-primary btn-xs day-trade-replay-btn"
                         onClick={() => openTradeReplayFromCurve(row.index)}
                       >
-                        Open candle replay →
+                        Open replay →
                       </button>
                     )}
                   </div>
@@ -1639,23 +1642,11 @@ function RunDetails({
                 </span>
               </div>
             </section>
-          ) : (
-            statPairs.map(([left, right], idx) => (
-              <div className="telemetry-tile" key={idx}>
-                <div>
-                  <span className="telemetry-label">{left[0]}</span>
-                  <span className={`telemetry-val mono ${left[2] ?? ''}`}>{left[1]}</span>
-                </div>
-                <div>
-                  <span className="telemetry-label">{right[0]}</span>
-                  <span className={`telemetry-val mono ${right[2] ?? ''}`}>{right[1]}</span>
-                </div>
-              </div>
-            ))
-          )}
-        </aside>
+          }
+        </div>
       </div>
 
+    {tab === 'performance' && <>
       {monthlyRows.length > 1 && (
         <section className="panel" aria-label={isMultiYear && !activeYear && breakdownMode === 'year' ? 'Yearly breakdown' : 'Monthly breakdown'}>
           <div className="panel-header">
@@ -1690,14 +1681,14 @@ function RunDetails({
                 <th scope="col" className="num">Trades</th>
                 <th scope="col" className="num">Win rate</th>
                 <th scope="col" className="num">Gross P&amp;L</th>
-                <th scope="col" className="num">Net P&amp;L</th>
+                <th scope="col" className="num">{pnlLabel}</th>
                 <th scope="col">Visual</th>
                 <th scope="col" className="num">Year DD</th>
                 <th scope="col">Coverage</th>
                 <th scope="col" className="right">Drill-down</th>
               </tr></thead>
               <tbody>{yearlyRows.map((row) => {
-                const barPct = Math.max(4, Math.round((Math.abs(row.netCents) / maxAbsYearNet) * 100))
+                const barPct = Math.max(1, Math.round((Math.abs(row.netCents) / maxAbsYearNet) * 100))
                 return (
                   <tr
                     key={row.year}
@@ -1710,18 +1701,18 @@ function RunDetails({
                     <td className="num mono">{row.trades ? `${(100 * row.wins / row.trades).toFixed(1)}%` : '—'}</td>
                     <td className="num mono">{row.hasGross ? dollars(row.grossCents) : '—'}</td>
                     <td className={`num mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
-                      <strong>{dollars(row.netCents)}</strong>
+                      <strong>{row.covered || row.trades ? dollars(row.netCents) : '—'}</strong>
                     </td>
                     <td className="month-bar-cell">
                       <div className="month-mini-bar">
                         <span
                           className={`month-mini-fill ${row.netCents >= 0 ? 'month-mini-pos' : 'month-mini-neg'}`}
-                          style={{ width: `${barPct}%` }}
+                          style={{ width: `${row.netCents ? barPct : 0}%` }}
                         />
                       </div>
                     </td>
-                    <td className="num mono">{dollars(row.maxDrawdownCents)}</td>
-                    <td className="panel-sub">{row.covered} covered{row.unavailable ? ` · ${row.unavailable} unav` : ''}</td>
+                    <td className="num mono">{row.covered || row.trades ? dollars(row.maxDrawdownCents) : '—'}</td>
+                    <td className="panel-sub">{coverageLabel(row.covered, row.unavailable)}</td>
                     <td className="right" onClick={(event) => event.stopPropagation()}>
                       <button type="button" className="btn btn-ghost btn-xs"
                         onClick={() => focusYear(row.year)}>
@@ -1743,7 +1734,7 @@ function RunDetails({
                   </td>
                   <td />
                   <td className="num mono"><strong>{dollars(summary.maxDrawdownCents)}</strong></td>
-                  <td>{metrics.coveredSessions} covered{metrics.unavailableSessions ? ` · ${metrics.unavailableSessions} unav` : ''}</td>
+                  <td>{coverageLabel(metrics.coveredSessions, metrics.unavailableSessions)}</td>
                   <td />
                 </tr>
               </tfoot>
@@ -1755,7 +1746,7 @@ function RunDetails({
               <th scope="col" className="num">Trades</th>
               <th scope="col" className="num">Win rate</th>
               <th scope="col" className="num">Gross P&amp;L</th>
-              <th scope="col" className="num">Net P&amp;L</th>
+              <th scope="col" className="num">{pnlLabel}</th>
               <th scope="col">Visual</th>
               <th scope="col" className="num">Month DD</th>
               <th scope="col">Coverage</th>
@@ -1763,34 +1754,35 @@ function RunDetails({
             </tr></thead>
             <tbody>{yearMonths.map((row) => {
               const isFocused = activeMonth === row.month
-              const barPct = Math.max(4, Math.round((Math.abs(row.netCents) / maxAbsMonthNet) * 100))
+              const barPct = Math.max(1, Math.round((Math.abs(row.netCents) / maxAbsMonthNet) * 100))
               return (
                 <tr
                   key={row.month}
                   className={`trade-row-clickable${isFocused ? ' trade-row-active' : ''}`}
                   onClick={() => focusMonth(isFocused ? null : row.month)}
                 >
-                  <td><strong>{monthLabel(row.month)}</strong></td>
+                  <td><button type="button" className="btn-link" aria-pressed={isFocused}
+                    onClick={(event) => { event.stopPropagation(); focusMonth(isFocused ? null : row.month) }}>{monthLabel(row.month)}</button></td>
                   <td className="num mono">{row.trades}</td>
                   <td className="num mono">{row.trades ? `${(100 * row.wins / row.trades).toFixed(1)}%` : '—'}</td>
                   <td className="num mono">{row.hasGross ? dollars(row.grossCents) : '—'}</td>
                   <td className={`num mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
-                    <strong>{dollars(row.netCents)}</strong>
+                    <strong>{row.covered || row.trades ? dollars(row.netCents) : '—'}</strong>
                   </td>
                   <td className="month-bar-cell">
                     <div className="month-mini-bar">
                       <span
                         className={`month-mini-fill ${row.netCents >= 0 ? 'month-mini-pos' : 'month-mini-neg'}`}
-                        style={{ width: `${barPct}%` }}
+                        style={{ width: `${row.netCents ? barPct : 0}%` }}
                       />
                     </div>
                   </td>
-                  <td className="num mono">{dollars(row.maxDrawdownCents)}</td>
-                  <td className="panel-sub">{row.covered} covered{row.unavailable ? ` · ${row.unavailable} unav` : ''}</td>
+                  <td className="num mono">{row.covered || row.trades ? dollars(row.maxDrawdownCents) : '—'}</td>
+                  <td className="panel-sub">{coverageLabel(row.covered, row.unavailable)}</td>
                   <td className="right" onClick={(event) => event.stopPropagation()}>
                     <button type="button" className="btn btn-ghost btn-xs"
-                      onClick={() => focusMonth(row.month, 'trades')}>
-                      Replay →
+                      disabled={!row.trades} onClick={() => focusMonth(row.month, 'trades')}>
+                      {replayOptions.length ? 'Open replay →' : 'Trades →'}
                     </button>
                   </td>
                 </tr>
@@ -1798,21 +1790,18 @@ function RunDetails({
             })}</tbody>
             <tfoot>
               <tr className="batch-total-row">
-                <td><strong>{activeYear ? `${activeYear} (${yearMonths.length} mo)` : `Full run (${monthlyRows.length} mo)`}</strong></td>
+                <td><strong>{activeMonth ? monthLabel(activeMonth) : activeYear ? `${activeYear} (${yearMonths.length} mo)` : `Full run (${monthlyRows.length} mo)`}</strong></td>
                 <td className="num mono"><strong>{scopedStats.tradeCount}</strong></td>
                 <td className="num mono"><strong>{winRate}</strong></td>
-                <td className="num mono"><strong>{!activeYear && !activeMonth && summary.grossPnlCents != null ? dollars(summary.grossPnlCents) : '—'}</strong></td>
+                <td className="num mono"><strong>{scopedTrades.length && scopedTrades.every(t => t.grossPnlCents != null)
+                  ? dollars(scopedTrades.reduce((sum, t) => sum + t.grossPnlCents!, 0)) : '—'}</strong></td>
                 <td className={`num mono ${scopedStats.netPnlCents > 0 ? 'tone-green' : scopedStats.netPnlCents < 0 ? 'tone-red' : ''}`}>
-                  <strong>{dollars(scopedStats.netPnlCents)}</strong>
+                  <strong>{hasObservations ? dollars(scopedStats.netPnlCents) : '—'}</strong>
                 </td>
                 <td />
-                <td className="num mono"><strong>{dollars(scopedStats.maxDrawdownCents)}</strong></td>
-                <td>{scopedStats.coveredSessions} covered{scopedStats.unavailableSessions ? ` · ${scopedStats.unavailableSessions} unav` : ''}</td>
-                <td className="right">
-                  {(activeMonth || activeYear) && (
-                    <button type="button" className="btn btn-ghost btn-xs" onClick={() => focusYear(null)}>All</button>
-                  )}
-                </td>
+                <td className="num mono"><strong>{hasObservations ? dollars(scopedStats.maxDrawdownCents) : '—'}</strong></td>
+                <td>{coverageLabel(scopedStats.coveredSessions, scopedStats.unavailableSessions)}</td>
+                <td />
               </tr>
             </tfoot>
           </table></div>
@@ -1826,9 +1815,21 @@ function RunDetails({
       </details>
     </>}
 
+    {tab === 'diagnostics' && <BacktestDiagnostics
+      key={activeMonth ?? activeYear ?? 'all'}
+      context={context}
+      contextError={contextError}
+      run={run}
+      trades={scopedTrades}
+      sessions={scopedSessions}
+      onInspectTrade={openTradeReplayFromCurve}
+      onMonth={(month) => focusMonth(month, 'diagnostics')}
+      onYear={(year) => focusYear(year, 'diagnostics')}
+    />}
+
     {tab === 'trades' && <>
       {trade && selectedReplay && <>
-        <div id="trade-replay-panel" className="chart-workbench" aria-label="Trade replay workbench">
+        <div id="trade-replay-panel" tabIndex={-1} className="chart-workbench" aria-label="Trade replay workbench">
           <section className="panel chart-stage-card">
             <div className="panel-header">
               <div>
@@ -1881,7 +1882,8 @@ function RunDetails({
             ) : (
               <div className="replay-loading-box mono" role="status">
                 {replayLoadError
-                  ? <span className="tone-red">{replayLoadError}</span>
+                  ? <span className="tone-red">{replayLoadError} <button type="button" className="btn-link"
+                      onClick={() => setReplayAttempt(value => value + 1)}>Retry replay</button></span>
                   : replayLoading
                     ? 'Loading candle replay…'
                     : 'Preparing candle replay…'}
@@ -1951,7 +1953,7 @@ function RunDetails({
             </div>
             <div className="telemetry-tile">
               <div>
-                <span className="telemetry-label">Net P&amp;L</span>
+                <span className="telemetry-label">{pnlLabel}</span>
                 <span className={`telemetry-val mono ${phase.exited ? (trade.netPnlCents > 0 ? 'tone-green' : trade.netPnlCents < 0 ? 'tone-red' : '') : 'muted'}`}>
                   {phase.exited ? dollars(trade.netPnlCents) : 'Pending'}
                 </span>
@@ -1993,15 +1995,30 @@ function RunDetails({
               </dd></div>}
               <div><dt>Gross P&amp;L</dt><dd className="mono">{trade.grossPnlCents !== null ? dollars(trade.grossPnlCents) : '—'}</dd></div>
               <div><dt>Costs deducted</dt><dd className="mono">{selectedCostCents !== null ? dollars(-selectedCostCents) : '—'}</dd></div>
+              {phase.exited && excursion && excursion.interior > 0 && <>
+                <div><dt>Best move while open (MFE)</dt><dd className="mono">{excursion.favorable.toFixed(2)} pt</dd></div>
+                <div><dt>Worst move while open (MAE)</dt><dd className="mono">{excursion.adverse.toFixed(2)} pt</dd></div>
+                <div><dt>Move given back by exit</dt><dd className="mono">{excursion.giveback.toFixed(2)} pt</dd></div>
+              </>}
             </dl>
+            {phase.exited && excursion && (excursion.interior > 0
+              ? <p className="panel-sub">Price moves use fills and complete candles between entry and exit. Extremes in the partial fill candles are excluded, so the measured moves can be smaller than the true moves.</p>
+              : <p className="panel-sub">This trade closed before a complete candle formed between the fills. The chart can’t reliably estimate its intratrade extremes.</p>)}
           </section>
           <section className="panel sequence-card">
             <h3><span className="seq-bullet seq-bullet-blue" /> Trigger sequence</h3>
             <ol className="sequence-steps">
-              {selectedReplay.signalTime != null && (
+              {selectedReplay.entryConfirmations?.map((event) => (
+                <li key={event.kind}>
+                  <span className="seq-tag seq-tag-signal">{event.kind}</span>
+                  <span className="mono">{nyClock.format(event.confirmedAt * 1000)} NY</span>
+                  <span>{event.kind === 'CISD' ? 'Closed through the opposing sequence open' : 'Closed beyond the far edge of the opposing gap'} at {event.level.toFixed(2)}</span>
+                </li>
+              ))}
+              {selectedReplay.signalTime != null && !selectedReplay.signalKind && (
                 <li>
                   <span className="seq-tag seq-tag-signal">SHIFT</span>
-                  <span className="mono">{nyClock.format(selectedReplay.signalTime * 1000)} NY</span>
+                  <span className="mono">{nyClock.format((selectedReplay.signalConfirmedAt ?? selectedReplay.signalTime + selectedReplay.barIntervalSeconds) * 1000)} NY</span>
                   <span>{selectedReplay.barIntervalSeconds}s candle closed past confirmed swing</span>
                 </li>
               )}
@@ -2191,7 +2208,9 @@ function RunDetails({
     </>}
 
     {tab === 'simulation' && <section className="panel">
-      <div className="panel-header"><h2>Monte Carlo</h2></div>
+      <div className="panel-header"><h2>Monte Carlo</h2>
+        <span className="panel-sub">Full run · {summary.tradeCount} trades · {run.sessions.length ? `${metrics.coveredSessions} covered sessions` : 'Coverage unknown'}</span>
+      </div>
       <p className="panel-sub">
         {method === 'trade-order-shuffle-v1'
           ? 'Reshuffle the same trades and compare drawdown. Ending P&L stays fixed.'
@@ -2218,18 +2237,20 @@ function RunDetails({
     </section>}
 
     {tab === 'settings' && (() => {
-      const p = strategy.parameters
-      const isOpeningStruct = typeof p.triggerSeconds === 'number' && typeof p.stopMode === 'string'
+      const p: Record<string, string | number | boolean | null | undefined> = { ...run.historical?.request.settings, ...strategy.parameters }
+      const isOpeningStruct = !!run.historical && typeof p.triggerSeconds === 'number' && typeof p.stopMode === 'string'
       const source = run.historical ?? run.legacyQqq
       const engineName = source
         ? ({ 'primus-python': 'Primus Python', lumibot: 'LumiBot', lean: 'LEAN' } as Record<string, string>)[source.request.engine] ?? source.request.engine
         : 'Imported'
       const archiveShort = run.dataset.includes(' · ') ? run.dataset.split(' · ').slice(-1)[0] : run.dataset
+      const referenceWindow = String(p.openingWindow ?? '09:30–09:40')
+      const referenceStart = referenceWindow.split('–')[0]
       const dirLabel = p.direction === 'long_only' ? 'Long fades only' : p.direction === 'short_only' ? 'Short fades only' : 'Both (Long & Short)'
       const stopLabel = p.stopMode === 'structure_swing'
         ? `Recent ${p.triggerSeconds}s structure swing`
         : p.stopMode === 'morning_extreme'
-          ? 'Morning extreme (09:30–signal)'
+          ? `Window extreme (${referenceStart}–signal)`
           : `${String(p.stopReference ?? '09:35')} minute candle`
       const minStopVal = typeof p.minStopPoints === 'number' ? p.minStopPoints : null
       const minStopSummary = minStopVal != null
@@ -2240,15 +2261,15 @@ function RunDetails({
       const targetLabel = p.targetMode === 'fixed_rr'
         ? `Fixed ${p.minRewardRisk}R multiple`
         : p.targetMode === 'or_midpoint'
-          ? `${p.targetRangePercent ?? 50}% of 10-min opening range`
+          ? `${p.targetRangePercent ?? 50}% of the reference range`
           : p.targetMode === 'opening_open'
-            ? '09:30 opening price'
+            ? `${referenceStart} opening price`
             : `Nearest ${p.triggerSeconds}s swing`
-      const trendVal = typeof p.maxMoveToRange === 'number' ? Math.round(p.maxMoveToRange * 1000) / 10 : null
-      const contractCode = typeof p.contract === 'string' ? p.contract : 'MNQ'
+      const moveLimit = typeof p.maxMoveToRange === 'number' ? Math.round(p.maxMoveToRange * 1000) / 10 : null
+      const contractCode = run.historical?.request.settings.contract ?? summary.executionInstrument ?? 'Unknown'
       const mult = typeof p.pointMultiplier === 'number' ? p.pointMultiplier : (contractCode === 'NQ' ? 20 : 2)
-      const feeUsdNum = typeof p.feeCentsPerContractPerSide === 'number' ? p.feeCentsPerContractPerSide / 100 : 0
-      const slipTicks = typeof p.slippageTicksPerSide === 'number' ? p.slippageTicksPerSide : 0
+      const fee = run.historical?.request.settings.feeCentsPerContractPerSide
+      const slipTicks = run.historical?.request.settings.slippageTicksPerSide
       const tradedCnt = scopedSessions.filter((s) => s.outcome === 'traded').length
       const skippedCnt = scopedSessions.filter((s) => s.outcome === 'skipped').length
       const unavailCnt = scopedSessions.filter((s) => s.outcome === 'unavailable').length
@@ -2271,11 +2292,11 @@ function RunDetails({
               <div className="rules-card">
                 <h3><span className="seq-bullet seq-bullet-lime" /> 1. Signal &amp; Entry</h3>
                 <dl className="rules-kv">
-                  <div><dt>Opening bias</dt><dd>Fade 09:30–09:40 NY move</dd></div>
-                  <div><dt>Trigger</dt><dd>{String(p.triggerSeconds)}s close past confirmed swing</dd></div>
+                  <div><dt>Reversal bias</dt><dd>Fade {referenceWindow} NY move</dd></div>
+                  <div><dt>Entry trigger</dt><dd>{String(p.triggerSeconds)}s · {formatEntryConfirmation(p.entryConfirmation)}</dd></div>
                   <div><dt>Entry window</dt><dd className="mono">{String(p.entryStart ?? '09:40')}–{String(p.entryEnd ?? '09:45')} NY · 1/day</dd></div>
                   <div><dt>Direction</dt><dd>{dirLabel}</dd></div>
-                  <div><dt>Trend-day filter</dt><dd>{trendVal != null ? `Skip if 10-min move > ${trendVal}% of range` : 'Off'}</dd></div>
+                  <div><dt>Move / range filter</dt><dd>{moveLimit != null ? `Skip if 10-min move > ${moveLimit}% of range` : 'Off'}</dd></div>
                 </dl>
               </div>
 
@@ -2300,7 +2321,7 @@ function RunDetails({
                       : `${String(p.contracts ?? 1)} fixed ${contractCode}`}
                   </dd></div>
                   <div><dt>Max contracts</dt><dd className="mono">{typeof p.maxContracts === 'number' ? `${p.maxContracts} ${contractCode}` : 'Off'}</dd></div>
-                  <div><dt>Fees &amp; slippage</dt><dd className="mono">${feeUsdNum.toFixed(2)}/side · {slipTicks}t slip/side</dd></div>
+                  <div><dt>Fees &amp; slippage</dt><dd className="mono">{fee != null ? dollars(fee) : '—'}/side · {slipTicks ?? '—'}t slip/side</dd></div>
                   <div><dt>Post-exit chart</dt><dd className="mono">+{String(p.postExitMinutes ?? 0)} min context</dd></div>
                 </dl>
               </div>
@@ -2311,10 +2332,10 @@ function RunDetails({
                   <div><dt>Engine</dt><dd>{engineName}</dd></div>
                   <div><dt>Archive</dt><dd className="mono rules-path" title={run.dataset}>{archiveShort}</dd></div>
                   <div><dt>Price data</dt><dd>{summary.dataInstrument ?? 'Unknown'}</dd></div>
-                  <div><dt>Execution sizing</dt><dd>{summary.executionInstrument ?? 'Unknown'}</dd></div>
+                  <div><dt>Sizing &amp; costs</dt><dd>{summary.executionInstrument ?? 'Unknown'}</dd></div>
                   <div><dt>Rollover</dt><dd>CME quarterly H/M/U/Z (outrights only)</dd></div>
-                  <div><dt>Lookahead checks</dt><dd className="mono tone-green">{typeof p.entryLookaheadChecks === 'number' ? `${p.entryLookaheadChecks.toLocaleString('en-US')} verified` : 'Verified'}</dd></div>
-                  <div><dt>Coverage</dt><dd className="mono">{scopedStats.coveredSessions} covered · {scopedStats.unavailableSessions} unav</dd></div>
+                  <div><dt>Lookahead checks</dt><dd className="mono tone-green">{typeof p.entryLookaheadChecks === 'number' ? `${p.entryLookaheadChecks.toLocaleString('en-US')} verified` : 'Unrecorded'}</dd></div>
+                  <div><dt>Coverage</dt><dd className="mono">{coverageLabel(scopedStats.coveredSessions, scopedStats.unavailableSessions)}</dd></div>
                 </dl>
               </div>
             </div>
@@ -2377,7 +2398,7 @@ function RunDetails({
                     {session.outcome}
                   </span>
                 </td>
-                <td className="num mono">{daily?.count ?? 0}</td>
+                <td className="num mono">{session.outcome === 'unavailable' ? '—' : daily?.count ?? 0}</td>
                 <td className={`num mono nowrap ${session.outcome !== 'unavailable' ? (cents > 0 ? 'tone-green' : cents < 0 ? 'tone-red' : '') : 'muted'}`}>
                   {session.outcome === 'unavailable' ? '—' : dollars(cents)}
                 </td>
@@ -2391,5 +2412,6 @@ function RunDetails({
         </section>}
       </>
     })()}
+    </>}
   </>
 }

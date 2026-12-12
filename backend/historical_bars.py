@@ -3,7 +3,7 @@ import stat
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 from zoneinfo import ZoneInfo
 
 from databento_dbn import DBNDecoder, OHLCVMsg
@@ -19,6 +19,7 @@ class Bar:
     high: int
     low: int
     close: int
+    volume: Optional[int] = None
 
 
 def epoch(day: date, minute: int) -> int:

@@ -9,3 +9,5 @@ data/*.db-*
 *.sqlite3
 
 data/lean-runtime
+data/macro/
+frontend/.env.local

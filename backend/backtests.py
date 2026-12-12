@@ -2,6 +2,7 @@ import csv
 import io
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from math import sqrt
@@ -43,10 +44,49 @@ ContractCode = Literal["MNQ", "NQ"]
 CONTRACT_MULTIPLIERS: dict[str, int] = {"MNQ": 2, "NQ": 20}
 StopMode = Literal["reference_candle", "morning_extreme", "structure_swing"]
 MinStopMode = Literal["skip", "widen"]
+PivotLevel = Literal["pivot", "priorHigh", "priorLow", "r1", "s1", "r2", "s2"]
 TargetMode = Literal["nearest_swing", "or_midpoint", "fixed_rr", "opening_open"]
 DirectionFilter = Literal["both", "long_only", "short_only"]
 TriggerInterval = Literal[5, 15, 30, 60]
 SizingMode = Literal["fixed_contracts", "risk_percent"]
+ConfirmationMode = Literal[
+    "mss_only", "cisd_only", "ifvg_only", "cisd", "ifvg", "either", "both", "cisd_ifvg_both", "cisd_ifvg_either",
+]
+ConfirmationKind = Literal["CISD", "IFVG"]
+NO_MSS_TRIGGERS: dict[ConfirmationMode, str] = {
+    "cisd_only": "CISD",
+    "ifvg_only": "IFVG",
+    "cisd_ifvg_both": "CISD + IFVG",
+    "cisd_ifvg_either": "CISD or IFVG",
+}
+CONFIRMATION_LABELS: dict[ConfirmationMode, str] = {
+    "mss_only": "MSS only",
+    "cisd_only": "CISD only",
+    "ifvg_only": "IFVG only",
+    "cisd": "MSS + CISD",
+    "ifvg": "MSS + IFVG",
+    "either": "MSS + either CISD or IFVG",
+    "both": "MSS + both CISD and IFVG",
+    "cisd_ifvg_both": "CISD + IFVG",
+    "cisd_ifvg_either": "CISD or IFVG",
+}
+
+
+@dataclass(frozen=True)
+class ReversalWindow:
+    strategy_id: str
+    name: str
+    start: str
+    bias_end: str
+    range_name: str
+
+    @property
+    def label(self) -> str:
+        return f"{self.start}–{self.bias_end}"
+
+
+OPENING_REVERSAL = ReversalWindow("nq-opening-structure-shift-v1", "Opening Reversal", "09:30", "09:40", "opening range")
+LATE_MORNING_REVERSAL = ReversalWindow("nq-1120-structure-shift-v1", "11:20 Reversal", "11:10", "11:20", "reference range")
 
 
 class OpeningSettings(BacktestModel):
@@ -55,6 +95,7 @@ class OpeningSettings(BacktestModel):
     entryStart: Clock = "09:40"
     entryEnd: Clock = "09:45"
     triggerSeconds: TriggerInterval = 5
+    entryConfirmation: ConfirmationMode = "mss_only"
     direction: DirectionFilter = "both"
     stopMode: StopMode = "morning_extreme"
     stopReference: Clock = "09:35"
@@ -78,6 +119,19 @@ class OpeningSettings(BacktestModel):
     contracts: int = Field(default=1, ge=1, le=1000)
     feeCentsPerContractPerSide: int = Field(default=62, ge=0, le=10_000)
     slippageTicksPerSide: int = Field(default=1, ge=0, le=40)
+    showSessionVwap: bool = False
+    vwapMaxDistancePoints: Optional[float] = Field(default=None, ge=0, le=10000)
+    showPriorPivots: bool = False
+    pivotLevel: PivotLevel = "pivot"
+    pivotMaxDistancePoints: Optional[float] = Field(default=None, ge=0, le=10000)
+
+    @property
+    def uses_vwap(self) -> bool:
+        return self.showSessionVwap or self.vwapMaxDistancePoints is not None
+
+    @property
+    def uses_pivots(self) -> bool:
+        return self.showPriorPivots or self.pivotMaxDistancePoints is not None
 
     @model_validator(mode="after")
     def valid_window(self) -> "OpeningSettings":
@@ -104,12 +158,42 @@ class HistoricalRunRequest(BacktestModel):
     months: list[Month] = Field(min_length=1, max_length=MAX_MONTHS)
     settings: OpeningSettings = Field(default_factory=OpeningSettings)
 
+    @property
+    def reversal_window(self) -> ReversalWindow:
+        return LATE_MORNING_REVERSAL if self.strategy == LATE_MORNING_REVERSAL.strategy_id else OPENING_REVERSAL
+
+    @model_validator(mode="after")
+    def validate_strategy_window(self) -> "HistoricalRunRequest":
+        window = self.reversal_window
+        if self.settings.entryStart < window.bias_end or self.settings.stopReference < window.start:
+            raise ValueError(f"Set entry at or after {window.bias_end} and the stop reference at or after {window.start} New York time.")
+        return self
+
     @field_validator("months")
     @classmethod
     def unique_months(cls, months: list[str]) -> list[str]:
         if len(months) != len(set(months)):
             raise ValueError("Select each month once.")
         return sorted(months)
+
+
+class HoldoutRequest(BacktestModel):
+    months: list[Month] = Field(min_length=1, max_length=MAX_MONTHS)
+
+    @field_validator("months")
+    @classmethod
+    def unique_months(cls, months: list[str]) -> list[str]:
+        return HistoricalRunRequest.unique_months(months)
+
+
+class HoldoutBaseline(BacktestModel):
+    runId: str
+    months: list[Month] = Field(min_length=1, max_length=MAX_MONTHS)
+    netPnlCents: int
+    tradeCount: int
+    maxDrawdownCents: int
+    coveredSessions: Optional[int]
+    unavailableSessions: Optional[int]
 
 
 class HistoricalRunSnapshot(BacktestModel):
@@ -119,6 +203,13 @@ class HistoricalRunSnapshot(BacktestModel):
     archiveSizeBytes: int
     archiveModifiedAt: str
     dataContract: Optional[ContractCode] = None
+    holdoutBaseline: Optional[HoldoutBaseline] = None
+
+    @model_validator(mode="after")
+    def validate_holdout_period(self) -> "HistoricalRunSnapshot":
+        if self.holdoutBaseline and min(self.request.months) <= max(self.holdoutBaseline.months):
+            raise ValueError("Test months must be later than every tuning month.")
+        return self
 
 
 class LegacyQqqRequest(BacktestModel):
@@ -187,11 +278,43 @@ class ReplayBar(BacktestModel):
         return self
 
 
-class TradeReplay(BacktestModel):
+class ReplayConfirmation(BacktestModel):
+    kind: ConfirmationKind
+    confirmedAt: int
+    level: float
+
+
+class ReplayVwapPoint(BacktestModel):
+    confirmedAt: int
+    value: float
+
+
+class ReplayPriorSession(BacktestModel):
+    date: str
+    closeTime: int
+    closePrice: float
+    levels: dict[PivotLevel, float]
+
+
+class ReplayIndicators(BacktestModel):
+    showVwap: bool = False
+    showPivots: bool = False
+    signalClose: float
+    vwapAtSignal: Optional[float] = None
+    vwapMaxDistancePoints: Optional[float] = None
+    pivotLevel: Optional[PivotLevel] = None
+    pivotMaxDistancePoints: Optional[float] = None
+    priorSession: Optional[ReplayPriorSession] = None
+    priorSessionIssue: Optional[str] = None
+    vwap: list[ReplayVwapPoint] = Field(default_factory=list, max_length=4681)
+
+
+class ReplayMetadata(BacktestModel):
     side: Literal["long", "short"]
     barIntervalSeconds: Literal[5, 15, 30, 60] = 60
     signalTime: Optional[int] = None
     signalConfirmedAt: Optional[int] = None
+    signalKind: Optional[Literal["CISD", "IFVG", "CISD + IFVG"]] = None
     modeledEntryAt: Optional[int] = None
     modeledExitAt: Optional[int] = None
     nativeEntryAt: Optional[float] = None
@@ -205,6 +328,11 @@ class TradeReplay(BacktestModel):
     exitKind: ExitKind
     shares: Optional[int] = Field(default=None, ge=1, le=10_000_000)
     pointMultiplier: Optional[int] = Field(default=None, ge=1, le=1000)
+    entryConfirmations: list[ReplayConfirmation] = Field(default_factory=list, max_length=2)
+    indicators: Optional[ReplayIndicators] = None
+
+
+class TradeReplay(ReplayMetadata):
     bars: list[ReplayBar] = Field(min_length=1, max_length=4681)
 
     @model_validator(mode="after")
@@ -216,6 +344,8 @@ class TradeReplay(BacktestModel):
             raise ValueError("The replay exit cannot precede entry.")
         if self.signalTime is not None and (self.signalTime not in times or self.signalTime >= self.entryTime):
             raise ValueError("The replay signal must identify a bar before entry.")
+        if any(event.confirmedAt > (self.signalConfirmedAt or self.entryTime) for event in self.entryConfirmations):
+            raise ValueError("Entry confirmations must be known by the signal close.")
         if self.targetPrice is not None:
             direction = 1 if self.side == "long" else -1
             if (self.targetPrice - self.entryPrice) * direction <= 0:
@@ -225,10 +355,17 @@ class TradeReplay(BacktestModel):
         return self
 
 
+class ReferenceContext(BacktestModel):
+    rangePoints: float = Field(ge=0)
+    netMovePoints: float
+    moveToRange: float = Field(ge=0, le=1)
+
+
 class BacktestSession(BacktestModel):
     date: str = Field(min_length=10, max_length=10)
     outcome: Literal["traded", "skipped", "unavailable"]
     reason: str = Field(min_length=1, max_length=500)
+    referenceContext: Optional[ReferenceContext] = None
 
 
 class ClosedTrade(BacktestModel):
@@ -332,6 +469,9 @@ def summarize_run_settings(
     trigger = parameters.get("triggerSeconds")
     if isinstance(trigger, int) and not isinstance(trigger, bool) and trigger != 5:
         parts.append(f"{trigger}s trigger")
+    confirmation = parameters.get("entryConfirmation")
+    if isinstance(confirmation, str) and confirmation != "mss_only" and confirmation in CONFIRMATION_LABELS:
+        parts.append(CONFIRMATION_LABELS[confirmation])
     direction = parameters.get("direction")
     if direction == "long_only":
         parts.append("Long only")
@@ -360,7 +500,8 @@ def summarize_run_settings(
     elif target_mode == "fixed_rr" and isinstance(min_rr, (int, float)) and not isinstance(min_rr, bool):
         parts.append(f"{min_rr:g}R target")
     elif target_mode == "opening_open":
-        parts.append("09:30 open target")
+        window = str(parameters.get("openingWindow", OPENING_REVERSAL.label))
+        parts.append(f"{window.split('–')[0]} open target")
     elif target_mode == "nearest_swing" or ("triggerSeconds" in parameters and target_mode is None):
         parts.append("Nearest swing")
     if target_mode != "fixed_rr" and isinstance(min_rr, (int, float)) and not isinstance(min_rr, bool) and min_rr > 0:
@@ -422,6 +563,7 @@ def summarize_run_settings(
 
 
 class HistoricalJob(BacktestModel):
+    phase: Literal["queued", "metadata", "archive", "sessions", "lean", "preview", "completed", "failed"] = "queued"
     id: str
     status: Literal["queued", "running", "completed", "failed"]
     message: str
@@ -564,7 +706,7 @@ def build_backtest_detail(
         saved=saved,
         **labels,
     )
-    detail = BacktestDetail(**run.model_dump(), summary=summary, metrics=metrics)
+    detail = BacktestDetail(**dict(run), summary=summary, metrics=metrics)
     return run, detail
 
 

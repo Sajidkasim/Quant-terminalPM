@@ -195,6 +195,10 @@ export type TargetMode = 'nearest_swing' | 'or_midpoint' | 'fixed_rr' | 'opening
 export type DirectionFilter = 'both' | 'long_only' | 'short_only'
 export type TriggerInterval = 5 | 15 | 30 | 60
 export type SizingMode = 'fixed_contracts' | 'risk_percent'
+export type ConfirmationMode =
+  | 'mss_only' | 'cisd_only' | 'ifvg_only' | 'cisd' | 'ifvg' | 'either' | 'both'
+  | 'cisd_ifvg_both' | 'cisd_ifvg_either'
+export type PivotLevel = 'pivot' | 'priorHigh' | 'priorLow' | 'r1' | 's1' | 'r2' | 's2'
 
 export type OpeningSettings = {
   contract: ContractCode
@@ -202,6 +206,7 @@ export type OpeningSettings = {
   entryStart: string
   entryEnd: string
   triggerSeconds: TriggerInterval
+  entryConfirmation?: ConfirmationMode
   direction: DirectionFilter
   stopMode: StopMode
   stopReference: string
@@ -225,6 +230,11 @@ export type OpeningSettings = {
   contracts: number
   feeCentsPerContractPerSide: number
   slippageTicksPerSide: number
+  showSessionVwap?: boolean
+  vwapMaxDistancePoints?: number | null
+  showPriorPivots?: boolean
+  pivotLevel?: PivotLevel
+  pivotMaxDistancePoints?: number | null
 }
 
 export type BacktestEngineId = 'primus-python' | 'lumibot' | 'lean'
@@ -235,6 +245,16 @@ export type HistoricalRunRequest = {
   datasetId: string
   months: string[]
   settings: OpeningSettings
+}
+
+export type HoldoutBaseline = {
+  runId: string
+  months: string[]
+  netPnlCents: number
+  tradeCount: number
+  maxDrawdownCents: number
+  coveredSessions: number | null
+  unavailableSessions: number | null
 }
 
 export type StrategyCatalogEntry = {
@@ -253,6 +273,8 @@ export type StrategyCatalogEntry = {
   targetModel: string
   runnerKind: 'opening_structure_shift' | 'none'
   defaultSettings: OpeningSettings | null
+  referenceStart?: string
+  referenceEnd?: string
 }
 
 export type BacktestOptions = {
@@ -264,6 +286,7 @@ export type BacktestOptions = {
 }
 
 export type HistoricalJob = {
+  phase?: 'queued' | 'metadata' | 'archive' | 'sessions' | 'lean' | 'preview' | 'completed' | 'failed'
   id: string
   status: 'queued' | 'running' | 'completed' | 'failed'
   message: string
@@ -313,6 +336,7 @@ export type TradeReplay = {
   barIntervalSeconds: TriggerInterval
   signalTime: number | null
   signalConfirmedAt?: number | null
+  signalKind?: 'CISD' | 'IFVG' | 'CISD + IFVG' | null
   modeledEntryAt?: number | null
   modeledExitAt?: number | null
   nativeEntryAt?: number | null
@@ -326,6 +350,19 @@ export type TradeReplay = {
   exitKind: 'timed' | 'stop' | 'gap_stop' | 'target' | 'breakeven'
   shares: number | null
   pointMultiplier?: number | null
+  entryConfirmations?: { kind: 'CISD' | 'IFVG'; confirmedAt: number; level: number }[]
+  indicators?: {
+    showVwap: boolean
+    showPivots: boolean
+    signalClose: number
+    vwapAtSignal: number | null
+    vwapMaxDistancePoints: number | null
+    pivotLevel: PivotLevel | null
+    pivotMaxDistancePoints: number | null
+    priorSession: { date: string; closeTime: number; closePrice: number; levels: Record<PivotLevel, number> } | null
+    priorSessionIssue: string | null
+    vwap: { confirmedAt: number; value: number }[]
+  } | null
   bars: ReplayBar[]
 }
 
@@ -361,9 +398,18 @@ export type SavedBacktest = Omit<BacktestImport, 'tradeCsv'> & {
   summary: BacktestSummary
   pnlBasis: 'gross' | 'net' | 'unknown'
   trades: ClosedTrade[]
-  sessions: { date: string; outcome: 'traded' | 'skipped' | 'unavailable'; reason: string }[]
+  sessions: { date: string; outcome: 'traded' | 'skipped' | 'unavailable'; reason: string; referenceContext?: ReferenceContext | null }[]
   metrics: BacktestMetrics
   simulation: SimulationResult | null
-  historical: { batchId: string; month: string; request: HistoricalRunRequest; archiveSizeBytes: number; archiveModifiedAt: string; dataContract: ContractCode | null } | null
+  historical: { batchId: string; month: string; request: HistoricalRunRequest; archiveSizeBytes: number; archiveModifiedAt: string; dataContract: ContractCode | null; holdoutBaseline?: HoldoutBaseline | null } | null
   legacyQqq: { batchId: string; month: string; request: Omit<HistoricalRunRequest, 'settings'> & { settings: Record<string, unknown> }; archiveSizeBytes: number; archiveModifiedAt: string } | null
+}
+
+export type ReferenceContext = { rangePoints: number; netMovePoints: number; moveToRange: number }
+
+export type DiagnosticContext = {
+  referenceWindow: string | null
+  references: (ReferenceContext & { date: string; source: 'session' | 'replay' })[]
+  rateStatus: 'ready' | 'missing' | 'invalid'
+  rates: { date: string; observationDate: string; availableFrom: string; percent: number }[]
 }

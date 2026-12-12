@@ -130,6 +130,7 @@ def run_lean(path: Path, request: HistoricalRunRequest, batch_id: str,
              on_status: Optional[Callable[[str], None]] = None) -> list[BacktestCreate]:
     runtime = runtime_path()
     settings = request.settings
+    window = request.reversal_window
     before = path.stat()
     header = archive_header(path)
     days = [day for month in request.months for day in scheduled_days(month)]
@@ -143,9 +144,9 @@ def run_lean(path: Path, request: HistoricalRunRequest, batch_id: str,
         csv_dir.mkdir()
         # The archive stays in its original location. Only the replay windows for planned trades are exported.
         progress(0, len(days))
-        for done, (day, bars, unavailable, contract_symbol) in enumerate(read_sessions(path, days, settings, header), 1):
+        for done, (day, bars, unavailable, contract_symbol, prior, prior_issue) in enumerate(read_sessions(path, days, settings, header, window=window), 1):
             plan = (BacktestSession(date=day.isoformat(), outcome="unavailable", reason=unavailable)
-                    if unavailable else plan_session(day, bars, settings, contract_symbol=contract_symbol))
+                    if unavailable else plan_session(day, bars, settings, contract_symbol=contract_symbol, prior=prior, prior_issue=prior_issue, window=window))
             if isinstance(plan, BacktestSession):
                 coverage[day] = plan
             else:

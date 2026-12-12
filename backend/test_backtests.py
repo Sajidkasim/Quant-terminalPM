@@ -13,6 +13,68 @@ from backend.nq_structure_shift import (
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_job_reports_phases_and_retains_progress_on_failure(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from backend.backtest_jobs import BacktestJobs, LocalArchive
+        from backend.db import DomainError
+
+        jobs = BacktestJobs()
+        job = jobs.enqueue()
+        self.assertEqual(job.phase, "queued")
+        with self.assertRaises(DomainError) as duplicate:
+            jobs.enqueue()
+        self.assertEqual(duplicate.exception.status_code, 409)
+
+        def fail_after_one(path, request, job_id, report):
+            self.assertEqual(jobs.get(job_id).phase, "metadata")
+            report(0, 3)
+            self.assertEqual(jobs.get(job_id).phase, "archive")
+            report(1, 3)
+            self.assertEqual(jobs.get(job_id).phase, "sessions")
+            raise ValueError("Missing session record")
+
+        with patch("backend.backtest_jobs.select_runner", return_value=fail_after_one):
+            request = HistoricalRunRequest(datasetId="a" * 64, months=["2026-01"])
+            jobs.execute(LocalArchive(Path("unused"), None), request, job.id)
+        result = jobs.get(job.id)
+        self.assertEqual((result.phase, result.status, result.message), ("failed", "failed", "Missing session record"))
+        self.assertEqual((result.sessionsRead, result.totalSessions), (1, 3))
+        self.assertFalse(jobs.list_drafts())
+
+    def test_replay_reference_excludes_later_candles_and_requires_every_minute(self):
+        from backend.backtest_diagnostics import replay_reference
+        from backend.backtests import ReplayBar, TradeReplay
+        from backend.historical_bars import epoch
+
+        day = date(2026, 1, 5)
+        start = epoch(day, 11 * 60 + 10)
+        end = start + 600
+        bars = [ReplayBar(time=start + offset, open=100, high=110, low=90, close=103)
+                for offset in range(0, 600, 60)]
+        replay = TradeReplay(side="long", entryTime=end, exitTime=end, entryPrice=102, stopPrice=95,
+                             exitPrice=102, exitKind="timed",
+                             bars=[*bars, ReplayBar(time=end, open=100, high=1000, low=10, close=150)])
+        context = replay_reference(replay, day.isoformat(), "11:10", "11:20")
+        self.assertIsNotNone(context)
+        self.assertEqual((context.rangePoints, context.netMovePoints, context.moveToRange), (20, 3, 0.15))
+        missing = replay.model_copy(update={"bars": replay.bars[1:]})
+        self.assertIsNone(replay_reference(missing, day.isoformat(), "11:10", "11:20"))
+
+    def test_rate_context_uses_only_prior_available_vintages(self):
+        from backend.macro_context import RateCache, RateVintage, match_rates
+
+        observed = date(2026, 1, 5)
+        cache = RateCache(through=date(2026, 2, 1), observations=[
+            RateVintage(observationDate=observed, availableFrom=date(2026, 1, 6),
+                        availableThrough=date(2026, 1, 7), percent=3.2),
+            RateVintage(observationDate=observed, availableFrom=date(2026, 1, 8),
+                        availableThrough=date(2026, 2, 1), percent=4.2),
+        ])
+        matches = match_rates(["2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-21"], cache)
+        self.assertEqual([(row.date, row.percent) for row in matches],
+                         [("2026-01-07", 3.2), ("2026-01-08", 3.2), ("2026-01-09", 4.2)])
+
     def test_drawdown_counts_initial_losses_and_recovers_at_new_peaks(self):
         self.assertEqual(max_drawdown([]), 0)
         self.assertEqual(max_drawdown([1, 2]), 0)
@@ -133,6 +195,325 @@ class StructureShiftTests(unittest.TestCase):
         self.assertEqual(reason, "")
         self.assertEqual(short, Entry(second=611, signal=605, price=89, reference=91, stop=101, target=85, side=-1))
 
+    def confirmation_fixture(self):
+        return {
+            590: Bar(115, 116, 112, 113),
+            595: Bar(113, 114, 108, 109),
+            600: Bar(109, 110, 105, 106),
+            605: Bar(106, 111, 106, 110),
+            610: Bar(110, 110, 106, 108),
+            615: Bar(108, 117, 108, 116),
+            621: Bar(116, 118, 114, 117),
+        }
+
+    def test_extra_entry_confirmations_gate_the_mss_close(self):
+        bars = self.confirmation_fixture()
+        settings = OpeningSettings(stopMode="reference_candle", targetMode="fixed_rr", minRewardRisk=2.0)
+        for mode, kinds in {
+            "mss_only": [], "cisd": ["CISD"], "ifvg": ["IFVG"],
+            "either": ["CISD", "IFVG"], "both": ["CISD", "IFVG"],
+        }.items():
+            with self.subTest(mode=mode):
+                entry, reason = find_entry(bars, aggregate(bars, 5), 1, 99,
+                                           settings.model_copy(update={"entryConfirmation": mode}))
+                self.assertEqual(reason, "")
+                self.assertEqual((entry.signal, entry.second), (615, 621))
+                self.assertEqual([event.kind for event in entry.confirmations], kinds)
+
+        both = settings.model_copy(update={"entryConfirmation": "both"})
+        # The MSS candle wicks through the far edge but closes exactly on it.
+        # Later inversion on the fill candle cannot qualify that MSS.
+        wick_only = {**bars, 615: Bar(108, 117, 108, 112)}
+        entry, reason = find_entry(wick_only, aggregate(wick_only, 5), 1, 99, both)
+        self.assertIsNone(entry)
+        self.assertIn("confirmation was missing", reason)
+        either = settings.model_copy(update={"entryConfirmation": "either"})
+        entry, _ = find_entry(wick_only, aggregate(wick_only, 5), 1, 99, either)
+        self.assertEqual([event.kind for event in entry.confirmations], ["CISD"])
+
+        from backend.execution_model import NQ_TICK_SCALE as tick
+
+        mirrored = {second: Bar((300 - bar.open) * tick, (300 - bar.low) * tick,
+                                (300 - bar.high) * tick, (300 - bar.close) * tick)
+                    for second, bar in bars.items()}
+        entry, reason = find_entry(mirrored, aggregate(mirrored, 5), -1, 201 * tick, both)
+        self.assertEqual(reason, "")
+        self.assertEqual([(event.kind, event.level // tick) for event in entry.confirmations], [("CISD", 190), ("IFVG", 188)])
+
+    def test_extra_confirmation_cannot_survive_a_close_back_through_its_level(self):
+        from backend.entry_confirmation import EntryConfirmations
+
+        tracker = EntryConfirmations(1)
+        bars = self.confirmation_fixture()
+        for time in range(590, 616, 5):
+            tracker.observe(time, bars[time], bars.get(time - 5), bars.get(time - 10))
+        self.assertEqual([event.kind for event in tracker.active(600)], ["CISD", "IFVG"])
+        self.assertEqual(tracker.active(620), ())
+        tracker.observe(620, Bar(116, 117, 111, 112), bars[615], bars[610])
+        self.assertEqual([event.kind for event in tracker.active(600)], ["CISD"])
+
+    def standalone_fixture(self):
+        # No local swing high forms before the breakout from the falling sequence.
+        return {
+            590: Bar(115, 116, 112, 113),
+            595: Bar(113, 114, 108, 109),
+            600: Bar(109, 110, 105, 106),
+            605: Bar(106, 116, 106, 116),
+            611: Bar(116, 118, 114, 117),
+        }
+
+    def test_standalone_triggers_enter_without_a_structure_shift(self):
+        bars = self.standalone_fixture()
+        settings = OpeningSettings(stopMode="reference_candle", targetMode="fixed_rr", minRewardRisk=2.0)
+        for mode, kind in (("mss_only", None), ("cisd", None), ("ifvg", None),
+                           ("cisd_only", "CISD"), ("ifvg_only", "IFVG")):
+            with self.subTest(mode=mode):
+                configured = settings.model_copy(update={"entryConfirmation": mode})
+                entry, _ = find_entry(bars, aggregate(bars, 5), 1, 99, configured)
+                if kind is None:
+                    self.assertIsNone(entry)
+                else:
+                    self.assertEqual((entry.signal, entry.second), (605, 611))
+                    self.assertEqual([event.kind for event in entry.confirmations], [kind])
+
+        ifvg_only = {**bars, 605: Bar(106, 116, 106, 113), 611: Bar(113, 114, 112, 113)}
+        entry, _ = find_entry(ifvg_only, aggregate(ifvg_only, 5), 1, 99,
+                              settings.model_copy(update={"entryConfirmation": "cisd_only"}))
+        self.assertIsNone(entry)
+        entry, _ = find_entry(ifvg_only, aggregate(ifvg_only, 5), 1, 99,
+                              settings.model_copy(update={"entryConfirmation": "ifvg_only"}))
+        self.assertEqual((entry.signal, entry.second), (605, 611))
+
+    def test_cisd_ifvg_match_rules_use_the_correct_entry_close_without_mss(self):
+        bars = {**self.standalone_fixture(), 605: Bar(106, 116, 106, 113),
+                610: Bar(113, 117, 113, 116), 616: Bar(116, 118, 114, 117)}
+        bars.pop(611)
+        settings = OpeningSettings(stopMode="reference_candle", targetMode="fixed_rr", minRewardRisk=2.0)
+        both = settings.model_copy(update={"entryConfirmation": "cisd_ifvg_both"})
+        entry, _ = find_entry(bars, aggregate(bars, 5), 1, 99, both)
+        self.assertEqual((entry.signal, entry.second), (610, 616))
+        self.assertEqual({(event.kind, event.candle) for event in entry.confirmations}, {("IFVG", 605), ("CISD", 610)})
+
+        either = settings.model_copy(update={"entryConfirmation": "cisd_ifvg_either"})
+        entry, _ = find_entry(bars, aggregate(bars, 5), 1, 99, either)
+        self.assertEqual((entry.signal, entry.second), (605, 610))
+        self.assertEqual([event.kind for event in entry.confirmations], ["IFVG"])
+
+        invalidated = {**bars, 610: Bar(113, 114, 111, 112), 615: Bar(112, 117, 112, 116),
+                       620: Bar(116, 118, 114, 117)}
+        entry, _ = find_entry(invalidated, aggregate(invalidated, 5), 1, 99, both)
+        self.assertIsNone(entry)
+
+    def test_triggers_without_mss_replay_in_both_strategy_windows(self):
+        from backend.backtests import LATE_MORNING_REVERSAL, OPENING_REVERSAL, TradeReplay
+        from backend.execution_model import NQ_TICK_SCALE as t
+        from backend.nq_1120_reversal import DEFAULT_1120_SETTINGS
+        from backend.nq_structure_shift import opening_offset
+
+        for window, preset in ((OPENING_REVERSAL, OpeningSettings()), (LATE_MORNING_REVERSAL, DEFAULT_1120_SETTINGS)):
+            for mode, kind in (("cisd_only", "CISD"), ("ifvg_only", "IFVG"),
+                               ("cisd_ifvg_both", "CISD + IFVG"), ("cisd_ifvg_either", "CISD + IFVG")):
+                with self.subTest(strategy=window.strategy_id, mode=mode):
+                    settings = OpeningSettings.model_validate(preset.model_dump() | {
+                        "entryConfirmation": mode, "stopMode": "reference_candle", "targetMode": "fixed_rr",
+                        "minRewardRisk": 2.0, "sizingMode": "fixed_contracts", "minStopPoints": None,
+                        "maxMoveToRange": None,
+                    })
+                    start = opening_offset(window.start)
+                    cutoff = opening_offset(settings.timedExit)
+                    bars = {minute: Bar(120*t, 120*t, 99*t, 105*t) for minute in range(start, cutoff + 1, 60)}
+                    bars.update({start + second: Bar(bar.open*t, bar.high*t, bar.low*t, bar.close*t)
+                                 for second, bar in self.standalone_fixture().items()})
+                    trade, session = evaluate(date(2026, 1, 5), bars, settings, window=window)
+                    self.assertEqual(session.outcome, "traded")
+                    replay = TradeReplay.model_validate_json(trade.replay.model_dump_json())
+                    self.assertEqual(replay.signalKind, kind)
+                    self.assertEqual([(event.kind, event.confirmedAt) for event in replay.entryConfirmations],
+                                     [(signal, replay.signalConfirmedAt) for signal in kind.split(" + ")])
+                    self.assertLess(replay.signalConfirmedAt, replay.modeledEntryAt)
+                    self.assertNotIn("confirmed swing", trade.reason)
+
+    def test_confluence_evidence_round_trips_for_both_strategies(self):
+        from backend.backtests import LATE_MORNING_REVERSAL, OPENING_REVERSAL, TradeReplay
+        from backend.execution_model import NQ_TICK_SCALE
+        from backend.nq_1120_reversal import DEFAULT_1120_SETTINGS
+        from backend.nq_structure_shift import opening_offset
+
+        t = NQ_TICK_SCALE
+        defaults = OpeningSettings()
+        for window, preset in ((OPENING_REVERSAL, defaults), (LATE_MORNING_REVERSAL, DEFAULT_1120_SETTINGS)):
+            with self.subTest(strategy=window.strategy_id):
+                settings = preset.model_copy(update={
+                    "entryConfirmation": "both", "stopMode": "reference_candle", "targetMode": "fixed_rr",
+                    "minRewardRisk": 2.0, "sizingMode": "fixed_contracts", "minStopPoints": None,
+                    "maxMoveToRange": None,
+                })
+                start = opening_offset(window.start)
+                cutoff = opening_offset(settings.timedExit)
+                bars = {minute: Bar(120*t, 120*t, 99*t, 105*t) for minute in range(start, cutoff + 1, 60)}
+                bars.update({start + second: Bar(bar.open*t, bar.high*t, bar.low*t, bar.close*t)
+                             for second, bar in self.confirmation_fixture().items()})
+                trade, session = evaluate(date(2026, 1, 5), bars, settings, window=window)
+                self.assertEqual(session.outcome, "traded")
+                replay = TradeReplay.model_validate_json(trade.replay.model_dump_json())
+                self.assertEqual([event.kind for event in replay.entryConfirmations], ["CISD", "IFVG"])
+                self.assertTrue(all(event.confirmedAt == replay.signalConfirmedAt for event in replay.entryConfirmations))
+                self.assertLess(replay.signalConfirmedAt, replay.modeledEntryAt)
+                # Historical payloads without the new field remain valid.
+                legacy = replay.model_dump(exclude={"entryConfirmations"})
+                self.assertEqual(TradeReplay.model_validate(legacy).entryConfirmations, [])
+
+    def test_indicator_filters_and_chart_flags_are_independent_in_both_windows(self):
+        from dataclasses import replace
+        from backend.backtests import LATE_MORNING_REVERSAL, OPENING_REVERSAL
+        from backend.historical_bars import PRICE_SCALE, epoch
+        from backend.market_indicators import prior_session
+        from backend.nq_1120_reversal import DEFAULT_1120_SETTINGS
+        from backend.nq_structure_shift import opening_offset
+
+        day = date(2026, 1, 5)
+        previous = date(2026, 1, 2)
+        t = PRICE_SCALE
+        prior = prior_session(previous, epoch(previous, 16 * 60), 140*t, 96*t, 112*t)
+        for window, defaults in ((OPENING_REVERSAL, OpeningSettings()), (LATE_MORNING_REVERSAL, DEFAULT_1120_SETTINGS)):
+            with self.subTest(strategy=window.strategy_id):
+                config = defaults.model_copy(update={
+                    "entryConfirmation": "ifvg_only", "stopMode": "reference_candle", "targetMode": "fixed_rr",
+                    "minRewardRisk": 2.0, "sizingMode": "fixed_contracts", "minStopPoints": None, "maxMoveToRange": None,
+                })
+                start = opening_offset(window.start)
+                cutoff = opening_offset(config.timedExit)
+                bars = {minute: Bar(120*t, 120*t, 99*t, 105*t, 3) for minute in range(0, cutoff + 1, 60)}
+                bars.update({start + offset: Bar(bar.open*t, bar.high*t, bar.low*t, bar.close*t, 2)
+                             for offset, bar in self.standalone_fixture().items()})
+                unfiltered, _ = evaluate(day, bars, config, window=window)
+                self.assertIsNone(unfiltered.replay.indicators)
+
+                overlay = config.model_copy(update={"showSessionVwap": True, "showPriorPivots": True})
+                shown, _ = evaluate(day, bars, overlay, prior=prior, window=window)
+                self.assertEqual(shown.model_dump(exclude={"replay": {"indicators"}}), unfiltered.model_dump(exclude={"replay": {"indicators"}}))
+                evidence = shown.replay.indicators
+                self.assertEqual(evidence.signalClose, 116.0)
+                self.assertEqual(evidence.priorSession.levels["pivot"], 116.0)
+                self.assertNotEqual(evidence.vwapAtSignal, evidence.signalClose)
+
+                passed = config.model_copy(update={"vwapMaxDistancePoints": 100.0, "pivotMaxDistancePoints": 0.0})
+                filtered, _ = evaluate(day, bars, passed, prior=prior, window=window)
+                self.assertEqual(filtered.netPnlCents, unfiltered.netPnlCents)
+                self.assertFalse(filtered.replay.indicators.showVwap)
+                self.assertFalse(filtered.replay.indicators.showPivots)
+                # A large volume print after the signal changes the chart path, never the signal evidence.
+                fill_offset = filtered.replay.modeledEntryAt - epoch(day, 9 * 60 + 30)
+                changed = {**bars, fill_offset: replace(bars[fill_offset], volume=10**9)}
+                shifted, _ = evaluate(day, changed, passed, prior=prior, window=window)
+                self.assertEqual(shifted.replay.indicators.vwapAtSignal, evidence.vwapAtSignal)
+                self.assertEqual(shifted.replay.modeledEntryAt, filtered.replay.modeledEntryAt)
+
+                for field, label in (("vwapMaxDistancePoints", "VWAP"), ("pivotMaxDistancePoints", "priorHigh")):
+                    rejected = config.model_copy(update={field: 0.0, "pivotLevel": "priorHigh"})
+                    trade, report = evaluate(day, bars, rejected, prior=prior, window=window)
+                    self.assertIsNone(trade)
+                    self.assertIn(label, report.reason)
+                    self.assertEqual(report.outcome, "skipped")
+                _, missing = evaluate(day, bars, passed, window=window, prior_issue="Previous regular session rolled.")
+                self.assertEqual((missing.outcome, missing.reason), ("unavailable", "Previous regular session rolled."))
+
+    def test_vwap_uses_hlc3_volume_and_stops_after_missing_history(self):
+        from backend.market_indicators import closed_vwap
+
+        first = {0: Bar(100, 110, 90, 106, 2), 1: Bar(108, 112, 104, 108, 1)}
+        self.assertEqual(closed_vwap(first, 5), {0: 104})
+        self.assertEqual(closed_vwap({**first, 120: Bar(150, 150, 150, 150, 10)}, 5), {0: 104})
+        self.assertEqual(closed_vwap({**first, 4: Bar(100, 100, 100, 100)}, 5), {})
+
+    def test_prior_regular_levels_use_early_close_and_same_contract(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from backend.historical_bars import PRICE_SCALE, epoch
+        from backend.nq_structure_shift import read_sessions
+
+        day = date(2026, 11, 30)
+        prior_day = date(2026, 11, 27)
+        open_at = epoch(prior_day, 9 * 60 + 30)
+        close_at = epoch(prior_day, 13 * 60)
+        def msg(timestamp, px):
+            return SimpleNamespace(ts_event=timestamp * PRICE_SCALE, instrument_id=1,
+                                   open=px, high=px, low=px, close=px, volume=7)
+        raw = [msg(second, 110 if second == close_at - 60 else 100) for second in range(open_at, close_at, 60)]
+        raw.extend([msg(close_at, 999), msg(epoch(day, 9 * 60 + 30), 105)])
+        header = SimpleNamespace(stype_in="parent", symbols=["NQ.FUT"])
+        settings = OpeningSettings(contract="NQ", showPriorPivots=True)
+
+        def read(records, today_id):
+            with patch("backend.nq_structure_shift.read_bars", side_effect=lambda _: (item for item in records)), \
+                    patch("backend.nq_structure_shift.resolve_contract_for_day",
+                          side_effect=lambda _, d, __: ("NQZ6", 1 if d == prior_day else today_id, "")):
+                return list(read_sessions(Path("fixture"), [day], settings, header))[0]
+
+        _, bars, _, _, prior, issue = read(raw, 1)
+        self.assertEqual(bars[0].volume, 7)
+        self.assertEqual((prior.day, prior.close_time, prior.close, issue), (prior_day, close_at, 110, ""))
+        self.assertEqual(prior.levels, {"priorHigh": 110, "priorLow": 100, "pivot": 107, "r1": 113, "s1": 103, "r2": 117, "s2": 97})
+        self.assertIn("rollover", read(raw, 2)[5])
+        self.assertIn("incomplete", read(raw[1:], 1)[5])
+        with self.assertRaisesRegex(ValueError, "Duplicate NQZ6"):
+            read([msg(open_at, 999), *raw], 1)
+        with self.assertRaisesRegex(ValueError, "Out-of-order NQZ6"):
+            read([raw[1], raw[0], *raw[2:]], 1)
+
+    def test_1120_reversal_shifts_entry_and_uses_only_its_reference_window(self):
+        from datetime import datetime
+        from backend.backtests import LATE_MORNING_REVERSAL
+        from backend.execution_model import NQ_TICK_SCALE
+        from backend.historical_bars import NY
+        from backend.nq_1120_reversal import DEFAULT_1120_SETTINGS
+        from backend.nq_structure_shift import opening_offset
+
+        day = date(2026, 1, 5)
+        tick = NQ_TICK_SCALE
+        morning = {minute: Bar(120 * tick, 120 * tick, 99 * tick, 105 * tick)
+                   for minute in range(0, CUTOFF + 1, 60)}
+        morning.update({second: Bar(b.open * tick, b.high * tick, b.low * tick, b.close * tick)
+                        for second, b in self.seconds.items()})
+        settings = OpeningSettings(stopMode="reference_candle", targetMode="nearest_swing",
+                                   minRewardRisk=0.0, timedExit="09:45", sizingMode="fixed_contracts")
+        original, original_session = evaluate(day, morning, settings)
+        self.assertEqual(original_session.outcome, "traded")
+        self.assertIsNotNone(original)
+
+        window = LATE_MORNING_REVERSAL
+        offset = opening_offset(window.start)
+        late_settings = DEFAULT_1120_SETTINGS.model_copy(update={
+            "stopMode": "reference_candle", "targetMode": "nearest_swing", "minStopPoints": None,
+            "maxMoveToRange": None, "timedExit": "11:25", "sizingMode": "fixed_contracts",
+        })
+        shifted = {second + offset: bar for second, bar in morning.items()}
+        shifted[0] = Bar(tick, 1000 * tick, tick, 1000 * tick)
+        late, session = evaluate(day, shifted, late_settings, window=window)
+        self.assertEqual(session.outcome, "traded")
+        self.assertIsNotNone(late)
+        self.assertEqual(late.netPnlCents, original.netPnlCents)
+        self.assertEqual(late.replay.modeledEntryAt, original.replay.modeledEntryAt + offset)
+        self.assertEqual(datetime.fromtimestamp(late.replay.modeledEntryAt, NY).strftime("%H:%M:%S"), "11:20:11")
+        self.assertEqual(late.replay.stopPrice, original.replay.stopPrice)
+        self.assertEqual(late.replay.targetPrice, original.replay.targetPrice)
+        self.assertEqual(session.referenceContext, original_session.referenceContext)
+
+        shifted.pop(offset)
+        _, missing = evaluate(day, shifted, late_settings, window=window)
+        self.assertEqual(missing.outcome, "unavailable")
+        self.assertIsNone(missing.referenceContext)
+
+    def test_1120_request_rejects_settings_from_the_opening_window(self):
+        from backend.backtests import LATE_MORNING_REVERSAL
+        from backend.nq_1120_reversal import DEFAULT_1120_SETTINGS
+
+        request = dict(datasetId="a" * 64, months=["2026-01"], strategy=LATE_MORNING_REVERSAL.strategy_id)
+        self.assertEqual(HistoricalRunRequest(**request, settings=DEFAULT_1120_SETTINGS).reversal_window, LATE_MORNING_REVERSAL)
+        with self.assertRaisesRegex(ValidationError, "at or after 11:20"):
+            HistoricalRunRequest(**request, settings=OpeningSettings())
+
     def test_wick_touch_and_unconfirmed_future_target_do_not_trigger_entry(self):
         legacy = OpeningSettings(stopMode="reference_candle", targetMode="nearest_swing", minRewardRisk=0.0)
         wick_only = {**self.seconds, 605: Bar(107, 112, 106, 109), 611: Bar(108, 111, 107, 108)}
@@ -160,8 +541,8 @@ class StructureShiftTests(unittest.TestCase):
         self.assertIsInstance(strategy.plan_session(day, seconds, settings), strategy.PlannedTrade)
         plan_entry = strategy.plan_entry
 
-        def future_veto(session, bars, minutes, config, contract_symbol="NQ"):
-            result = plan_entry(session, bars, minutes, config, contract_symbol=contract_symbol)
+        def future_veto(session, bars, minutes, config, **context):
+            result = plan_entry(session, bars, minutes, config, **context)
             if isinstance(result, strategy.PlannedTrade) and CUTOFF in bars:
                 return strategy.BacktestSession(date=session.isoformat(), outcome="skipped", reason="Future veto")
             return result
@@ -639,7 +1020,7 @@ class StructureShiftTests(unittest.TestCase):
                     patch("backend.lean_runner.runtime_path", return_value=runtime),
                     patch("backend.lean_runner.archive_header", return_value=MagicMock(stype_in="parent", symbols=["NQ.FUT"])),
                     patch("backend.lean_runner.scheduled_days", return_value=[day]),
-                    patch("backend.lean_runner.read_sessions", return_value=iter([(day, day_bars, "", "NQM2")])),
+                    patch("backend.lean_runner.read_sessions", return_value=iter([(day, day_bars, "", "NQM2", None, "")])),
                     patch("backend.lean_runner.launch", return_value=fills) as mock_launch,
                 ):
                     return run_lean(archive, req, "batch_1", lambda d, t: None, on_status=statuses.append), mock_launch
@@ -689,8 +1070,8 @@ class StructureShiftTests(unittest.TestCase):
             patch("backend.nq_structure_shift.archive_header", return_value=MagicMock(stype_in="parent", symbols=["NQ.FUT"])),
             patch("backend.nq_structure_shift.scheduled_days", side_effect=lambda m: [date(2022, 5, 2)] if m == "2022-05" else [date(2022, 6, 7)]),
             patch("backend.nq_structure_shift.read_sessions", return_value=iter([
-                (date(2022, 5, 2), seconds, "", "NQM2"),
-                (date(2022, 6, 7), seconds, "", "NQM2"),
+                (date(2022, 5, 2), seconds, "", "NQM2", None, ""),
+                (date(2022, 6, 7), seconds, "", "NQM2", None, ""),
             ])),
         ):
             unified = execute_months(
@@ -811,8 +1192,8 @@ class StructureShiftTests(unittest.TestCase):
                 patch("backend.lean_runner.archive_header", return_value=MagicMock(stype_in="parent", symbols=["NQ.FUT"])),
                 patch("backend.lean_runner.scheduled_days", side_effect=lambda m: [d1] if m == "2021-06" else [d2]),
                 patch("backend.lean_runner.read_sessions", return_value=iter([
-                    (d1, seconds, "", "NQM1"),
-                    (d2, seconds, "", "NQM2"),
+                    (d1, seconds, "", "NQM1", None, ""),
+                    (d2, seconds, "", "NQM2", None, ""),
                 ])),
                 patch("backend.lean_runner.launch", side_effect=fake_launch) as mock_launch,
             ):
@@ -862,7 +1243,11 @@ class StructureShiftTests(unittest.TestCase):
             store = DeskStore(db_path=Path(tmp) / "desk.db")
             from backend.nq_structure_shift import build_run
             payload = build_run(Path("nq.dbn.zst"), ["2022-06"], settings, [trade], [sess], None)
-            saved = store.save_backtest(payload)
+            from backend.backtests import ReplayIndicators, ReplayVwapPoint
+            indicators = ReplayIndicators(showVwap=True, signalClose=101, vwapAtSignal=100,
+                                          vwap=[ReplayVwapPoint(confirmedAt=trade.replay.entryTime, value=100)])
+            annotated = trade.model_copy(update={"replay": trade.replay.model_copy(update={"indicators": indicators})})
+            saved = store.save_backtest(payload.model_copy(update={"trades": [annotated]}))
 
             # Verify list_backtests works without reading run_json blobs and get_backtest round-trips
             listed = store.list_backtests()
@@ -874,12 +1259,18 @@ class StructureShiftTests(unittest.TestCase):
             self.assertEqual(light_body["trades"][0]["replay"]["bars"], [])
             self.assertEqual(light_body["trades"][0]["replay"]["side"], "long")
 
+            self.assertEqual(store.compact_backtest(saved.summary.id), light_body)
+            self.assertEqual(light_body["trades"][0]["replay"]["indicators"]["vwap"], [])
+            self.assertEqual(light_body["trades"][0]["replay"]["indicators"]["vwapAtSignal"], 100)
             full_replay = store.get_backtest_trade_replay(saved.summary.id, 0)
+            self.assertEqual(full_replay.indicators, indicators)
             self.assertEqual(len(full_replay.bars), len(trade.replay.bars))
-
             with self.assertRaises(DomainError) as ctx:
                 store.get_backtest_trade_replay(saved.summary.id, 99)
             self.assertEqual(ctx.exception.status_code, 404)
+            store.delete_backtest(saved.summary.id)
+            with self.assertRaises(DomainError):
+                store.get_backtest_trade_replay(saved.summary.id, 0)
 
     def test_session_block_bootstrap_splits_at_missing_month_calendar_gaps(self):
         from backend.backtests import BacktestCreate, BacktestSession, ClosedTrade, simulate_backtest

@@ -12,6 +12,7 @@ import type {
   BotCreatePayload,
   DataSourceCreatePayload,
   DeskState,
+  DiagnosticContext,
   StrategyCreatePayload,
 } from './types'
 
@@ -62,6 +63,20 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return (await response.json()) as T
+}
+
+// Candles are immutable for a given run and index. Reuse them across Compare
+// and Trades, retaining only a few recent selections in this browser tab.
+const recentCandles = new Map<string, TradeReplay>()
+async function readCandles(path: string, signal?: AbortSignal) {
+  const cached = recentCandles.get(path)
+  if (cached) return cached
+  const replay = await request<TradeReplay>(path, { signal })
+  if (!signal?.aborted) {
+    recentCandles.set(path, replay)
+    if (recentCandles.size > 8) recentCandles.delete(recentCandles.keys().next().value!)
+  }
+  return replay
 }
 
 export const api = {
@@ -134,8 +149,14 @@ export const api = {
   backtestOptions: (signal: AbortSignal) => request<BacktestOptions>('/api/backtests/options', { signal }),
   backtestBlueprint: (signal?: AbortSignal) =>
     request<{ path: string; markdown: string }>('/api/backtests/blueprint', { signal }),
+  backtestDiagnostics: (id: string, saved: boolean, signal: AbortSignal) =>
+    request<DiagnosticContext>(`/api/backtests/${saved ? '' : 'drafts/'}${encodeURIComponent(id)}/diagnostics`, { signal }),
   launchBacktest: (payload: HistoricalRunRequest) =>
     request<HistoricalJob>('/api/backtests/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+  launchHoldout: (tuningId: string, months: string[]) =>
+    request<HistoricalJob>(`/api/backtests/${encodeURIComponent(tuningId)}/holdout`, {
+      method: 'POST', body: JSON.stringify({ months }),
+    }),
   backtestJob: (id: string, signal: AbortSignal) =>
     request<HistoricalJob>(`/api/backtests/jobs/${encodeURIComponent(id)}`, { signal }),
   getBacktest: (id: string, signal?: AbortSignal, includeReplay = false) =>
@@ -144,20 +165,14 @@ export const api = {
       { signal },
     ),
   getBacktestTradeReplay: (id: string, tradeIndex: number, signal?: AbortSignal) =>
-    request<TradeReplay>(
-      `/api/backtests/${encodeURIComponent(id)}/trades/${tradeIndex}/replay`,
-      { signal },
-    ),
+    readCandles(`/api/backtests/${encodeURIComponent(id)}/trades/${tradeIndex}/replay`, signal),
   getBacktestDraft: (id: string, signal?: AbortSignal, includeReplay = false) =>
     request<SavedBacktest>(
       `/api/backtests/drafts/${encodeURIComponent(id)}?includeReplay=${includeReplay ? 'true' : 'false'}`,
       { signal },
     ),
   getBacktestDraftTradeReplay: (id: string, tradeIndex: number, signal?: AbortSignal) =>
-    request<TradeReplay>(
-      `/api/backtests/drafts/${encodeURIComponent(id)}/trades/${tradeIndex}/replay`,
-      { signal },
-    ),
+    readCandles(`/api/backtests/drafts/${encodeURIComponent(id)}/trades/${tradeIndex}/replay`, signal),
   saveBacktestDraft: (id: string, includeReplay = false) =>
     request<SavedBacktest>(
       `/api/backtests/drafts/${encodeURIComponent(id)}/save?includeReplay=${includeReplay ? 'true' : 'false'}`,

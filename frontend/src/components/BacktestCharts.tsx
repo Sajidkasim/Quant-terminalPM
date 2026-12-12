@@ -3,8 +3,8 @@ import {
   AreaSeries, BaselineSeries, CandlestickSeries, ColorType, LineSeries, LineStyle, LineType, createChart, createSeriesMarkers,
   type IChartApi, type IPriceLine, type ISeriesApi, type SeriesMarker, type Time, type UTCTimestamp,
 } from 'lightweight-charts'
-import { formatUsd } from '../format'
-import type { ClosedTrade, ReplayBar, TradeReplay } from '../types'
+import { PIVOT_LABELS, formatUsd } from '../format'
+import type { ClosedTrade, PivotLevel, ReplayBar, TradeReplay } from '../types'
 
 const SPEED_KEY = 'primus-replay-speed-ms'
 const MIN_MS = 100
@@ -156,13 +156,15 @@ export function EquityChart({
     const entries = Array.from(data.entries()).sort((a, b) => a[0] - b[0])
     const seriesData = entries.map(([time, value]) => ({ time: time as UTCTimestamp, value }))
     const times = entries.map(([time]) => time)
-    return { seriesData, pointByTime, lastTimeByDate, times }
+    const dateOptions = Array.from(lastTimeByDate.keys(), date => <option key={date}>{date}</option>)
+    return { seriesData, pointByTime, lastTimeByDate, times, dateOptions }
   }, [trades, activeView, hasBalance, startingBalanceUsd])
 
   useEffect(() => {
     if (!container.current || !model) return
     const { chart, dispose } = createDeskChart(container.current)
     chart.applyOptions({
+      timeScale: { lockVisibleTimeRangeOnResize: true },
       localization: {
         priceFormatter: (value: number) => formatUsd(value),
         timeFormatter: (value: Time) => typeof value === 'number' ? utcDate.format(value * 1000) : String(value),
@@ -179,7 +181,7 @@ export function EquityChart({
       priceLineVisible: false,
     })
     series.setData(model.seriesData)
-    markersRef.current = createSeriesMarkers(series, [])
+    markersRef.current = createSeriesMarkers(series, [], { autoScale: false })
     if (activeView === 'balance' && hasBalance) {
       series.createPriceLine({
         price: startingBalanceUsd,
@@ -260,31 +262,9 @@ export function EquityChart({
   }
 
   return (
-    <section className="panel chart-stage-card">
-      <div className="panel-header">
-        <div>
-          <h2>Performance curve</h2>
-          {hovered ? (
-            <p className="panel-sub mono equity-hover-readout">
-              <strong>{hovered.date}</strong>
-              {' · '}
-              <span className={hovered.dayPnlCents > 0 ? 'tone-green' : hovered.dayPnlCents < 0 ? 'tone-red' : ''}>
-                {hovered.dayPnlCents >= 0 ? '+' : ''}{formatUsd(hovered.dayPnlCents / 100)}
-              </span>
-              {` (${hovered.dayCount} ${hovered.dayCount === 1 ? 'trade' : 'trades'}) · `}
-              {activeView === 'balance' ? 'Bal ' : activeView === 'drawdown' ? 'DD ' : 'Net '}
-              {formatUsd(hovered.valueUsd)}
-              {onSelectDate ? ' · Click to inspect' : ''}
-            </p>
-          ) : (
-            <p className="panel-sub">
-              {subtitle ?? (hasBalance
-                ? `$${startingBalanceUsd.toLocaleString('en-US')} reference account · closed trades · UTC`
-                : 'Closed trades only · USD · dates in UTC')}
-              {onSelectDate ? ' · Click any day to inspect trade' : ''}
-            </p>
-          )}
-        </div>
+    <section className="panel chart-stage-card equity-stage">
+      <div className="panel-header equity-header">
+        <h2>Performance curve</h2>
         <div className="seg-control" role="group" aria-label="Curve view">
           {hasBalance && (
             <button type="button" className={`seg-btn${activeView === 'balance' ? ' seg-btn-active' : ''}`}
@@ -296,11 +276,34 @@ export function EquityChart({
             aria-pressed={activeView === 'drawdown'} onClick={() => setView('drawdown')}>Drawdown</button>
         </div>
       </div>
+      <p className="panel-sub equity-readout" aria-label="Curve readout">
+        {hovered ? <span className="mono equity-hover-readout">
+          <strong>{hovered.date}</strong>
+          {' · '}
+          <span className={hovered.dayPnlCents > 0 ? 'tone-green' : hovered.dayPnlCents < 0 ? 'tone-red' : ''}>
+            {hovered.dayPnlCents >= 0 ? '+' : ''}{formatUsd(hovered.dayPnlCents / 100)}
+          </span>
+          {` (${hovered.dayCount} ${hovered.dayCount === 1 ? 'trade' : 'trades'}) · `}
+          {activeView === 'balance' ? 'Bal ' : activeView === 'drawdown' ? 'DD ' : 'Net '}
+          {formatUsd(hovered.valueUsd)}
+        </span> : <>
+          {subtitle ?? 'Closed trades only · USD · dates in UTC'}
+          {onSelectDate ? ' · Click a day to inspect' : ''}
+        </>}
+      </p>
       <div className={`chart-canvas-frame${onSelectDate ? ' equity-interactive' : ''}`}>
         <div className="backtest-chart equity-canvas" ref={container} role="img"
           aria-label={activeView === 'balance' ? 'Account balance at each trade close' : activeView === 'equity' ? 'Cumulative profit and loss at each trade close' : 'Drawdown from prior peaks at each trade close'} />
       </div>
-      <ChartCredit />
+      <div className="curve-tools">
+        <ChartCredit />
+        {model && onSelectDate && <label>Inspect day
+          <select value={selectedDate ?? ''} onChange={(event) => onSelectDate(event.target.value || null)}>
+            <option value="">Select date</option>
+            {model.dateOptions}
+          </select>
+        </label>}
+      </div>
     </section>
   )
 }
@@ -311,6 +314,7 @@ type CandleChart = {
   riskZone: ISeriesApi<'Baseline', Time>
   series: ISeriesApi<'Candlestick', Time>
   connector: ISeriesApi<'Line', Time>
+  vwap: ISeriesApi<'Line', Time>
   markers: ReturnType<typeof createSeriesMarkers<Time>>
   stop?: IPriceLine
   target?: IPriceLine
@@ -344,6 +348,9 @@ export function TradeChart({
   const [zoomMode, setZoomMode] = useState<'aftermath' | 'trade' | 'session'>(isSubMinute ? 'aftermath' : 'session')
   const [stepMs, setStepMs] = useState<number>(loadSavedSpeed)
   const [hoveredBar, setHoveredBar] = useState<ReplayBar | null>(null)
+  const indicators = replay.indicators
+  const [showVwap, setShowVwap] = useState(indicators?.showVwap ?? false)
+  const [showPivots, setShowPivots] = useState(indicators?.showPivots ?? false)
 
   const bars = useMemo(
     () => (isSubMinute && timeframe === '1m' ? aggregateBars(replay.bars, 60) : replay.bars),
@@ -392,6 +399,14 @@ export function TradeChart({
   const showSeconds = isSubMinute && timeframe === 'base'
   const clock = showSeconds ? nyTimeWithSeconds : nyTime
   const exitLabel = exitLabels[replay.exitKind]
+  const vwapPoints = useMemo(() => {
+    const byCandle = new Map<number, number>()
+    for (const point of indicators?.vwap ?? []) {
+      const time = Math.floor((point.confirmedAt - 1) / bucketSeconds) * bucketSeconds
+      byCandle.set(time, point.value)
+    }
+    return [...byCandle].map(([time, value]) => ({ time: time as UTCTimestamp, value }))
+  }, [indicators, bucketSeconds])
 
   useEffect(() => {
     onPlaybackPhase?.({ entered, exited })
@@ -460,6 +475,9 @@ export function TradeChart({
       lastValueVisible: false,
       crosshairMarkerVisible: false,
     })
+    const vwap = chart.addSeries(LineSeries, {
+      color: '#a78bfa', lineWidth: 2, title: 'VWAP', priceLineVisible: false, lastValueVisible: false,
+    })
     chart.subscribeCrosshairMove((param) => {
       if (typeof param.time === 'number') {
         const found = barLookup.current.get(param.time)
@@ -468,9 +486,26 @@ export function TradeChart({
         setHoveredBar(null)
       }
     })
-    instance.current = { chart, rewardZone, riskZone, series, connector, markers: createSeriesMarkers(series) }
+    instance.current = { chart, rewardZone, riskZone, series, connector, vwap, markers: createSeriesMarkers(series) }
     return () => { instance.current = null; dispose() }
   }, [clock, showSeconds, isLong, replay.entryPrice])
+
+  useEffect(() => {
+    instance.current?.vwap.setData(showVwap ? vwapPoints.filter((point) => point.time <= timestamp) : [])
+  }, [clock, showSeconds, isLong, replay.entryPrice, showVwap, timestamp, vwapPoints])
+
+  useEffect(() => {
+    const ref = instance.current
+    if (!ref || !showPivots || !indicators?.priorSession) return
+    const levels = indicators.priorSession.levels
+    const lines = (Object.keys(PIVOT_LABELS) as PivotLevel[]).map((level) => ref.series.createPriceLine({
+      price: levels[level], title: level === 'pivot' ? 'P' : PIVOT_LABELS[level],
+      color: level === 'pivot' ? '#fbbf24' : '#94a3b8', lineStyle: LineStyle.Dotted, lineWidth: 1,
+    }))
+    return () => {
+      if (instance.current === ref) lines.forEach((line) => ref.series.removePriceLine(line))
+    }
+  }, [clock, showSeconds, isLong, replay.entryPrice, showPivots, indicators])
 
   useEffect(() => {
     const ref = instance.current
@@ -528,7 +563,7 @@ export function TradeChart({
     if (signalAligned != null && timestamp >= signalAligned && markerTimes.has(signalAligned)) {
       markers.push({
         time: signalAligned as UTCTimestamp, position: isLong ? 'aboveBar' : 'belowBar',
-        color: '#60a5fa', shape: 'square', size: 1, text: 'SHIFT',
+        color: '#60a5fa', shape: 'square', size: 1, text: replay.signalKind ?? 'SHIFT',
       })
     }
     if (entered && markerTimes.has(entryAligned)) {
@@ -602,7 +637,7 @@ export function TradeChart({
         })
       }
     }
-  }, [bars, safeCursor, timestamp, entered, exited, isLong, exitLabel, entryAligned, exitAligned, signalAligned, replay.entryPrice, replay.stopPrice, replay.targetPrice, replay.exitPrice, replay.exitKind, replay.shares, replay.pointMultiplier, netPnlCents])
+  }, [bars, safeCursor, timestamp, entered, exited, isLong, exitLabel, entryAligned, exitAligned, signalAligned, replay.signalKind, replay.entryPrice, replay.stopPrice, replay.targetPrice, replay.exitPrice, replay.exitKind, replay.shares, replay.pointMultiplier, netPnlCents])
 
   useEffect(() => {
     const ref = instance.current
@@ -749,6 +784,27 @@ export function TradeChart({
         </div>
       </div>
 
+      {indicators && <div className="replay-indicators">
+        <div className="row-actions" role="group" aria-label="Chart indicators">
+          <label><input type="checkbox" checked={showVwap && !!indicators.vwap.length} disabled={!indicators.vwap.length}
+            onChange={(event) => setShowVwap(event.target.checked)} /> Bar-based VWAP</label>
+          <label><input type="checkbox" checked={showPivots && !!indicators.priorSession} disabled={!indicators.priorSession}
+            onChange={(event) => setShowPivots(event.target.checked)} /> Prior-session levels</label>
+        </div>
+        {indicators.priorSession && showPivots && <p className="field-hint">
+          {indicators.priorSession.date} · 09:30–{nyTime.format(indicators.priorSession.closeTime * 1000)} NY · last print {price.format(indicators.priorSession.closePrice)}
+        </p>}
+        {indicators.priorSessionIssue && <p className="field-hint">{indicators.priorSessionIssue}</p>}
+        {timestamp + bucketSeconds >= (replay.signalConfirmedAt ?? replay.entryTime) && <p className="field-hint">
+          Signal close {price.format(indicators.signalClose)}
+          {indicators.vwapAtSignal !== null && <> · VWAP {price.format(indicators.vwapAtSignal)}
+            {indicators.vwapMaxDistancePoints !== null && <> ({Math.abs(indicators.signalClose - indicators.vwapAtSignal).toFixed(2)} pt from signal, limit {indicators.vwapMaxDistancePoints} pt)</>}</>}
+          {indicators.pivotLevel && indicators.priorSession && <> · {PIVOT_LABELS[indicators.pivotLevel]} {price.format(indicators.priorSession.levels[indicators.pivotLevel])}
+            {indicators.pivotMaxDistancePoints !== null && <> ({Math.abs(indicators.signalClose - indicators.priorSession.levels[indicators.pivotLevel]).toFixed(2)} pt from signal, limit {indicators.pivotMaxDistancePoints} pt)</>}</>}
+          {indicators.showVwap && indicators.vwapAtSignal === null && ' · VWAP unavailable at signal close'}
+        </p>}
+      </div>}
+
       <div className="chart-canvas-frame">
         <div className="backtest-chart trade-candles" ref={container} role="img"
           aria-label={`${showSeconds ? `${baseInterval}-second` : 'One-minute'} candles with trade levels and fills`} />
@@ -760,7 +816,7 @@ export function TradeChart({
             {hasPostExit && dotLeft(exitIdx) && (
               <span className="scrubber-aftermath" style={{ left: dotLeft(exitIdx)! }} />
             )}
-            {dotLeft(signalIdx) && <span className="scrubber-dot scrubber-dot-signal" style={{ left: dotLeft(signalIdx)! }} title="Structure shift" />}
+            {dotLeft(signalIdx) && <span className="scrubber-dot scrubber-dot-signal" style={{ left: dotLeft(signalIdx)! }} title={replay.signalKind ?? 'Structure shift'} />}
             {dotLeft(entryIdx) && <span className="scrubber-dot scrubber-dot-entry" style={{ left: dotLeft(entryIdx)! }} title="Entry" />}
             {dotLeft(exitIdx) && <span className="scrubber-dot scrubber-dot-exit" style={{ left: dotLeft(exitIdx)! }} title={exitLabel} />}
           </div>

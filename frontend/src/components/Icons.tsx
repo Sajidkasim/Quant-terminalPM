@@ -68,6 +68,13 @@ export function IconPlus({ size = 14, className }: IconProps) {
   )
 }
 
+export function IconSearch({ size = 15, className }: IconProps) {
+  return <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+    <circle cx="7" cy="7" r="4.25" stroke="currentColor" strokeWidth="1.4" />
+    <path d="m10 10 3.25 3.25" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+  </svg>
+}
+
 export function IconUnplug({ size = 14, className }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">

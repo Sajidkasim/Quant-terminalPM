@@ -1,0 +1,286 @@
+import type { ClosedTrade, OpeningSettings, SavedBacktest } from './types'
+
+const nyDay = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+})
+
+type SessionStatus = SavedBacktest['sessions'][number]['outcome'] | 'unrecorded'
+type IndexedTrade = { index: number; trade: ClosedTrade }
+type SessionSide = { status: SessionStatus; trades: IndexedTrade[]; pnlCents: number }
+export type SessionChange = {
+  date: string
+  baseline: SessionSide
+  selected: SessionSide
+  kind: 'coverage' | 'gained' | 'lost' | 'fills' | 'pnl'
+  change: string
+  deltaCents: number | null
+}
+
+function runSessions(run: SavedBacktest) {
+  const days = new Map<string, SessionSide>()
+  for (const session of run.sessions) {
+    days.set(session.date, { status: session.outcome, trades: [], pnlCents: 0 })
+  }
+  run.trades.forEach((trade, index) => {
+    const date = nyDay.format(new Date(trade.closedAt))
+    const day = days.get(date) ?? { status: 'traded', trades: [], pnlCents: 0 }
+    day.status = 'traded'
+    day.trades.push({ index, trade })
+    day.pnlCents += trade.netPnlCents
+    days.set(date, day)
+  })
+  return days
+}
+
+function entryKey({ trade }: IndexedTrade) {
+  const r = trade.replay
+  return [trade.symbol, r?.side, r?.shares, r?.pointMultiplier, r?.modeledEntryAt ?? r?.entryTime,
+    r?.entryPrice, r?.nativeEntryAt]
+}
+
+function exitKey({ trade }: IndexedTrade) {
+  const r = trade.replay
+  return [Date.parse(trade.closedAt), r?.modeledExitAt ?? r?.exitTime, r?.exitPrice, r?.exitKind, r?.nativeExitAt]
+}
+
+// Keep entry/exit pairs together while ignoring incidental ordering within a session.
+function fingerprint(day: SessionSide, key: (item: IndexedTrade) => unknown) {
+  return day.trades.map(item => JSON.stringify(key(item))).sort().join('\n')
+}
+const fillKey = (item: IndexedTrade) => [entryKey(item), exitKey(item)]
+const pnlKey = (item: IndexedTrade) => [fillKey(item), item.trade.netPnlCents]
+
+const unrecorded: SessionSide = { status: 'unrecorded', trades: [], pnlCents: 0 }
+export const isCovered = (status: SessionStatus) => status === 'traded' || status === 'skipped'
+
+export function compareSessions(baseline: SavedBacktest, selected: SavedBacktest) {
+  const before = runSessions(baseline)
+  const after = runSessions(selected)
+  const dates = [...new Set([...before.keys(), ...after.keys()])].sort()
+  const comparablePnl = baseline.pnlBasis === selected.pnlBasis && selected.pnlBasis !== 'unknown'
+  const rows: SessionChange[] = []
+  let sharedSessions = 0
+  let baselineOnly = 0
+  let selectedOnly = 0
+  let baselineSharedPnl = 0
+  let selectedSharedPnl = 0
+  let baselineOnlyPnl = 0
+  let selectedOnlyPnl = 0
+  for (const date of dates) {
+    const left = before.get(date) ?? unrecorded
+    const right = after.get(date) ?? unrecorded
+    const leftCovered = isCovered(left.status)
+    const rightCovered = isCovered(right.status)
+    if (leftCovered && rightCovered) {
+      sharedSessions++
+      baselineSharedPnl += left.pnlCents
+      selectedSharedPnl += right.pnlCents
+    } else if (leftCovered) {
+      baselineOnly++
+      baselineOnlyPnl += left.pnlCents
+    } else if (rightCovered) {
+      selectedOnly++
+      selectedOnlyPnl += right.pnlCents
+    }
+    const countChange = right.trades.length - left.trades.length
+    let kind: SessionChange['kind']
+    let change: string
+    if (!leftCovered || !rightCovered) {
+      kind = 'coverage'
+      change = !leftCovered && !rightCovered ? 'Neither covered' : 'Coverage differs'
+    } else if (countChange) {
+      kind = countChange > 0 ? 'gained' : 'lost'
+      change = `${countChange > 0 ? '+' : ''}${countChange} ${Math.abs(countChange) === 1 ? 'trade' : 'trades'}`
+    } else if (fingerprint(left, fillKey) !== fingerprint(right, fillKey)) {
+      kind = 'fills'
+      const entry = fingerprint(left, entryKey) !== fingerprint(right, entryKey)
+      const exit = fingerprint(left, exitKey) !== fingerprint(right, exitKey)
+      change = entry && exit ? 'Entry and exit changed' : entry ? 'Entry or size changed'
+        : exit ? 'Exit changed' : 'Fill pairing changed'
+    } else if (comparablePnl && fingerprint(left, pnlKey) !== fingerprint(right, pnlKey)) {
+      kind = 'pnl'
+      change = 'P&L changed'
+    } else continue
+    rows.push({ date, baseline: left, selected: right, kind, change,
+      deltaCents: kind !== 'coverage' && comparablePnl ? right.pnlCents - left.pnlCents : null })
+  }
+  const changed = rows.filter(row => row.kind !== 'coverage')
+  const coverage = rows.filter(row => row.kind === 'coverage')
+  const sharedDelta = comparablePnl && sharedSessions ? selectedSharedPnl - baselineSharedPnl : null
+  const outsideDelta = comparablePnl ? selectedOnlyPnl - baselineOnlyPnl : null
+  const fullDelta = comparablePnl && baseline.summary && selected.summary
+    ? selected.summary.netPnlCents - baseline.summary.netPnlCents : null
+  const changedSum = changed.reduce((sum, row) => sum + (row.deltaCents ?? 0), 0)
+  const reconciled = fullDelta === null ? null : changedSum === (sharedDelta ?? 0) && changedSum + (outsideDelta ?? 0) === fullDelta
+  return { rows, changed, coverage, sharedSessions, baselineOnly, selectedOnly, baselineSharedPnl, selectedSharedPnl,
+    baselineOnlyPnl, selectedOnlyPnl, comparablePnl, sharedDelta, outsideDelta, fullDelta, reconciled }
+}
+
+export function comparisonSummary(sessions: ReturnType<typeof compareSessions>) {
+  const { changed, sharedSessions, sharedDelta, outsideDelta, fullDelta, reconciled } = sessions
+  const count = (kind: SessionChange['kind']) => changed.filter(row => row.kind === kind).length
+  const lines = [
+    `${changed.length} changed sessions across ${sharedSessions} shared covered NY dates · ${count('gained')} gained trades · ${count('lost')} lost trades · ${count('fills')} changed fills or exits · ${count('pnl')} P&L only.`,
+    `${sessions.baselineOnly} baseline-only covered · ${sessions.selectedOnly} selected-only covered · ${sessions.coverage.length - sessions.baselineOnly - sessions.selectedOnly} neither covered.`,
+  ]
+  if (fullDelta !== null && outsideDelta !== null) {
+    lines.push(`Full-run P&L delta ${signedDollars(fullDelta)}. Shared-date delta ${sharedDelta === null ? 'unavailable' : signedDollars(sharedDelta)}. Outside shared coverage ${signedDollars(outsideDelta)}.`)
+    if (reconciled === false) lines.push('Warning: session contributions do not reconcile to the recorded totals.')
+  } else lines.push('Monetary differences unavailable because the P&L bases differ or are unknown.')
+  return lines
+}
+
+export function costStress(run: SavedBacktest) {
+  const settings = run.historical?.request.settings
+  if (!settings || run.pnlBasis !== 'net') return null
+  const multiplier = { MNQ: 2, NQ: 20 }[settings.contract]
+  const tickCents = multiplier * 25
+  const sideCostCents = settings.feeCentsPerContractPerSide + settings.slippageTicksPerSide * tickCents
+  let contracts = 0
+  let currentNetCents = 0
+  for (const trade of run.trades) {
+    const size = trade.replay?.shares
+    if (!size || !Number.isSafeInteger(size) || size < 1 || trade.replay?.pointMultiplier !== multiplier
+      || trade.grossPnlCents === null || trade.grossPnlCents - trade.netPnlCents !== 2 * sideCostCents * size) return null
+    contracts += size
+    currentNetCents += trade.netPnlCents
+  }
+  const extraTickCents = 2 * tickCents * contracts
+  return { contracts, currentNetCents, extraTickCents, tickCents, currentCostsCents: 2 * sideCostCents * contracts,
+    breakEvenTicks: extraTickCents && currentNetCents >= 0 ? currentNetCents / extraTickCents : null }
+}
+
+export function runSettings(run: SavedBacktest): Record<string, unknown> {
+  const source = run.historical ?? run.legacyQqq
+  return source ? { strategyVersion: run.strategy.version, engine: source.request.engine,
+    entryConfirmation: 'mss_only', ...(run.historical ? { showSessionVwap: false, vwapMaxDistancePoints: null,
+      showPriorPivots: false, pivotLevel: 'pivot', pivotMaxDistancePoints: null } : {}), ...source.request.settings }
+    : { strategyVersion: run.strategy.version, ...run.strategy.parameters }
+}
+
+export function changedSettings(before: Record<string, unknown>, after: Record<string, unknown>) {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((key) => key !== 'entryLookaheadChecks' && before[key] !== after[key])
+}
+
+const settingLabels: Record<string, string> = {
+  strategyVersion: 'Strategy version', allowProxy: 'Allow proxy prices', maxMoveToRange: 'Max move / range',
+  triggerSeconds: 'Trigger (seconds)', minRewardRisk: 'Minimum reward / risk', entryStart: 'Entry start (NY)',
+  entryEnd: 'Entry end (NY)', stopReference: 'Stop reference (NY)', timedExit: 'Time exit (NY)', engine: 'Engine', contract: 'Execution contract',
+  entryConfirmation: 'Entry confirmation', feeCentsPerContractPerSide: 'Fee (cents/contract/side)',
+  slippageTicksPerSide: 'Slippage (ticks/side)', showSessionVwap: 'Show VWAP on chart',
+  vwapMaxDistancePoints: 'VWAP distance filter (pts)', showPriorPivots: 'Show pivots on chart',
+  pivotLevel: 'Prior-session level', pivotMaxDistancePoints: 'Prior-session distance filter (pts)',
+}
+export const settingLabel = (key: string) => settingLabels[key] ?? key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, letter => letter.toUpperCase())
+
+const reviewSettings: readonly (keyof OpeningSettings)[] = [
+  'entryStart', 'entryEnd', 'triggerSeconds', 'entryConfirmation', 'direction', 'stopMode',
+  'stopReference', 'stopBufferTicks', 'targetMode', 'targetRangePercent', 'minRewardRisk',
+  'minStopPoints', 'minStopMode', 'maxStopPoints', 'maxStopRangeMultiple', 'minTargetPoints',
+  'maxMoveToRange', 'breakevenAtR', 'timedExit', 'showSessionVwap', 'vwapMaxDistancePoints',
+  'showPriorPivots', 'pivotLevel', 'pivotMaxDistancePoints', 'postExitMinutes',
+]
+const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
+const dollars = (cents: number) => money.format(cents / 100)
+const signedDollars = (cents: number) => `${cents > 0 ? '+' : ''}${dollars(cents)}`
+const recorded = (value: unknown) => value === undefined ? 'Unknown' : value === null ? 'Off' : String(value)
+const recordedUsd = (value: unknown) => typeof value === 'number' ? money.format(value) : recorded(value)
+const legacyValues = new Set(['both', 'long_only', 'short_only', 'reference_candle', 'morning_extreme',
+  'structure_swing', 'nearest_swing', 'or_midpoint', 'fixed_rr', 'opening_open', 'risk_percent', 'fixed_shares'])
+
+function legacyReviewSettings(values: Record<string, unknown>): Record<string, number | string | null | undefined> {
+  const keys = ['entryStart', 'entryEnd', 'triggerSeconds', 'direction', 'stopMode', 'stopReference', 'stopBufferCents',
+    'targetMode', 'targetRangePercent', 'minRewardRisk', 'minTargetCents', 'maxStopCents', 'maxStopRangeMultiple',
+    'maxMoveToRange', 'breakevenAtR', 'timedExit', 'postExitMinutes', 'sizingMode', 'accountSizeUsd', 'riskPercent',
+    'shares', 'buyingPowerUsd', 'feeCentsPerOrder', 'slippageCentsPerSharePerSide']
+  return Object.fromEntries(keys.map((key) => {
+    const value = values[key]
+    const safe = value === null || typeof value === 'number' || typeof value === 'string' &&
+      (legacyValues.has(value) || /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value))
+    return [key, safe ? value : undefined]
+  }))
+}
+
+// Imported names, notes, paths and arbitrary parameters are intentionally excluded.
+function reviewRun(run: SavedBacktest, heading: string): string[] {
+  const { summary, historical, legacyQqq, metrics } = run
+  const snapshot = historical ?? legacyQqq
+  const code = (value: unknown) => ['NQ', 'MNQ', 'QQQ'].find((symbol) => symbol === value) ?? 'Unknown'
+  const price = code(summary.dataInstrument)
+  const sizing = code(summary.executionInstrument)
+  const instrumentMode = [price, sizing].includes('Unknown') ? 'proxy status unknown' : price === sizing ? 'native' : 'proxy'
+  const basis = run.pnlBasis === 'unknown' ? 'P&L (cost basis unknown)' : `${run.pnlBasis === 'net' ? 'Net' : 'Gross'} P&L`
+  const settings = historical?.request.settings
+  const version = ['nq-opening-structure-shift-v1', 'nq-1120-structure-shift-v1', 'qqq-opening-structure-shift-v1']
+    .find((value) => value === snapshot?.request.strategy) ?? 'Unknown'
+  const notes = [
+    `## ${heading}`,
+    `- Strategy version ${version} · engine ${snapshot?.request.engine ?? 'unknown'}.`,
+    `- ${summary.periodStart} to ${summary.periodEnd} · ${price} prices / ${sizing} sizing (${instrumentMode}).`,
+    `- Selected months ${snapshot?.request.months.join(', ') ?? 'unknown'}.`,
+    `- Coverage ${run.sessions.length ? `${metrics.coveredSessions} covered, ${metrics.skippedSessions} skipped, ${metrics.unavailableSessions} unavailable` : 'unknown (no session log)'}.`,
+    `- ${summary.tradeCount} trades · win rate ${summary.tradeCount && summary.wins != null ? `${(100 * summary.wins / summary.tradeCount).toFixed(1)}%` : 'unavailable'} · ${basis} ${dollars(summary.netPnlCents)} · max drawdown ${dollars(summary.maxDrawdownCents)}.`,
+  ]
+  if (settings) {
+    notes.push(`- Risk sizing ${settings.sizingMode === 'risk_percent' ? `${settings.riskPercent}% of ${money.format(settings.accountSizeUsd)}` : `${settings.contracts} fixed contracts`} · max contracts ${recorded(settings.maxContracts)}.`)
+    notes.push(`- Fee ${dollars(settings.feeCentsPerContractPerSide)} and slippage ${settings.slippageTicksPerSide} ticks per contract per side.`)
+    const values = runSettings(run)
+    notes.push(`- Settings (times NY) ${reviewSettings.map((key) => `${key}=${recorded(values[key])}`).join(', ')}.`)
+  } else if (legacyQqq) {
+    const { sizingMode, accountSizeUsd, riskPercent, shares, buyingPowerUsd, feeCentsPerOrder,
+      slippageCentsPerSharePerSide, ...rules } = legacyReviewSettings(legacyQqq.request.settings)
+    const sizing = sizingMode === 'risk_percent' ? `${recorded(riskPercent)}% of ${recordedUsd(accountSizeUsd)}`
+      : sizingMode === 'fixed_shares' ? `${recorded(shares)} fixed shares` : 'Unknown'
+    notes.push(`- Risk sizing ${sizing} · buying power ${recordedUsd(buyingPowerUsd)}.`)
+    notes.push(`- Fee (cents/order) ${recorded(feeCentsPerOrder)} · slippage (cents/share/side) ${recorded(slippageCentsPerSharePerSide)}.`)
+    notes.push(`- Settings (times NY) ${Object.entries(rules).map(([key, value]) => `${key}=${recorded(value)}`).join(', ')}.`)
+  } else {
+    notes.push('- Structured strategy settings, costs and risk sizing unavailable in this brief.')
+  }
+  const stress = costStress(run)
+  if (stress) {
+    notes.push(`- Slippage stress (fixed fills and sizes) +1 tick/side ${dollars(stress.currentNetCents - stress.extraTickCents)}, +2 ticks/side ${dollars(stress.currentNetCents - 2 * stress.extraTickCents)}. Break-even extra ticks/side ${stress.breakEvenTicks?.toFixed(3) ?? 'not applicable'}.`)
+  } else notes.push('- Slippage stress unavailable.')
+  return notes
+}
+
+export function buildAiReview(run: SavedBacktest, baseline?: SavedBacktest): string {
+  const lines = ['# Primus backtest review', '', ...reviewRun(run, 'Selected run')]
+  if (baseline) {
+    lines.push('', ...reviewRun(baseline, 'Saved baseline'), '', '## Selected minus baseline')
+    if (baseline.historical && run.historical) {
+      const first = baseline.historical
+      const second = run.historical
+      if (first.request.strategy !== second.request.strategy) lines.push('- Strategy versions differ. See the recorded versions above.')
+      if (first.request.datasetId !== second.request.datasetId || first.archiveSizeBytes !== second.archiveSizeBytes ||
+          first.archiveModifiedAt !== second.archiveModifiedAt) lines.push('- Archive versions differ.')
+      const before = runSettings(baseline)
+      const after = runSettings(run)
+      const keys = changedSettings(before, after).filter((key) => reviewSettings.includes(key as keyof OpeningSettings) ||
+        ['contract', 'allowProxy', 'engine', 'sizingMode', 'riskPercent', 'accountSizeUsd', 'contracts', 'maxContracts',
+          'feeCentsPerContractPerSide', 'slippageTicksPerSide'].includes(key))
+      for (const key of keys) lines.push(`- ${settingLabel(key)} · ${recorded(before[key])} → ${recorded(after[key])}.`)
+    }
+    const sessions = compareSessions(baseline, run)
+    const completeCoverage = baseline.sessions.length > 0 && run.sessions.length > 0
+    if (completeCoverage) {
+      for (const line of comparisonSummary(sessions)) lines.push(`- ${line}`)
+    } else {
+      lines.push('- Coverage differences are incomplete. At least one run has no session log.')
+      if (sessions.fullDelta !== null) lines.push(`- Full-run P&L delta ${signedDollars(sessions.fullDelta)}.`)
+    }
+    if (sessions.comparablePnl) {
+      for (const [title, rows] of [['Changed shared dates', sessions.changed], ['Outside shared coverage', sessions.coverage]] as const) {
+        const largest = rows.map(row => ({ ...row, contribution: row.selected.pnlCents - row.baseline.pnlCents }))
+          .filter(row => row.kind !== 'coverage' || row.contribution !== 0)
+          .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution)).slice(0, 6)
+        if (largest.length) lines.push(`### ${completeCoverage ? title : 'Recorded dates'} · largest contributions`)
+        for (const row of largest) lines.push(`- ${row.date} NY · ${row.change} · ${signedDollars(row.contribution)}${row.kind === 'coverage' ? ` (${row.baseline.status} → ${row.selected.status})` : ''}.`)
+      }
+    }
+  }
+  lines.push('', '## Review requested',
+    'Give three evidence-backed findings, one weakness to investigate, and one next test that changes a single variable. Separate measured results from hypotheses. Use the supplied evidence, identify missing data, and say which run or session supports each finding.')
+  return lines.join('\n')
+}

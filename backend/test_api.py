@@ -277,6 +277,65 @@ class FastApiRouteTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_holdout_freezes_saved_settings_validates_months_and_persists_both_periods(self):
+        from unittest.mock import patch
+        from backend.backtest_jobs import BacktestJobs, DatasetOption, LocalArchive, MonthCoverage
+        from backend.backtests import BacktestSession, HistoricalRunRequest, HistoricalRunSnapshot, OpeningSettings
+        from backend.nq_structure_shift import build_run
+
+        settings = OpeningSettings(contract="MNQ", allowProxy=True, entryConfirmation="ifvg_only",
+                                   timedExit="09:50", riskPercent=1.5, feeCentsPerContractPerSide=77)
+        tuning = HistoricalRunRequest(datasetId="a" * 64, months=["2026-01", "2026-03"], settings=settings)
+        path = Path(self.tmp.name) / "local.dbn.zst"
+        snapshot = HistoricalRunSnapshot(batchId="tune", month=tuning.months[0], request=tuning,
+                                         archiveSizeBytes=10, archiveModifiedAt="123", dataContract="NQ")
+        old_session = BacktestSession(date="2026-01-05", outcome="skipped", reason="No setup.")
+        saved = app.state.store.save_backtest(build_run(path, tuning.months, settings, [], [old_session], snapshot))
+        endpoint = f"/api/backtests/{saved.summary.id}/holdout"
+        archive = LocalArchive(path, DatasetOption(id=tuning.datasetId, label=path.name, dataContracts=["NQ"],
+                               archiveSizeBytes=10, archiveModifiedAt="123",
+                               months=[MonthCoverage(month="2026-04", coverage="in-range")]))
+
+        def runner(data_path, request, job_id, progress):
+            self.assertEqual(data_path, path)
+            self.assertEqual(request, tuning.model_copy(update={"months": ["2026-04"]}))
+            run_snapshot = snapshot.model_copy(update={"batchId": job_id, "month": "2026-04", "request": request})
+            test_session = BacktestSession(date="2026-04-01", outcome="skipped", reason="No setup.")
+            return [build_run(path, request.months, request.settings, [], [test_session], run_snapshot)]
+
+        with patch("backend.main.BACKTEST_JOBS", BacktestJobs()), \
+                patch("backend.main.select_runner", return_value=runner), \
+                patch("backend.backtest_jobs.select_runner", return_value=runner), \
+                patch("backend.main.pick_archive", return_value=archive) as pick:
+            for month in ("2026-02", "2026-03"):
+                status, result = asyncio.run(call_asgi("POST", endpoint, {"months": [month]}))
+                self.assertEqual((status, result["code"]), (422, "invalid_holdout_period"))
+            status, _ = asyncio.run(call_asgi("POST", endpoint, {"months": ["2026-04", "2026-04"]}))
+            self.assertEqual(status, 422)
+            pick.assert_not_called()
+
+            pick.return_value = LocalArchive(path, archive.option.model_copy(update={"archiveModifiedAt": "456"}))
+            status, result = asyncio.run(call_asgi("POST", endpoint, {"months": ["2026-04"]}))
+            self.assertEqual((status, result["code"]), (409, "tuning_archive_changed"))
+            pick.return_value = archive
+            status, queued = asyncio.run(call_asgi("POST", endpoint, {"months": ["2026-04"]}))
+            self.assertEqual(status, 202, queued)
+            self.assertEqual(queued["phase"], "queued")
+            status, completed = asyncio.run(call_asgi("GET", f"/api/backtests/jobs/{queued['id']}"))
+            self.assertEqual((status, completed["status"]), (200, "completed"), completed)
+            self.assertEqual(completed["phase"], "completed")
+            draft = completed["results"][0]["id"]
+            status, result = asyncio.run(call_asgi("POST", f"/api/backtests/drafts/{draft}/save"))
+            self.assertEqual(status, 201, result)
+
+        restarted_store = DeskStore(db_path=self.db_path)
+        persisted = restarted_store.get_backtest(result["summary"]["id"])
+        self.assertEqual(persisted.historical.request.settings, tuning.settings)
+        self.assertEqual(persisted.historical.request.months, ["2026-04"])
+        self.assertEqual(persisted.historical.holdoutBaseline.runId, saved.summary.id)
+        self.assertEqual(persisted.historical.holdoutBaseline.months, ["2026-01", "2026-03"])
+        self.assertEqual(persisted.historical.holdoutBaseline.coveredSessions, 1)
+
     def test_backtests_import_keep_rules_and_save_repeatable_simulation(self):
         request = {
             "strategy": {
@@ -530,11 +589,15 @@ class FastApiRouteTests(unittest.TestCase):
         self.assertEqual(sim["seed"], 7)
 
         # Save draft 1 -> persists with simulation, removed from drafts
-        status, saved_one = asyncio.run(call_asgi("POST", f"/api/backtests/drafts/{d1_id}/save"))
+        status, saved_one = asyncio.run(call_asgi("POST", f"/api/backtests/drafts/{d1_id}/save", query="includeReplay=false"))
         self.assertEqual(status, 201)
         self.assertTrue(saved_one["summary"]["saved"])
         self.assertTrue(saved_one["summary"]["id"].startswith("run_"))
         self.assertEqual(saved_one["simulation"]["seed"], 7)
+        status, reloaded = asyncio.run(call_asgi("GET", "/api/backtests/" + saved_one["summary"]["id"],
+                                                query="includeReplay=false"))
+        self.assertEqual(status, 200)
+        self.assertEqual(reloaded, saved_one)
 
         status, remaining_drafts = asyncio.run(call_asgi("GET", "/api/backtests/drafts"))
         self.assertEqual([d["id"] for d in remaining_drafts], [d2_id])

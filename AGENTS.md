@@ -2,6 +2,8 @@
 
 The current project is a standalone, local futures configuration and dataset desk. The README and FastAPI’s generated OpenAPI schema describe its API. Build the React UI before serving it with FastAPI. Keep market data on disk outside the repo. The first backtest should validate one real historical session before adding more strategies or execution.
 
+When implementing a strategy, check record correctness with automated tests or a limited smoke run. The user runs research backtests. Start broader runs only when explicitly requested.
+
 The earlier Quant Terminal PM broker contract below is a separate draft kept for reference. Its workflow and endpoints do not govern Primus Bot Desk.
 
 ---

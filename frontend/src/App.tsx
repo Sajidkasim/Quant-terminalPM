@@ -1,6 +1,6 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
-import { Backtests } from './components/Backtests'
+import { RunnableStrategies } from './components/RunnableStrategies'
 import {
   IconChart,
   IconCpu,
@@ -45,6 +45,10 @@ import type {
   StrategyCreatePayload,
 } from './types'
 
+const Backtests = lazy(async () => ({ default: (await import('./components/Backtests')).Backtests }))
+
+type BacktestTarget = { runId?: string; strategy?: Strategy; runnerId?: string }
+
 type ActiveModal =
   | null
   | { kind: 'add-account'; account?: Account }
@@ -68,10 +72,20 @@ function useUtcClock() {
   return now
 }
 
+function UtcClock() {
+  const clock = useUtcClock().toISOString()
+  return <div className="clock-readout mono" aria-label="UTC clock">
+    <span className="clock-date">{clock.slice(0, 10)}</span>
+    <span className="clock-time">{clock.slice(11, 19)} UTC</span>
+  </div>
+}
+
 export default function App() {
   const [desk, setDesk] = useState<DeskState | null>(null)
-  const [section, setSection] = useState<NavSection>('overview')
-  const [backtestTarget, setBacktestTarget] = useState<{ runId?: string; strategy?: Strategy }>({})
+  const [section, setSection] = useState<NavSection>(() =>
+    sessionStorage.getItem('primus-active-replay') ? 'backtests' : 'overview')
+  const [visitedBacktests, setVisitedBacktests] = useState(section === 'backtests')
+  const [backtestTarget, setBacktestTarget] = useState<BacktestTarget>({})
   const [referenceRun, setReferenceRun] = useState<BacktestSummary | null>(null)
   const [savedBacktests, setSavedBacktests] = useState<BacktestSummary[]>()
   const runCount = savedBacktests?.length
@@ -110,7 +124,15 @@ export default function App() {
   const [botAccountFilter, setBotAccountFilter] = useState<string>('all')
   const [auditFilter, setAuditFilter] = useState<'ALL' | EventCategory>('ALL')
 
-  const clock = useUtcClock()
+  useEffect(() => {
+    const bar = document.querySelector('.command-bar')
+    if (!bar) return
+    const observer = new ResizeObserver(() => {
+      document.documentElement.style.setProperty('--command-height', bar.clientHeight + 1 + 'px')
+    })
+    observer.observe(bar)
+    return () => observer.disconnect()
+  }, [])
 
   const commandPending = useRef(false)
   const commandRevision = useRef(0)
@@ -269,8 +291,6 @@ export default function App() {
   }
 
   const summary = desk?.summary
-  const utcClockStr = clock.toISOString().slice(11, 19)
-  const utcDateStr = clock.toISOString().slice(0, 10)
 
   const filteredAccounts = useMemo(() => {
     if (!desk) return []
@@ -311,13 +331,16 @@ export default function App() {
             : null
 
   function goToSection(next: NavSection) {
-    if (next === 'backtests') setBacktestTarget({})
+    if (next === 'backtests') {
+      setVisitedBacktests(true)
+      setBacktestTarget({})
+    }
     if (next !== 'accounts' && next !== 'bots') setReferenceRun(null)
     setSection(next)
     window.scrollTo(0, 0)
   }
 
-  function openBacktests(target: { runId?: string; strategy?: Strategy } = {}) {
+  function openBacktests(target: BacktestTarget = {}) {
     goToSection('backtests')
     setBacktestTarget(target)
   }
@@ -350,10 +373,7 @@ export default function App() {
         </div>
 
         <div className="command-right">
-          <div className="clock-readout mono" aria-label="UTC clock">
-            <span className="clock-date">{utcDateStr}</span>
-            <span className="clock-time">{utcClockStr} UTC</span>
-          </div>
+          <UtcClock />
           <button
             type="button"
             className="theme-toggle"
@@ -379,31 +399,17 @@ export default function App() {
         {/* Left Navigation Rail */}
         <aside className="nav-rail">
           <nav className="nav-list" aria-label="Desk navigation">
-            <div className="nav-group-label">Research</div>
-            {researchNav.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`nav-item${section === item.id ? ' nav-item-active' : ''}`}
-                aria-current={section === item.id ? 'page' : undefined}
-                onClick={() => goToSection(item.id)}
-              >
-                <span className="nav-icon">{item.icon}</span>
-                <span className="nav-label">{item.label}</span>
-              </button>
-            ))}
-            <div className="nav-group-label">Desk</div>
-            {deskNav.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`nav-item${section === item.id ? ' nav-item-active' : ''}`}
-                aria-current={section === item.id ? 'page' : undefined}
-                onClick={() => goToSection(item.id)}
-              >
-                <span className="nav-icon">{item.icon}</span>
-                <span className="nav-label">{item.label}</span>
-              </button>
+            {[researchNav, deskNav].map((group) => (
+              <div className="nav-cluster" key={group[0].id}>
+                {group.map((item) => (
+                  <button key={item.id} type="button" title={item.label} aria-label={item.label}
+                    className={`nav-item${section === item.id ? ' nav-item-active' : ''}`}
+                    aria-current={section === item.id ? 'page' : undefined}
+                    onClick={() => goToSection(item.id)}>
+                    <span className="nav-icon">{item.icon}</span>
+                  </button>
+                ))}
+              </div>
             ))}
           </nav>
 
@@ -429,8 +435,14 @@ export default function App() {
             <p className="loading-state" role="status">{offline ? "Waiting for the desk to reconnect…" : "Loading desk…"}</p>
           ) : (
             <>
-              {section === 'backtests' && <Backtests strategies={desk.strategies} datasets={desk.dataSources}
-                initialRunId={backtestTarget.runId} initialStrategy={backtestTarget.strategy} onPlanBot={planBot} />}
+              {visitedBacktests && <div hidden={section !== 'backtests'}>
+                <Suspense fallback={<p role="status">Opening backtests…</p>}>
+                  <Backtests strategies={desk.strategies} datasets={desk.dataSources}
+                    active={section === 'backtests'} initialSaved={savedBacktests}
+                    initialRunId={backtestTarget.runId} initialStrategy={backtestTarget.strategy}
+                    initialRunnerId={backtestTarget.runnerId} onPlanBot={planBot} />
+                </Suspense>
+              </div>}
 
               {referenceRun && (section === 'accounts' || section === 'bots') && (
                 <section className="panel next-step" aria-label="Backtest reference">
@@ -616,7 +628,7 @@ export default function App() {
                             <li className="compact-item compact-item-link" key={item.id} onClick={() => openBacktests({ runId: item.id })}>
                               <div className="min-w-0">
                                 <strong>{item.periodStart.slice(0, 7)} · {item.strategyName}</strong>
-                                <div className="cell-sub">{item.settingsLabel ?? item.strategyVersion} · {item.tradeCount} tr</div>
+                                <div className="cell-sub">{item.settingsLabel?.replace('trend≤', 'move/range ≤ ') ?? item.strategyVersion} · {item.tradeCount} tr</div>
                               </div>
                               <span className={`mono nowrap ${item.netPnlCents > 0 ? 'tone-green' : item.netPnlCents < 0 ? 'tone-red' : ''}`}>
                                 {formatUsd(item.netPnlCents / 100)}
@@ -1007,18 +1019,19 @@ export default function App() {
                         onClick={() => openModal({ kind: 'add-strategy' })}
                       >
                         <IconPlus size={14} />
-                        <span>Add Strategy</span>
+                        <span>Add Strategy Profile</span>
                       </button>
                     </div>
                   </div>
 
+                  <RunnableStrategies onBacktest={(runnerId) => openBacktests({ runnerId })} />
+
+                  <div>
+                    <h2>Strategy profiles</h2>
+                    <p className="panel-sub">Save your rules and parameters to document a strategy, attach it to bot configurations, or import its results.</p>
+                  </div>
                   {desk.strategies.length === 0 ? (
-                    <section className="panel empty-panel">
-                      <h3>No strategies registered</h3>
-                      <p>
-                        Register each futures strategy with its target instruments, timeframe, direction, and tunable parameters.
-                      </p>
-                    </section>
+                    <p className="panel-sub">No strategy profiles saved yet.</p>
                   ) : (
                     <div className="entity-grid">
                       {desk.strategies.map((strat) => {

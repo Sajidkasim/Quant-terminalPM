@@ -9,40 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Optional
 
-from .backtests import BacktestCreate, BacktestModel, HistoricalRunRequest, OpeningSettings
-from .nq_structure_shift import run_request as run_nq_structure_shift
+from .backtests import (
+    BacktestCreate, BacktestModel, Clock, HistoricalRunRequest, LATE_MORNING_REVERSAL, OPENING_REVERSAL, OpeningSettings,
+)
+from .nq_1120_reversal import DEFAULT_1120_SETTINGS, run_request as run_nq_1120
+from .nq_structure_shift import DEFAULT_NQ_SETTINGS, run_request as run_nq_structure_shift
 
 ProgressFn = Callable[[int, int], None]
 StrategyRunner = Callable[[Path, HistoricalRunRequest, str, ProgressFn], list[BacktestCreate]]
-
-DEFAULT_NQ_SETTINGS = OpeningSettings(
-    contract="MNQ",
-    entryStart="09:40",
-    entryEnd="09:45",
-    triggerSeconds=5,
-    direction="both",
-    stopMode="morning_extreme",
-    stopBufferTicks=0,
-    targetMode="or_midpoint",
-    targetRangePercent=50.0,
-    breakevenAtR=None,
-    minRewardRisk=0.0,
-    minTargetPoints=None,
-    minStopPoints=15.0,
-    maxStopPoints=None,
-    maxStopRangeMultiple=None,
-    maxMoveToRange=0.65,
-    timedExit="09:55",
-    postExitMinutes=10,
-    sizingMode="risk_percent",
-    accountSizeUsd=50_000,
-    maxContracts=None,
-    riskPercent=1.0,
-    contracts=1,
-    feeCentsPerContractPerSide=62,
-    slippageTicksPerSide=1,
-)
-
 
 class StrategyCatalogEntry(BacktestModel):
     id: str
@@ -60,6 +34,8 @@ class StrategyCatalogEntry(BacktestModel):
     targetModel: str
     runnerKind: Literal["opening_structure_shift", "none"] = "none"
     defaultSettings: Optional[OpeningSettings] = None
+    referenceStart: Clock = OPENING_REVERSAL.start
+    referenceEnd: Clock = OPENING_REVERSAL.bias_end
 
 
 @dataclass(frozen=True)
@@ -71,7 +47,7 @@ class StrategyRegistration:
 STRATEGIES: tuple[StrategyRegistration, ...] = (
     StrategyRegistration(
         entry=StrategyCatalogEntry(
-            id="nq-opening-structure-shift-v1",
+            id=OPENING_REVERSAL.strategy_id,
             name="NQ / MNQ Opening Reversal · Structure Shift",
             shortName="NQ / MNQ Opening Reversal",
             category="mean_reversion",
@@ -88,6 +64,28 @@ STRATEGIES: tuple[StrategyRegistration, ...] = (
             defaultSettings=DEFAULT_NQ_SETTINGS,
         ),
         runner=run_nq_structure_shift,
+    ),
+    StrategyRegistration(
+        entry=StrategyCatalogEntry(
+            id=LATE_MORNING_REVERSAL.strategy_id,
+            name="NQ / MNQ 11:20 Reversal · Structure Shift",
+            shortName="NQ / MNQ 11:20 Reversal",
+            category="mean_reversion",
+            status="ready",
+            runnable=True,
+            symbol="MNQ / NQ",
+            datasetRequirement="Databento GLBX.MDP3 · ohlcv-1s",
+            modulePath="backend/nq_1120_reversal.py",
+            summary="Fades the 11:10–11:20 New York move. The default entry window is 11:20–11:25, with a time exit at 11:35.",
+            entryModel="Close through the last confirmed 5s / 15s / 30s / 60s swing. Enter at the next candle’s first print.",
+            stopModel="Extreme from 11:10 through the signal, confirmed opposite swing, or a fixed minute candle.",
+            targetModel="50% of the 11:10–11:20 range by default. Also supports fixed R:R, the 11:10 open, or the nearest confirmed swing.",
+            runnerKind="opening_structure_shift",
+            defaultSettings=DEFAULT_1120_SETTINGS,
+            referenceStart=LATE_MORNING_REVERSAL.start,
+            referenceEnd=LATE_MORNING_REVERSAL.bias_end,
+        ),
+        runner=run_nq_1120,
     ),
 )
 

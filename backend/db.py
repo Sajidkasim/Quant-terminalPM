@@ -12,7 +12,7 @@ from typing import Iterator, Optional, Union
 from zstandard import ZstdCompressor, ZstdDecompressor
 
 from .backtests import (
-    BacktestCreate, BacktestDetail, RunSummary, SimulationResult, TradeReplay,
+    BacktestCreate, BacktestDetail, ReplayMetadata, RunSummary, SimulationResult, TradeReplay,
     build_backtest_detail, performance, summarize_run_settings, snapshot_labels,
 )
 from .datasets import DatasetPathError, Scan, scan_data_path
@@ -925,19 +925,59 @@ class DeskStore:
                 out.append(summary)
         return out
 
-    def get_backtest(self, run_id: str) -> BacktestDetail:
+    def _backtest_row(self, run_id: str) -> sqlite3.Row:
         with self._conn(write=False) as conn:
             row = conn.execute("SELECT * FROM backtest_runs WHERE id = ?", (run_id,)).fetchone()
         if row is None:
             raise DomainError(404, "backtest_not_found", "This backtest could not be found.")
+        return row
+
+    def get_backtest(self, run_id: str) -> BacktestDetail:
+        row = self._backtest_row(run_id)
         decoded = _decode_run_json(row["run_json"])
         run = BacktestCreate.model_validate_json(decoded)
         return BacktestDetail(
-            **run.model_dump(),
+            **dict(run),
             metrics=performance(run),
             summary=self._hydrate_summary(row["summary_json"], decoded),
             simulation=SimulationResult.model_validate_json(row["simulation_json"]) if row["simulation_json"] else None,
         )
+
+    def _remember_replays(self, run_id: str, trades: list[dict]) -> None:
+        with self._replay_cache_lock:
+            self._replay_cache[run_id] = trades
+            self._replay_cache.move_to_end(run_id)
+            while len(self._replay_cache) > 2:
+                self._replay_cache.popitem(last=False)
+
+    def compact_backtest(self, run_id: str) -> dict:
+        """Project a saved record without materializing every ReplayBar and VWAP point.
+
+        Validate the run, coverage and scalar replay fields here. The candle endpoint
+        validates the requested full TradeReplay, including chronology and OHLC.
+        """
+        row = self._backtest_row(run_id)
+        decoded = _decode_run_json(row["run_json"])
+        raw = json.loads(decoded)
+        trades = raw["trades"]
+        run = BacktestCreate.model_validate({**raw, "trades": [dict(t, replay=None) for t in trades]})
+        data = run.model_dump(mode="json")
+        for trade, out in zip(trades, data["trades"]):
+            replay = trade.get("replay")
+            if replay is None:
+                continue
+            fields = {key: value for key, value in replay.items() if key != "bars"}
+            if fields.get("indicators") is not None:
+                fields["indicators"] = dict(fields["indicators"], vwap=[])
+            out["replay"] = dict(ReplayMetadata.model_validate(fields).model_dump(mode="json"), bars=[])
+        data["summary"] = self._hydrate_summary(row["summary_json"], decoded).model_dump(mode="json")
+        data["metrics"] = performance(run).model_dump(mode="json")
+        data["simulation"] = (SimulationResult.model_validate_json(row["simulation_json"]).model_dump(mode="json")
+                              if row["simulation_json"] else None)
+        # Do not retain unusually large archives just for a possible first click.
+        if len(decoded) <= 16 * 1024 * 1024:
+            self._remember_replays(run_id, trades)
+        return data
 
     def get_backtest_trade_replay(self, run_id: str, trade_index: int) -> TradeReplay:
         if trade_index < 0:
@@ -953,11 +993,7 @@ class DeskStore:
                 raise DomainError(404, "backtest_not_found", "This backtest could not be found.")
             raw = json.loads(_decode_run_json(row["run_json"]))
             cached = raw.get("trades", [])
-            with self._replay_cache_lock:
-                self._replay_cache[run_id] = cached
-                self._replay_cache.move_to_end(run_id)
-                while len(self._replay_cache) > 2:
-                    self._replay_cache.popitem(last=False)
+            self._remember_replays(run_id, cached)
         if trade_index >= len(cached):
             raise DomainError(404, "trade_replay_not_found", "This trade replay could not be found.")
         replay_data = cached[trade_index].get("replay")

@@ -3,9 +3,33 @@ import type {
   BotMode,
   BotStatus,
   BrokerAdapter,
+  ConfirmationMode,
+  PivotLevel,
   DrawdownMode,
   StrategyDirection,
 } from './types'
+
+export const PIVOT_LABELS: Record<PivotLevel, string> = {
+  pivot: 'Classic pivot (P)', priorHigh: 'Prior high', priorLow: 'Prior low',
+  r1: 'R1', s1: 'S1', r2: 'R2', s2: 'S2',
+}
+
+export const ENTRY_CONFIRMATION_LABELS: Record<ConfirmationMode, string> = {
+  mss_only: 'Market structure shift only',
+  cisd_only: 'CISD only',
+  ifvg_only: 'IFVG only',
+  cisd: 'Market structure shift + CISD',
+  ifvg: 'Market structure shift + IFVG',
+  either: 'Market structure shift + either CISD or IFVG',
+  both: 'Market structure shift + both CISD and IFVG',
+  cisd_ifvg_both: 'CISD + IFVG',
+  cisd_ifvg_either: 'CISD or IFVG',
+}
+
+export function formatEntryConfirmation(value: unknown) {
+  return Object.entries(ENTRY_CONFIRMATION_LABELS).find(([key]) => key === value)?.[1] ??
+    ENTRY_CONFIRMATION_LABELS.mss_only
+}
 
 const usdFormatter = new Intl.NumberFormat('en-US', {
   style: 'currency',

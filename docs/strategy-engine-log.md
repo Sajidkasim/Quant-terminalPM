@@ -46,6 +46,8 @@ This file is the **source-of-truth architectural log** for adding new trading st
 | Strategy ID (slug) | Name | Category | Status | Symbol / Dataset | Module | Entry / Stop / Target |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `qqq-opening-structure-shift-v1` | QQQ Opening Reversal · Structure Shift | `mean_reversion` | `ready` (Web UI) | `QQQ` · `XNAS.ITCH` `ohlcv-1s` | `backend/qqq_structure_shift.py` | Entry: `5s/15s/30s/60s` close past confirmed swing after `09:40` NY (next bar open). Stop: morning extreme, structure swing, or fixed minute candle + optional ¢ buffer + optional breakeven at R. Target: configurable `%` of 10-min opening range (default `50%`), fixed R:R, `09:30` open, or nearest swing. |
+| `nq-opening-structure-shift-v1` | NQ / MNQ Opening Reversal · Structure Shift | `mean_reversion` | Ready | `NQ / MNQ` · `GLBX.MDP3` `ohlcv-1s` | `backend/nq_structure_shift.py` | Fades the 09:30–09:40 New York move. Defaults to a 09:40–09:45 entry window and a 09:55 time exit. |
+| `nq-1120-structure-shift-v1` | NQ / MNQ 11:20 Reversal · Structure Shift | `mean_reversion` | Ready | `NQ / MNQ` · `GLBX.MDP3` `ohlcv-1s` | `backend/nq_1120_reversal.py` | Fades the 11:10–11:20 New York move. Defaults to an 11:20–11:25 entry window and an 11:35 time exit. Uses the same confirmed swing and one-second execution rules. The fixed-minute stop option uses 11:15 by default. |
 
 *(Add a new row here whenever a new strategy is registered in `backend/strategy_registry.py`. Legacy `backend/opening_reversal.py` CLI script was removed from the active catalog on `2026-12-09`.)*
 
