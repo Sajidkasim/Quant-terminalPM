@@ -33,7 +33,8 @@ export function PricePreview({ settings: s }: { settings: HtfSettings }) {
         <button type="button" className="btn btn-ghost btn-xs" onClick={() => { setExample(defaults); setGap(30) }}>Reset prices</button>
       </div>
       <div className="htf-row">
-        {s.entryModel === 'quadrant' ? <>{field('low', 'Leg low')}{field('high', 'Leg high')}</> : field('entry', 'Example fill')}
+        {(s.entryModel === 'quadrant' || s.stopMode === 'structure') && <>{field('low', 'Structure leg low')}{field('high', 'Structure leg high')}</>}
+        {s.entryModel !== 'quadrant' && field('entry', 'Example fill')}
         {field(edge, 'Key level far edge')}
         {s.targetMode !== 'fixed_rr' && field(target, 'Opposing target')}
       </div>

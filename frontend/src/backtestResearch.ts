@@ -337,6 +337,97 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
     `- Coverage ${run.sessions.length ? `${metrics.coveredSessions} covered, ${metrics.skippedSessions} skipped, ${metrics.unavailableSessions} unavailable` : 'unknown (no session log)'}.`,
     `- ${summary.tradeCount} trades · win rate ${summary.tradeCount && summary.wins != null ? `${(100 * summary.wins / summary.tradeCount).toFixed(1)}%` : 'unavailable'} · ${basis} ${dollars(summary.netPnlCents)} · max drawdown ${dollars(summary.maxDrawdownCents)}.`,
   ]
+  if (run.trades.length > 0) {
+    const hasGross = run.trades.every((t) => t.grossPnlCents != null)
+    const grossTotal = hasGross ? run.trades.reduce((sum, t) => sum + (t.grossPnlCents ?? 0), 0) : null
+    const grossWins = hasGross ? run.trades.filter((t) => (t.grossPnlCents ?? 0) > 0).reduce((s, t) => s + (t.grossPnlCents ?? 0), 0) : 0
+    const grossLosses = hasGross ? run.trades.filter((t) => (t.grossPnlCents ?? 0) < 0).reduce((s, t) => s - (t.grossPnlCents ?? 0), 0) : 0
+    const grossPf = hasGross ? (grossLosses > 0 ? (grossWins / grossLosses).toFixed(2) : grossWins > 0 ? '∞' : '0.00') : null
+    const netPf = metrics.profitFactor != null ? metrics.profitFactor.toFixed(2) : 'n/a'
+    const costsTotal = grossTotal != null ? grossTotal - summary.netPnlCents : null
+    const avgWin = metrics.averageWinCents != null ? signedDollars(metrics.averageWinCents) : 'n/a'
+    const avgLoss = metrics.averageLossCents != null ? signedDollars(metrics.averageLossCents) : 'n/a'
+    notes.push(
+      `- Profitability · ${grossTotal != null ? `Gross P&L ${signedDollars(grossTotal)} (Gross PF ${grossPf}) · total friction ${dollars(costsTotal!)} · ` : ''}Net PF ${netPf} · avg win ${avgWin} / avg loss ${avgLoss}.`,
+    )
+
+    // Long vs. Short split
+    const bySide = { long: { n: 0, w: 0, net: 0, gross: 0 }, short: { n: 0, w: 0, net: 0, gross: 0 } }
+    const byExit = new Map<string, { n: 0 | number; w: number; net: number }>()
+    const byYear = new Map<string, { n: number; w: number; net: number; gross: number }>()
+    const stopDists: number[] = []
+    const sizes: number[] = []
+    for (const trade of run.trades) {
+      const r = trade.replay
+      const net = trade.netPnlCents
+      const gross = trade.grossPnlCents ?? 0
+      const yr = (trade.sessionDate ?? trade.closedAt).slice(0, 4)
+      const yRow = byYear.get(yr) ?? { n: 0, w: 0, net: 0, gross: 0 }
+      yRow.n += 1
+      if (net > 0) yRow.w += 1
+      yRow.net += net
+      yRow.gross += gross
+      byYear.set(yr, yRow)
+
+      if (r) {
+        const sRow = bySide[r.side]
+        sRow.n += 1
+        if (net > 0) sRow.w += 1
+        sRow.net += net
+        sRow.gross += gross
+
+        const exitKey = r.htf?.weekendExit ? 'weekend cutoff' : r.exitKind
+        const eRow = byExit.get(exitKey) ?? { n: 0, w: 0, net: 0 }
+        eRow.n += 1
+        if (net > 0) eRow.w += 1
+        eRow.net += net
+        byExit.set(exitKey, eRow)
+
+        const dist = Math.abs(r.entryPrice - r.stopPrice)
+        if (Number.isFinite(dist) && dist > 0) stopDists.push(dist)
+        if (r.shares != null && r.shares > 0) sizes.push(r.shares)
+      }
+    }
+    const sideParts = (['long', 'short'] as const)
+      .filter((side) => bySide[side].n > 0)
+      .map((side) => {
+        const s = bySide[side]
+        const wr = (100 * s.w / s.n).toFixed(1)
+        return `${side === 'long' ? 'Long' : 'Short'} ${s.n}t (${wr}% WR${hasGross ? `, gross ${signedDollars(s.gross)}` : ''}, net ${signedDollars(s.net)})`
+      })
+    if (sideParts.length) notes.push(`- Direction split · ${sideParts.join(' · ')}.`)
+
+    const exitParts = [...byExit.entries()]
+      .sort((a, b) => b[1].n - a[1].n)
+      .map(([kind, row]) => `${kind} ${row.n}t (${signedDollars(row.net)}, avg ${signedDollars(row.net / row.n)})`)
+    if (exitParts.length) notes.push(`- Exit breakdown · ${exitParts.join(' · ')}.`)
+
+    if (stopDists.length) {
+      stopDists.sort((a, b) => a - b)
+      const pct = (p: number) => stopDists[Math.min(stopDists.length - 1, Math.floor((stopDists.length - 1) * p))]
+      const meanDist = stopDists.reduce((sum, v) => sum + v, 0) / stopDists.length
+      notes.push(`- Stop distance (pts, n=${stopDists.length}) · min ${stopDists[0].toFixed(2)} · median ${pct(0.5).toFixed(2)} · mean ${meanDist.toFixed(2)} · p90 ${pct(0.9).toFixed(2)} · max ${stopDists[stopDists.length - 1].toFixed(2)}.`)
+    }
+    if (sizes.length) {
+      const avgSize = sizes.reduce((sum, v) => sum + v, 0) / sizes.length
+      const minSize = Math.min(...sizes)
+      const maxSize = Math.max(...sizes)
+      const maxCap = settings?.maxContracts ?? null
+      const capText = maxCap != null
+        ? (() => {
+            const capped = sizes.filter((sz) => sz >= maxCap).length
+            return ` · capped at max ${maxCap} ct on ${capped}/${sizes.length} trades (${(100 * capped / sizes.length).toFixed(1)}%)`
+          })()
+        : ''
+      notes.push(`- Contract sizing · avg ${avgSize.toFixed(2)} ct (range ${minSize}–${maxSize})${capText}.`)
+    }
+    if (byYear.size > 0) {
+      const yearParts = [...byYear.entries()]
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([yr, row]) => `${yr}: ${row.n}t (${(100 * row.w / row.n).toFixed(1)}% WR${hasGross ? `, gross ${signedDollars(row.gross)}` : ''}, net ${signedDollars(row.net)})`)
+      notes.push(`- Yearly breakdown · ${yearParts.join(' | ')}.`)
+    }
+  }
   if (settings) {
     notes.push(`- Risk sizing ${settings.sizingMode === 'risk_percent' ? `${settings.riskPercent}% of ${money.format(settings.accountSizeUsd)}` : `${settings.contracts} fixed contracts`} · max contracts ${recorded(settings.maxContracts)}.`)
     notes.push(`- Fee ${dollars(settings.feeCentsPerContractPerSide)} and slippage ${settings.slippageTicksPerSide} ticks per contract per side.`)

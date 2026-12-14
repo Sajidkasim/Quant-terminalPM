@@ -9,16 +9,19 @@ export function previewBracket(s: HtfSettings, side: 1 | -1, prices: ExamplePric
   const leg = s.entryModel === 'quadrant'
   const fixed = s.targetMode === 'fixed_rr'
   const ratio = s.stopMode === 'ratio'
-  const required = [...(leg ? [low, high] : [prices.entry]), edge, ...(fixed ? [] : [prices.target])]
+  const structureStop = s.stopMode === 'structure'
+  const needsLeg = leg || structureStop
+  const required = [...(needsLeg ? [low, high] : []), ...(!leg ? [prices.entry] : []), edge, ...(fixed ? [] : [prices.target])]
   if (required.some(n => !Number.isFinite(n) || n <= 0 || !Number.isInteger(n * 4)))
     return { error: 'Use positive prices in 0.25-point increments.' }
-  if (leg && high <= low) return { error: 'Leg high must be above leg low.' }
+  if (needsLeg && high <= low) return { error: 'Leg high must be above leg low.' }
   const entry = leg ? Math.round(4 * (low + (high - low) * s.quadrant / 100)) / 4 : prices.entry
   if ((entry - edge) * side <= 0) return { error: 'Entry must be on the holding side of the key level.' }
   if (!fixed && (prices.target - entry) * side <= 0) return { error: 'Move the target to the profitable side of entry.' }
+  const stopAnchor = structureStop ? (side === 1 ? low : high) : edge
   const stop = ratio
     ? entry - side * Math.floor(Math.abs(prices.target - entry) * 4 / s.rewardRisk + 1e-10) / 4
-    : edge - side * s.stopBufferTicks / 4
+    : stopAnchor - side * s.stopBufferTicks / 4
   const risk = (entry - stop) * side
   if (risk < 0.25 || stop <= 0) return { error: 'The stop needs at least one tick of room.' }
   const target = fixed ? entry + side * Math.ceil(risk * s.rewardRisk * 4 - 1e-10) / 4 : prices.target

@@ -1885,9 +1885,11 @@ function RunDetails({
               <div>
                 <h2>Trade replay · {(trade.sessionDate ?? trade.closedAt).slice(0, 10)}</h2>
                 <p className="panel-sub">
-                  {selectedReplay.barIntervalSeconds < 60
-                    ? `${selectedReplay.barIntervalSeconds}-second candles`
-                    : '1-minute candles'} · New York time · Hover any bar for OHLC
+                  {selectedReplay.htf
+                    ? 'Multi-timeframe setup replay'
+                    : selectedReplay.barIntervalSeconds < 60
+                      ? `${selectedReplay.barIntervalSeconds}-second candles`
+                      : '1-minute candles'} · New York time · Hover any bar for OHLC
                 </p>
               </div>
               <div className="replay-nav">
@@ -1928,6 +1930,11 @@ function RunDetails({
                 replay={selectedReplay}
                 netPnlCents={trade.netPnlCents}
                 onPlaybackPhase={handlePhase}
+                htfTimeframes={run.historical && 'keyMinutes' in run.historical.request.settings ? {
+                  keyMinutes: run.historical.request.settings.keyMinutes,
+                  structureMinutes: run.historical.request.settings.structureMinutes,
+                  entryMinutes: run.historical.request.settings.entryMinutes,
+                } : undefined}
               />
             ) : (
               <div className="replay-loading-box mono" role="status">

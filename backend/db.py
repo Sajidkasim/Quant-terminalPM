@@ -966,10 +966,10 @@ class DeskStore:
             replay = trade.get("replay")
             if replay is None:
                 continue
-            fields = {key: value for key, value in replay.items() if key != "bars"}
+            fields = {key: value for key, value in replay.items() if key not in ("bars", "keyBars", "structureBars")}
             if fields.get("indicators") is not None:
                 fields["indicators"] = dict(fields["indicators"], vwap=[])
-            out["replay"] = dict(ReplayMetadata.model_validate(fields).model_dump(mode="json"), bars=[])
+            out["replay"] = dict(ReplayMetadata.model_validate(fields).model_dump(mode="json"), bars=[], keyBars=[], structureBars=[])
         data["summary"] = self._hydrate_summary(row["summary_json"], decoded).model_dump(mode="json")
         data["metrics"] = performance(run).model_dump(mode="json")
         data["simulation"] = (SimulationResult.model_validate_json(row["simulation_json"]).model_dump(mode="json")

@@ -272,5 +272,19 @@
 .htf-chart-tools label { cursor:pointer; gap:4px; }
 .htf-chart-tools input { margin:0; accent-color:var(--primus-action); }
 .htf-chart-tools .btn:disabled { cursor:default; opacity:.5; }
+.htf-story { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:8px; margin-bottom:10px; }
+.htf-stage-chip {
+  display:flex; flex-direction:column; gap:2px; align-items:flex-start; text-align:left;
+  padding:8px 10px; border-radius:var(--radius-sm);
+  border:1px solid var(--primus-border); background:var(--primus-surface-2);
+  color:var(--primus-ink); cursor:pointer; transition:border-color .15s, background .15s;
+}
+.htf-stage-chip:hover { border-color:var(--primus-accent-border); background:var(--primus-surface); }
+.htf-stage-chip.active { border-color:var(--primus-accent-border); background:var(--primus-accent-soft); }
+.htf-stage-kicker { font:600 .66rem var(--font-mono); letter-spacing:.04em; color:var(--primus-accent-text); text-transform:uppercase; }
+.htf-stage-chip strong { font-size:.79rem; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%; }
+.htf-stage-chip .mono { font-size:.7rem; color:var(--primus-muted); }
+.tf-role { font-size:.63rem; opacity:.75; margin-left:4px; font-weight:500; }
+@media (max-width: 780px) { .htf-story { grid-template-columns:repeat(2, minmax(0, 1fr)); } }
 .htf-profile-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 .htf-profile-row :is(input,select) { flex:1 1 190px; max-width:100%; }

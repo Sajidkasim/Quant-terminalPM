@@ -24,7 +24,12 @@ function ComparisonReplay({ selection, onClose }: { selection: ReplaySelection; 
   }, [run, index])
   return <ModalFrame title={`${side} replay · ${date} NY`} subtitle={run.summary.strategyName} onClose={onClose}>
     {error ? <p className="form-error" role="alert">{error}</p>
-      : replay ? <TradeChart replay={replay} netPnlCents={run.trades[index].netPnlCents} />
+      : replay ? <TradeChart replay={replay} netPnlCents={run.trades[index].netPnlCents}
+          htfTimeframes={run.historical && 'keyMinutes' in run.historical.request.settings ? {
+            keyMinutes: run.historical.request.settings.keyMinutes,
+            structureMinutes: run.historical.request.settings.structureMinutes,
+            entryMinutes: run.historical.request.settings.entryMinutes,
+          } : undefined} />
       : <p role="status">Loading candles…</p>}
   </ModalFrame>
 }

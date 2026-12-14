@@ -173,3 +173,95 @@ class PrecisionTests(unittest.TestCase):
         self.assertEqual(outcome(pick.plan, [first, second])[1].second, first.minutes[-1].first)
         second.instrument, second.issue = 1, "missing"
         self.assertIsNone(outcome(pick.plan, [first, second]))
+
+    def test_15s_entry_same_as_structure_and_structure_stop(self):
+        # Validate 15s entry and entry == structure across 1H and 4H key levels.
+        for kw in (
+            dict(keyMinutes=60, structureMinutes=5, entryMinutes=0.25),
+            dict(keyMinutes=60, structureMinutes=5, entryMinutes=5),
+            dict(keyMinutes=60, structureMinutes=3, entryMinutes=3),
+            dict(keyMinutes=60, structureMinutes=3, entryMinutes=0.25),
+            dict(keyMinutes=240, structureMinutes=5, entryMinutes=5),
+            dict(keyMinutes=240, structureMinutes=15, entryMinutes=15),
+            dict(keyMinutes=240, structureMinutes=15, entryMinutes=0.25),
+        ):
+            s = HtfSettings(**kw)
+            self.assertEqual(s.entry_seconds, int(round(kw["entryMinutes"] * 60)))
+
+        # Structure high/low stop in both directions uses setup.leg.low / setup.leg.high + buffer.
+        signal = candle(120, 100, 101, 99, 100)
+        for side in (1, -1):
+            s = config(stopMode="structure", stopBufferTicks=2)
+            trade = bracket(s, targets(s), ready(side), 100*P, signal, signal.end, 100*P)
+            expected_stop = (90 - 0.5) * P if side == 1 else (110 + 0.5) * P
+            self.assertEqual(trade.plan.stop_price, expected_stop)
+            self.assertEqual(trade.plan.stop_label, "structure")
+
+        # 15-second candle aggregation and HTF multi-timeframe replay context (keyBars + structureBars).
+        s15 = HtfSettings(keyMinutes=60, structureMinutes=5, entryMinutes=0.25, targetMode="fixed_rr",
+                          stopMode="structure", excludeOpenMinutes=0, excludeCloseMinutes=0)
+        e = SignalEngine(s15)
+        e.active.append(Setup(Level("OB", 1, 96*P, 98*P, OPEN - 3600, OPEN - 7200), OPEN - 60, 200,
+                              Leg(OPEN - 900, 90*P, 110*P, OPEN, "MSS")))
+        d = session(DAY, [])
+        for m in range(0, 1380, 20):
+            d.seconds[OPEN + m * 60] = Bar(105*P, 106*P, 104*P, 105*P)
+        for offset in range(0, 180, 15):
+            ts = OPEN + 120 * 60 + offset
+            o, h, low, c = (101, 102, 99, 100) if offset == 0 else (100, 103, 99, 102)
+            d.seconds[ts] = Bar(o*P, h*P, low*P, c*P)
+        d.seconds[d.end - 30] = Bar(102*P, 102*P, 102*P, 102*P)
+        d.seconds = dict(sorted(d.seconds.items()))
+        d.prepare()
+        self.assertEqual(d.issue, "")
+        bars_15 = d.candles_seconds(15)
+        self.assertGreaterEqual(len(bars_15), 12)
+        pick, _ = plan_session(e, d, True)
+        self.assertIsNotNone(pick)
+        trade = record(s15, pick, [d], [candle(0, 96, 100, 95, 99, width=60)], [candle(115, 98, 102, 97, 101, width=5)])
+        self.assertIsNotNone(trade)
+        self.assertEqual(trade.replay.barIntervalSeconds, 15)
+        self.assertEqual(trade.replay.htf.keyMinutes, 60)
+        self.assertEqual(trade.replay.htf.structureMinutes, 5)
+        self.assertEqual(trade.replay.htf.entrySeconds, 15)
+        self.assertTrue(len(trade.replay.keyBars) >= 1)
+        self.assertTrue(len(trade.replay.structureBars) >= 1)
+
+        # Verify compact_backtest strips bars, keyBars, and structureBars cleanly while full replay retains them.
+        payload = BacktestCreate(strategy=StrategySnapshot(name="HTF 15s", version=HTF_ID, rules="Test"),
+                                 dataset="local", periodStart=DAY.isoformat(), periodEnd=DAY.isoformat(),
+                                 executionNotes="Test", trades=[trade])
+        with TemporaryDirectory() as tmp:
+            store = DeskStore(Path(tmp)/"test.db")
+            saved = store.save_backtest(payload)
+            compact = store.compact_backtest(saved.summary.id)
+            self.assertEqual(compact["trades"][0]["replay"]["bars"], [])
+            self.assertEqual(compact["trades"][0]["replay"]["keyBars"], [])
+            self.assertEqual(compact["trades"][0]["replay"]["structureBars"], [])
+            full = store.get_backtest_trade_replay(saved.summary.id, 0)
+            self.assertEqual(len(full.bars), len(trade.replay.bars))
+            self.assertEqual(len(full.keyBars), len(trade.replay.keyBars))
+            self.assertEqual(len(full.structureBars), len(trade.replay.structureBars))
+
+        # Regression: coarsened 1m replay for a 15s next-open trade where signal & entry share one 1m candle.
+        coarsened_payload = trade.replay.model_dump()
+        t_min = coarsened_payload["entryTime"] - (coarsened_payload["entryTime"] % 60)
+        coarsened_payload.update({
+            "barIntervalSeconds": 60,
+            "signalTime": t_min,
+            "signalConfirmedAt": t_min + 15,
+            "modeledEntryAt": t_min + 15,
+            "modeledExitAt": t_min + 120,
+            "entryTime": t_min,
+            "exitTime": t_min + 120,
+            "bars": [
+                {"time": t_min, "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0},
+                {"time": t_min + 60, "open": 101.0, "high": 103.0, "low": 100.0, "close": 102.0},
+                {"time": t_min + 120, "open": 102.0, "high": 104.0, "low": 101.0, "close": 103.0},
+            ],
+        })
+        coarsened_payload["htf"]["comparisons"][coarsened_payload["htf"]["targetKind"]]["exitAt"] = t_min + 120
+        for comp in coarsened_payload["htf"]["comparisons"].values():
+            comp["exitAt"] = max(comp["exitAt"], t_min + 15)
+        validated = TradeReplay.model_validate(coarsened_payload)
+        self.assertEqual(validated.signalTime, validated.entryTime)

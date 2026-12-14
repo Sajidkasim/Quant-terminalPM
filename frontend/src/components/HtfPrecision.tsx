@@ -8,7 +8,7 @@ import './htf.css'
 
 const fillNames = { next: 'Next open', limit: 'Limit', reaction: 'Reaction' }
 
-const tf = (m: number) => m === 1440 ? '1D' : m >= 60 ? `${m / 60}H` : `${m}m`
+const tf = (m: number) => m < 1 ? `${Math.round(m * 60)}s` : m === 1440 ? '1D' : m >= 60 ? `${m / 60}H` : `${m}m`
 const clock = (m: number) => Number.isFinite(m) && Math.abs(m) < 2880
   ? new Date((m + 1440) * 60000).toISOString().slice(11, 16) : '––:––'
 const windowLabel = (s: HtfSettings) => `${clock(1080 + s.excludeOpenMinutes)}–${clock(1020 - s.excludeCloseMinutes)} NY`
@@ -19,7 +19,12 @@ const targetOptions = (keyTf: string) => ({
 })
 export function htfExitSummary(s: HtfSettings) {
   const keyTf = tf(s.keyMinutes)
-  const stop = s.stopMode === 'ratio' ? `1:${s.rewardRisk} ratio stop` : `${keyTf} key-level stop`
+  const structureTf = tf(s.structureMinutes)
+  const stop = s.stopMode === 'ratio'
+    ? `1:${s.rewardRisk} ratio stop`
+    : s.stopMode === 'structure'
+      ? `${structureTf} structure stop`
+      : `${keyTf} key-level stop`
   const target = s.targetMode === 'fixed_rr' ? `${s.rewardRisk}R target` : targetOptions(keyTf)[s.targetMode]
   return `${stop} · ${target}`
 }
@@ -47,16 +52,47 @@ export function HtfControls({ value: s, change, frozen, children }: {
             ? { confirmationMode: 'any' as const } : {}) })}>{label}</button>)}
     </div>
   }
+  const STRUCTURE_OPTIONS = [3, 5, 15, 30, 60]
+  const ENTRY_OPTIONS = [0.25, 1, 3, 5, 15]
+  const validEntryFor = (structureMin: number, entryMin: number) => {
+    const eSec = Math.round(entryMin * 60)
+    const sSec = structureMin * 60
+    return eSec <= sSec && sSec % eSec === 0
+  }
+  function selectTime(key: 'keyMinutes' | 'structureMinutes' | 'entryMinutes', next: number) {
+    if (key === 'keyMinutes') {
+      let structureMinutes = s.structureMinutes
+      if (structureMinutes >= next) {
+        structureMinutes = [...STRUCTURE_OPTIONS].reverse().find(m => m < next) ?? 15
+      }
+      let entryMinutes = s.entryMinutes
+      if (!validEntryFor(structureMinutes, entryMinutes)) {
+        entryMinutes = [...ENTRY_OPTIONS].reverse().find(m => validEntryFor(structureMinutes, m)) ?? 1
+      }
+      update({ keyMinutes: next, structureMinutes, entryMinutes })
+      return
+    }
+    if (key === 'structureMinutes') {
+      let entryMinutes = s.entryMinutes
+      if (!validEntryFor(next, entryMinutes)) {
+        entryMinutes = [...ENTRY_OPTIONS].reverse().find(m => validEntryFor(next, m)) ?? 1
+      }
+      update({ structureMinutes: next, entryMinutes })
+      return
+    }
+    update({ entryMinutes: next })
+  }
   function time(key: 'keyMinutes' | 'structureMinutes' | 'entryMinutes', label: string, values: number[]) {
-    return <select aria-label={label} value={s[key]} onChange={event => update({ [key]: Number(event.target.value) })}>
+    return <select aria-label={label} value={s[key]} onChange={event => selectTime(key, Number(event.target.value))}>
       {values.map(m => <option key={m} value={m} disabled={
-        key === 'keyMinutes' ? m <= s.structureMinutes :
-        key === 'entryMinutes' ? m >= s.structureMinutes || s.structureMinutes % m !== 0 :
-        m >= s.keyMinutes || m <= s.entryMinutes || m % s.entryMinutes !== 0
+        key === 'keyMinutes' ? false :
+        key === 'entryMinutes' ? !validEntryFor(s.structureMinutes, m) :
+        m >= s.keyMinutes
       }>{tf(m)}</option>)}
     </select>
   }
   const isRatio = s.stopMode === 'ratio'
+  const isStructureStop = s.stopMode === 'structure'
   const isLeg = s.entryModel === 'quadrant'
   const keyTf = tf(s.keyMinutes)
   const structureTf = tf(s.structureMinutes)
@@ -120,7 +156,7 @@ export function HtfControls({ value: s, change, frozen, children }: {
         <p>Wicks alone keep the setup active. A filled position still has a hard stop.</p>
       </section>
       <section>
-        <header><h3><b>02</b> Structure</h3>{time('structureMinutes', 'Structure timeframe', [5, 15, 30, 60])}</header>
+        <header><h3><b>02</b> Structure</h3>{time('structureMinutes', 'Structure timeframe', STRUCTURE_OPTIONS)}</header>
         {flags('Shift signals', [['useMss', 'MSS'], ['useCisd', 'CISD'], ['useIfvg', 'IFVG']])}
         <label className="field">On the same {structureTf} close
           <select name="confirmationMode" value={s.confirmationMode}
@@ -145,7 +181,7 @@ export function HtfControls({ value: s, change, frozen, children }: {
         </> : <p>The shift qualifies as soon as the selected signals close. No extra candle required.</p>}
       </section>
       <section>
-        <header><h3><b>03</b> Entry</h3>{time('entryMinutes', 'Entry timeframe', [1, 3, 5])}</header>
+        <header><h3><b>03</b> Entry</h3>{time('entryMinutes', 'Entry timeframe', ENTRY_OPTIONS)}</header>
         <div className="htf-chips" role="group" aria-label="Entry model">
           {(Object.keys(entries) as (keyof typeof entries)[]).map(key =>
             <button key={key} type="button" aria-pressed={s.entryModel === key}
@@ -185,11 +221,14 @@ export function HtfControls({ value: s, change, frozen, children }: {
       <section>
         <h3><b>04</b> Stop loss</h3>
         <div className="htf-chips htf-stop-options" role="group" aria-label="Stop loss">
-          <button type="button" aria-pressed={!isRatio} onClick={() => selectStop('level')}>{keyTf} key level</button>
-          <button type="button" aria-pressed={isRatio} onClick={() => selectStop('ratio')}>Risk-to-reward</button>
+          <button type="button" aria-pressed={s.stopMode === 'level'} onClick={() => selectStop('level')}>{keyTf} key level</button>
+          <button type="button" aria-pressed={isStructureStop} onClick={() => selectStop('structure')}>{structureTf} structure</button>
         </div>
-        <p>{isRatio ? 'Choose a swing or FVG target first. The ratio sets the stop distance.'
-          : `Place the stop ${bufferText} the ${keyTf} level that triggered the trade.`}</p>
+        <p>{isRatio
+          ? `Legacy 1:${s.rewardRisk} ratio stop loaded from this run. Pick ${keyTf} key level or ${structureTf} structure to switch to a structural stop.`
+          : isStructureStop
+            ? `Place the stop ${bufferText} the ${structureTf} shift leg low (long) or high (short).`
+            : `Place the stop ${bufferText} the ${keyTf} level that triggered the trade.`}</p>
       </section>
       <section>
         <h3><b>05</b> Take profit</h3>

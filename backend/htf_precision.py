@@ -51,8 +51,15 @@ def bracket(s: HtfSettings, levels: LevelBook, setup: Setup, trigger: int, signa
         if not risk_ticks:
             raise ValueError("Target too near for a one-tick ratio stop.")
         stop = price - side * risk_ticks * NQ_TICK_SCALE
+        stop_label = "ratio"
+    elif s.stopMode == "structure":
+        assert setup.leg is not None
+        anchor = setup.leg.low if side == 1 else setup.leg.high
+        stop = apply_stop_buffer_ticks(anchor, side, s.stopBufferTicks, NQ_TICK_SCALE)
+        stop_label = "structure"
     else:
         stop = apply_stop_buffer_ticks(level.far, side, s.stopBufferTicks, NQ_TICK_SCALE)
+        stop_label = "key level"
     risk = (price - stop) * side
     fixed = round_tick_away(Decimal(price) + side * risk * ratio, side, NQ_TICK_SCALE)
     if fixed > 0:
@@ -73,8 +80,7 @@ def bracket(s: HtfSettings, levels: LevelBook, setup: Setup, trigger: int, signa
     quantity = min(quantity, s.maxContracts or quantity)
     if not quantity:
         raise ValueError("One contract exceeds the initial stop budget.")
-    plan = TradePlan(side, signal.start, second, price, stop, target, trigger,
-                     "key level" if s.stopMode == "level" else "ratio", kind)
+    plan = TradePlan(side, signal.start, second, price, stop, target, trigger, stop_label, kind)
     return Candidate(plan, setup, trigger, signal, quantity, targets)
 
 
@@ -142,7 +148,7 @@ def plan_session(engine: SignalEngine, session: Session, enabled: bool) -> tuple
     start = session.start + 60 * s.excludeOpenMinutes
     end = min(session.end - 60, session.end - 60 * s.excludeCloseMinutes)
     end = min(end, weekend_cutoff(session, s) or end)
-    entries = session.candles(s.entryMinutes)
+    entries = session.candles_seconds(s.entry_seconds)
     structure = {bar.end: bar for bar in session.candles(s.structureMinutes)}
     keys = {bar.end: bar for bar in session.candles(s.keyMinutes)}
     reason = "No fresh level, confirmed shift and subsequent entry."
@@ -249,7 +255,21 @@ def excursions(plan: TradePlan, close: ExitOutcome, window: list[Session], limit
     return best / plan.risk, -worst / plan.risk
 
 
-def record(s: HtfSettings, candidate: Candidate, window: list[Session]) -> Optional[ClosedTrade]:
+def _to_replay_bars(candles: list[Candle], start_ts: int, end_ts: int, max_len: int) -> list[ReplayBar]:
+    seen: dict[int, ReplayBar] = {}
+    for c in candles:
+        if start_ts <= c.start <= end_ts:
+            seen[c.start] = ReplayBar(
+                time=c.start, open=c.bar.open / PRICE_SCALE, high=c.bar.high / PRICE_SCALE,
+                low=c.bar.low / PRICE_SCALE, close=c.bar.close / PRICE_SCALE,
+            )
+    ordered = [seen[t] for t in sorted(seen)]
+    return ordered[-max_len:] if len(ordered) > max_len else ordered
+
+
+def record(s: HtfSettings, candidate: Candidate, window: list[Session],
+           key_history: Optional[list[Candle]] = None,
+           structure_history: Optional[list[Candle]] = None) -> Optional[ClosedTrade]:
     plan, setup, signal = candidate.plan, candidate.setup, candidate.signal
     level, leg = setup.level, setup.leg
     assert leg and plan.target_price is not None
@@ -277,15 +297,35 @@ def record(s: HtfSettings, candidate: Candidate, window: list[Session]) -> Optio
     # three complete 23-hour sessions fit within the replay bar budget.
     start_bar = min(signal.start - 60 * 60, leg.start, setup.tap)
     last_bar = min(close.second + s.postExitMinutes * 60, end_day.end - 1)
-    bars = [ReplayBar(time=c.start, open=c.bar.open/PRICE_SCALE, high=c.bar.high/PRICE_SCALE,
-                      low=c.bar.low/PRICE_SCALE, close=c.bar.close/PRICE_SCALE)
-            for session in window for c in session.minutes if start_bar <= c.start <= last_bar]
+    bar_interval: int = 60
+    bars: list[ReplayBar] = []
+    if s.entry_seconds == 15:
+        raw_15s = [ReplayBar(time=c.start, open=c.bar.open/PRICE_SCALE, high=c.bar.high/PRICE_SCALE,
+                             low=c.bar.low/PRICE_SCALE, close=c.bar.close/PRICE_SCALE)
+                   for session in window for c in session.candles_seconds(15) if start_bar <= c.start <= last_bar]
+        if raw_15s and len(raw_15s) <= 4681:
+            bar_interval = 15
+            bars = raw_15s
+    if not bars:
+        bars = [ReplayBar(time=c.start, open=c.bar.open/PRICE_SCALE, high=c.bar.high/PRICE_SCALE,
+                          low=c.bar.low/PRICE_SCALE, close=c.bar.close/PRICE_SCALE)
+                for session in window for c in session.minutes if start_bar <= c.start <= last_bar]
+    key_origin = level.origin if level.origin is not None else level.known - s.keyMinutes * 60
+    key_start = key_origin - 6 * s.keyMinutes * 60
+    key_source = list(key_history or []) + [c for session in window for c in session.candles(s.keyMinutes)]
+    key_bars = _to_replay_bars(key_source, key_start, last_bar, 240)
+    st_start = min(setup.tap, leg.start) - 12 * s.structureMinutes * 60
+    st_source = list(structure_history or []) + [c for session in window for c in session.candles(s.structureMinutes)]
+    structure_bars = _to_replay_bars(st_source, st_start, last_bar, 500)
     entry_model = f"{s.quadrant:g}% leg" if s.entryModel == "quadrant" else s.entryModel.upper()
     trace = HtfTrace(levelKind=level.kind, levelLow=level.low/PRICE_SCALE, levelHigh=level.high/PRICE_SCALE,
-                     knownAt=level.known, tapAt=setup.tap, structureAt=leg.confirmed, confirmation=leg.kind,
+                     knownAt=level.known, levelOriginAt=level.origin, tapAt=setup.tap,
+                     structureAt=leg.confirmed, confirmation=leg.kind,
                      legStart=leg.start, legLow=leg.low/PRICE_SCALE, legHigh=leg.high/PRICE_SCALE,
                      triggerPrice=candidate.trigger/PRICE_SCALE, entryModel=entry_model,
-                     fillMode=s.fillMode, readyAt=candidate.order_ready or setup.ready_at,
+                     fillMode=s.fillMode, keyMinutes=s.keyMinutes, structureMinutes=s.structureMinutes,
+                     entrySeconds=s.entry_seconds,
+                     readyAt=candidate.order_ready or setup.ready_at,
                      sweepPrice=setup.sweep_price/PRICE_SCALE if setup.swept_at is not None else None,
                      sweepAt=setup.swept_at, bodyPct=setup.body_pct,
                      gapAt=setup.gap.known if setup.gap else None,
@@ -296,14 +336,16 @@ def record(s: HtfSettings, candidate: Candidate, window: list[Session]) -> Optio
                      favorableR=favorable, adverseR=adverse,
                      targetKind=plan.target_label, comparisons=comparisons)
     replay = TradeReplay(
-        side="long" if plan.side > 0 else "short", barIntervalSeconds=60, htf=trace,
-        signalTime=(plan.entry_second if limit else signal.first) // 60 * 60,
+        side="long" if plan.side > 0 else "short", barIntervalSeconds=bar_interval, htf=trace,
+        signalTime=(plan.entry_second if limit else signal.first) // bar_interval * bar_interval,
         signalConfirmedAt=plan.entry_second if limit else signal.end,
         modeledEntryAt=plan.entry_second, modeledExitAt=close.second,
-        entryTime=plan.entry_second - plan.entry_second % 60, exitTime=close.second - close.second % 60,
+        entryTime=plan.entry_second - plan.entry_second % bar_interval,
+        exitTime=close.second - close.second % bar_interval,
         entryPrice=plan.entry_price/PRICE_SCALE, stopPrice=plan.stop_price/PRICE_SCALE,
         targetPrice=plan.target_price/PRICE_SCALE, exitPrice=close.price/PRICE_SCALE,
         exitKind=close.kind, shares=qty, pointMultiplier=mult, bars=bars,
+        keyBars=key_bars, structureBars=structure_bars,
     )
     return ClosedTrade(
         sessionDate=end_day.day.isoformat(), closedAt=datetime.fromtimestamp(close.second, timezone.utc).isoformat(),
@@ -340,7 +382,7 @@ def simulate(s: HtfSettings, source: Iterator[Session], total: int,
                 if iso == locked_until:
                     status, reason = "traded", trades[-1].reason
             if pick:
-                trade = record(s, pick, window)
+                trade = record(s, pick, window, engine.levels.history, engine.structure.history)
                 if trade is None:
                     status, reason = "unavailable", "Missing data before the position could be resolved."
                 else:
@@ -380,17 +422,18 @@ def run_request(path: Path, request: HistoricalRunRequest, batch_id: str,
     fill = {"limit": "Fill the resting limit at its price on the first one-second touch, with no price improvement.",
             "next": "Fill at the first print of the next bucket after the trigger closes.",
             "reaction": "Wait for a directional close past the tapped price, then fill on the next open."}
+    entry_tf_label = f"{s.entry_seconds}s" if s.entry_seconds < 60 else f"{int(s.entryMinutes)}m"
     rules = (
         f"First touch of a fresh {s.keyMinutes}m level. Last opposing candle OB filter: {s.obMode}. "
         f"Sweep: {s.sweepMode}. Invalidate beyond the far edge on the {s.invalidation} close. "
         f"Confirm {s.confirmationMode} of the selected signals on one closed {s.structureMinutes}m bar. "
         f"{displacement}Freeze the range from the last "
-        f"confirmed opposing swing through the shift. Wait for {s.entryModel} on a subsequent {s.entryMinutes}m bar. "
+        f"confirmed opposing swing through the shift. Wait for {s.entryModel} on a subsequent {entry_tf_label} bar. "
         f"{fill[s.fillMode]} Use a {s.stopMode} stop and {s.targetMode} target. Compare with {s.rewardRisk:g}R. "
         f"Skip first {s.excludeOpenMinutes} and last {s.excludeCloseMinutes} minutes. One position per session."
     )
     return [BacktestCreate(
-        strategy=StrategySnapshot(name=f"{s.contract} HTF Precision · {s.keyMinutes}m / {s.structureMinutes}m / {s.entryMinutes}m",
+        strategy=StrategySnapshot(name=f"{s.contract} HTF Precision · {s.keyMinutes}m / {s.structureMinutes}m / {entry_tf_label}",
                                   version=HTF_ID, parameters=s.model_dump(exclude_none=True), rules=rules),
         periodStart=month_range(request.months[0])[0].isoformat(),
         periodEnd=(month_range(request.months[-1])[1]-DAY).isoformat(), dataset=path.name,

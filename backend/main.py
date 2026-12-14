@@ -316,11 +316,13 @@ def _serialize_detail(detail: BacktestDetail, include_replay: bool, *, status_co
     if include_replay:
         return detail
     data = detail.model_dump(mode="json", exclude={
-        "trades": {"__all__": {"replay": {"bars": True, "indicators": {"vwap"}}}},
+        "trades": {"__all__": {"replay": {"bars": True, "keyBars": True, "structureBars": True, "indicators": {"vwap"}}}},
     })
     for trade in data.get("trades", []):
         if trade.get("replay") is not None:
             trade["replay"]["bars"] = []
+            trade["replay"]["keyBars"] = []
+            trade["replay"]["structureBars"] = []
             if trade["replay"].get("indicators") is not None:
                 trade["replay"]["indicators"]["vwap"] = []
     return JSONResponse(content=data, status_code=status_code)

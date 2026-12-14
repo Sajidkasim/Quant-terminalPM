@@ -18,6 +18,7 @@ class Level:
     low: int
     high: int
     known: int
+    origin: Optional[int] = None
 
     @property
     def near(self) -> int:
@@ -36,9 +37,9 @@ class Level:
 
 def imbalance(left: Candle, right: Candle) -> Optional[Level]:
     if left.bar.high < right.bar.low:
-        return Level("FVG", 1, left.bar.high, right.bar.low, right.end)
+        return Level("FVG", 1, left.bar.high, right.bar.low, right.end, left.start)
     if left.bar.low > right.bar.high:
-        return Level("FVG", -1, right.bar.high, left.bar.low, right.end)
+        return Level("FVG", -1, right.bar.high, left.bar.low, right.end, left.start)
     return None
 
 
@@ -112,7 +113,7 @@ class LevelBook:
             if (block.departed and (mode not in ("break", "both") or block.broken)
                     and (mode not in ("fvg", "both") or block.imbalance)):
                 origin = block.origin.bar
-                self.fresh.append(Level("OB", side, origin.low, origin.high, candle.end))
+                self.fresh.append(Level("OB", side, origin.low, origin.high, candle.end, block.origin.start))
                 del self.blocks[side]
         # An opposite-colour third candle can complete a three-bar gap and
         # simultaneously start the next candidate. Evaluate the old one first.
@@ -121,7 +122,7 @@ class LevelBook:
         for side, pivot in pivots(self.history, self.settings.strength):
             price = pivot.bar.low if side == 1 else pivot.bar.high
             self.unbroken[-side] = price
-            self.fresh.append(Level("Swing", side, price, price, candle.end))
+            self.fresh.append(Level("Swing", side, price, price, candle.end, pivot.start))
 
     def consume(self, candle: Candle) -> list[Level]:
         # Always remove crossed levels, even outside entry hours or while in a trade.

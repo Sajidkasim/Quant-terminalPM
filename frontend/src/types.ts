@@ -266,7 +266,7 @@ export type HtfSettings = Pick<OpeningSettings,
   fillMode: 'limit' | 'next' | 'reaction'
   quadrant: number
   entryBars: number
-  stopMode: 'level' | 'ratio'
+  stopMode: 'level' | 'structure' | 'ratio'
   targetMode: 'swing' | 'fvg' | 'nearest' | 'fixed_rr'
   rewardRisk: number
   excludeOpenMinutes: number
@@ -281,6 +281,7 @@ export type HtfTrace = {
   levelLow: number
   levelHigh: number
   knownAt: number
+  levelOriginAt?: number | null
   tapAt: number
   structureAt: number
   confirmation: string
@@ -290,6 +291,9 @@ export type HtfTrace = {
   triggerPrice: number
   entryModel: string
   fillMode?: HtfSettings['fillMode']
+  keyMinutes?: number | null
+  structureMinutes?: number | null
+  entrySeconds?: number | null
   readyAt?: number | null
   sweepAt?: number | null
   sweepPrice?: number | null
@@ -434,6 +438,8 @@ export type TradeReplay = {
     vwap: { confirmedAt: number; value: number }[]
   } | null
   bars: ReplayBar[]
+  keyBars?: ReplayBar[]
+  structureBars?: ReplayBar[]
 }
 
 export type ClosedTrade = {

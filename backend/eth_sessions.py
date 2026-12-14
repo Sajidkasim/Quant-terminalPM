@@ -58,7 +58,31 @@ class Session:
     def candles(self, interval: int) -> list[Candle]:
         if interval == 1:
             return self.minutes
-        width = interval * 60
+        return self.candles_seconds(interval * 60)
+
+    def candles_seconds(self, width: int) -> list[Candle]:
+        if width == 60:
+            return self.minutes
+        if width < 60:
+            result: list[Candle] = []
+            current = -1
+            first = o = h = low = close = 0
+            for ts, bar in self.seconds.items():
+                bucket = ts - (ts - self.start) % width
+                if bucket != current:
+                    if current >= 0:
+                        result.append(Candle(current, min(current + width, self.end), Bar(o, h, low, close), first))
+                    current = bucket
+                    first, o, h, low, close = ts, bar.open, bar.high, bar.low, bar.close
+                else:
+                    if bar.high > h:
+                        h = bar.high
+                    if bar.low < low:
+                        low = bar.low
+                    close = bar.close
+            if current >= 0:
+                result.append(Candle(current, min(current + width, self.end), Bar(o, h, low, close), first))
+            return result
         result = []
         i = 0
         while i < len(self.minutes):

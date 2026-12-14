@@ -158,8 +158,8 @@ HTF_ID = "nq-htf-precision-v1"
 class HtfSettings(BacktestModel):
     """Independent strategy profile. Never inherit opening-session constraints."""
     keyMinutes: Literal[60, 120, 240, 1440]
-    structureMinutes: Literal[5, 15, 30, 60] = 15
-    entryMinutes: Literal[1, 3, 5] = 1
+    structureMinutes: Literal[3, 5, 15, 30, 60] = 15
+    entryMinutes: Union[Literal[1, 3, 5, 15], float] = 1
     useFvg: bool = True
     useOb: bool = True
     useSwing: bool = True
@@ -183,7 +183,7 @@ class HtfSettings(BacktestModel):
     quadrant: float = Field(default=50, ge=0, le=100)
     entryBars: int = Field(default=45, ge=1, le=240)
     direction: DirectionFilter = "both"
-    stopMode: Literal["level", "ratio"] = "level"
+    stopMode: Literal["level", "structure", "ratio"] = "level"
     stopBufferTicks: int = Field(default=1, ge=0, le=200)
     targetMode: Literal["swing", "fvg", "nearest", "fixed_rr"] = "nearest"
     rewardRisk: float = Field(default=3, ge=0.25, le=20)
@@ -204,10 +204,28 @@ class HtfSettings(BacktestModel):
     feeCentsPerContractPerSide: int = Field(default=62, ge=0, le=10_000)
     slippageTicksPerSide: int = Field(default=1, ge=0, le=40)
 
+    @field_validator("entryMinutes")
+    @classmethod
+    def valid_entry_interval(cls, value: Union[int, float]) -> Union[int, float]:
+        if isinstance(value, bool):
+            raise ValueError("Entry timeframe must be a valid interval.")
+        allowed = {0.25: 0.25, 1.0: 1, 3.0: 3, 5.0: 5, 15.0: 15}
+        key = float(value)
+        if key not in allowed:
+            raise ValueError("Choose 15s (0.25m), 1m, 3m, 5m, or 15m for the entry timeframe.")
+        return allowed[key]
+
+    @property
+    def entry_seconds(self) -> int:
+        return int(round(float(self.entryMinutes) * 60))
+
     @model_validator(mode="after")
     def coherent(self) -> "HtfSettings":
-        if not self.entryMinutes < self.structureMinutes < self.keyMinutes or self.structureMinutes % self.entryMinutes:
-            raise ValueError("Use descending timeframes with an integral number of entry bars per structure bar.")
+        entry_sec = self.entry_seconds
+        structure_sec = self.structureMinutes * 60
+        key_sec = self.keyMinutes * 60
+        if not (entry_sec <= structure_sec < key_sec) or structure_sec % entry_sec:
+            raise ValueError("Use descending timeframes (entry may match structure) with an integral number of entry bars per structure bar.")
         if not any((self.useFvg, self.useOb, self.useSwing)):
             raise ValueError("Choose at least one key level.")
         if not any((self.useMss, self.useCisd, self.useIfvg)):
@@ -397,6 +415,7 @@ class HtfTrace(BacktestModel):
     levelLow: float
     levelHigh: float
     knownAt: int
+    levelOriginAt: Optional[int] = None
     tapAt: int
     structureAt: int
     confirmation: str = Field(max_length=30)
@@ -406,6 +425,9 @@ class HtfTrace(BacktestModel):
     triggerPrice: float
     entryModel: str = Field(max_length=40)
     fillMode: Literal["next", "limit", "reaction"] = "next"
+    keyMinutes: Optional[int] = None
+    structureMinutes: Optional[int] = None
+    entrySeconds: Optional[int] = None
     readyAt: Optional[int] = None
     sweepAt: Optional[int] = None
     sweepPrice: Optional[float] = None
@@ -447,18 +469,23 @@ class ReplayMetadata(BacktestModel):
 
 class TradeReplay(ReplayMetadata):
     bars: list[ReplayBar] = Field(min_length=1, max_length=4681)
+    keyBars: list[ReplayBar] = Field(default_factory=list, max_length=240)
+    structureBars: list[ReplayBar] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode="after")
     def valid_replay(self) -> "TradeReplay":
         if self.htf:
             h = self.htf
             limit = h.fillMode == "limit"
+            ready = h.readyAt or h.structureAt
+            coarsened = (h.entrySeconds or 60) < self.barIntervalSeconds
             if (self.signalTime is None or self.signalConfirmedAt is None or self.modeledEntryAt is None
                     or self.modeledExitAt is None or not (
-                        h.knownAt <= h.tapAt < h.structureAt <= (h.readyAt or h.structureAt)
-                        <= self.signalTime <= self.signalConfirmedAt
-                        <= self.modeledEntryAt <= self.modeledExitAt
-                    ) or (not limit and self.signalTime == self.signalConfirmedAt)
+                        h.knownAt <= h.tapAt < h.structureAt <= ready
+                        <= self.signalConfirmedAt <= self.modeledEntryAt <= self.modeledExitAt
+                    ) or (not coarsened and not (ready <= self.signalTime <= self.signalConfirmedAt))
+                    or (coarsened and not (self.signalTime <= self.signalConfirmedAt))
+                    or (not limit and self.signalTime == self.signalConfirmedAt)
                     or (limit and (self.signalConfirmedAt != self.modeledEntryAt or self.signalTime != self.entryTime
                                    or self.entryPrice != h.triggerPrice or h.readyAt is None))
                     or (h.sweepAt is None) != (h.sweepPrice is None)
@@ -480,7 +507,9 @@ class TradeReplay(ReplayMetadata):
         if self.entryTime > self.exitTime:
             raise ValueError("The replay exit cannot precede entry.")
         if self.signalTime is not None and (self.signalTime not in times or (
-                self.signalTime >= self.entryTime and not (self.htf and self.htf.fillMode == "limit"))):
+                self.signalTime >= self.entryTime and not (
+                    self.htf and (self.htf.fillMode == "limit" or (self.htf.entrySeconds or 60) < self.barIntervalSeconds)
+                ))):
             raise ValueError("The replay signal must identify a bar before entry.")
         if any(event.confirmedAt > (self.signalConfirmedAt or self.entryTime) for event in self.entryConfirmations):
             raise ValueError("Entry confirmations must be known by the signal close.")
@@ -625,7 +654,17 @@ def summarize_run_settings(
     if isinstance(contract, str) and contract in CONTRACT_MULTIPLIERS:
         parts.append(f"{contract} (${CONTRACT_MULTIPLIERS[contract]}/pt)")
     if "keyMinutes" in parameters:
-        parts.extend([f"{parameters.get('keyMinutes')}m / {parameters.get('structureMinutes')}m / {parameters.get('entryMinutes')}m",
+        def _fmt_tf(val: object) -> str:
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if val < 1:
+                    return f"{int(round(val * 60))}s"
+                if val == 1440:
+                    return "1D"
+                if val >= 60 and val % 60 == 0:
+                    return f"{int(val // 60)}H"
+                return f"{int(val) if float(val).is_integer() else val:g}m"
+            return f"{val}m"
+        parts.extend([f"{_fmt_tf(parameters.get('keyMinutes'))} / {_fmt_tf(parameters.get('structureMinutes'))} / {_fmt_tf(parameters.get('entryMinutes'))}",
                       f"{parameters.get('entryModel')} entry", f"{parameters.get('stopMode')} stop",
                       f"{parameters.get('targetMode')} target", f"{parameters.get('rewardRisk')}R benchmark"])
         if "confirmationMode" in parameters:

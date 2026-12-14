@@ -101,7 +101,7 @@ STRATEGIES: tuple[StrategyRegistration, ...] = (
             referenceStart="18:00", referenceEnd="17:00",
             summary="Trade a fresh higher-timeframe level after a confirmed structure change. Overnight holds allowed.",
             entryModel="Select same-close confirmations, displacement and a limit, reaction or next-open fill.",
-            stopModel="Key level plus a tick buffer or a stop derived from target distance.",
+            stopModel="Key level or confirmed structure high/low plus a tick buffer.",
             targetModel="Compare opposing swings, gaps and a fixed R multiple on identical entries.",
         ),
         runner=run_htf,
