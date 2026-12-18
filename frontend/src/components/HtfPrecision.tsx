@@ -31,7 +31,7 @@ export function htfExitSummary(s: HtfSettings) {
 export const htfSummary = (s: HtfSettings) =>
   `${tf(s.keyMinutes)} → ${tf(s.structureMinutes)} → ${tf(s.entryMinutes)} · ${s.entryModel === 'quadrant' ? s.quadrant + '% leg' : entries[s.entryModel]} · ${fillNames[s.fillMode]} · ${windowLabel(s)}`
 
-type NumericKey = { [K in keyof HtfSettings]: HtfSettings[K] extends number ? K : never }[keyof HtfSettings]
+type NumericKey = { [K in keyof HtfSettings]-?: HtfSettings[K] extends number ? K : never }[keyof HtfSettings]
 type Toggle = 'useFvg' | 'useOb' | 'useSwing' | 'useMss' | 'useCisd' | 'useIfvg'
 
 export function HtfControls({ value: s, change, frozen, children }: {

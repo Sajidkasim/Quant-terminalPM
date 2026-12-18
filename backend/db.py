@@ -230,6 +230,17 @@ class DeskStore:
                     )
                 """)
                 conn.execute("PRAGMA user_version = 2")
+            if version < 3:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS frozen_experiments (
+                        id TEXT PRIMARY KEY,
+                        locked_at TEXT NOT NULL,
+                        plan_json TEXT NOT NULL,
+                        result_run_id TEXT,
+                        result_json TEXT
+                    )
+                """)
+                conn.execute("PRAGMA user_version = 3")
 
 
     def _scan(self, path: str, provider: str, schema: str, symbols: list[str]) -> Scan:
@@ -880,10 +891,14 @@ class DeskStore:
         now = utc_now()
         for payload in payloads:
             run, detail = build_backtest_detail(payload, make_id("run"), now, saved=True)
-            prepared.append((detail.summary, _encode_run_json(run.model_dump_json())))
+            prepared.append((detail, _encode_run_json(run.model_dump_json())))
             details.append(detail)
         with self._conn() as conn:
-            for summary, run_blob in prepared:
+            for detail, run_blob in prepared:
+                summary = detail.summary
+                if detail.historical and detail.historical.experiment:
+                    from .research_plans import complete_experiment
+                    complete_experiment(conn, detail)
                 conn.execute(
                     "INSERT INTO backtest_runs (id, created_at, summary_json, run_json) VALUES (?, ?, ?, ?)",
                     (summary.id, summary.createdAt, summary.model_dump_json(), run_blob),
@@ -943,6 +958,30 @@ class DeskStore:
             simulation=SimulationResult.model_validate_json(row["simulation_json"]) if row["simulation_json"] else None,
         )
 
+    def get_backtest_for_diagnostics(self, run_id: str) -> BacktestDetail:
+        """Load a saved run for diagnostics without materializing ReplayBars unless needed."""
+        row = self._backtest_row(run_id)
+        decoded = _decode_run_json(row["run_json"])
+        raw = json.loads(decoded)
+        params = (raw.get("strategy") or {}).get("parameters") or {}
+        needs_replay = isinstance(params.get("openingWindow"), str) and bool(raw.get("historical") or raw.get("legacyQqq"))
+        if needs_replay:
+            session_refs = {s.get("date") for s in raw.get("sessions", []) if s.get("outcome") != "unavailable" and s.get("referenceContext") is not None}
+            needs_replay = any(
+                t.get("replay") is not None and (t.get("sessionDate") or (t.get("closedAt") or "")[:10]) not in session_refs
+                for t in raw.get("trades", [])
+            )
+        if needs_replay:
+            run = BacktestCreate.model_validate(raw)
+        else:
+            run = BacktestCreate.model_validate({**raw, "trades": [dict(t, replay=None) for t in raw.get("trades", [])]})
+        return BacktestDetail(
+            **dict(run),
+            metrics=performance(run),
+            summary=self._hydrate_summary(row["summary_json"], decoded),
+            simulation=SimulationResult.model_validate_json(row["simulation_json"]) if row["simulation_json"] else None,
+        )
+
     def _remember_replays(self, run_id: str, trades: list[dict]) -> None:
         with self._replay_cache_lock:
             self._replay_cache[run_id] = trades
@@ -966,10 +1005,11 @@ class DeskStore:
             replay = trade.get("replay")
             if replay is None:
                 continue
-            fields = {key: value for key, value in replay.items() if key not in ("bars", "keyBars", "structureBars")}
+            fields = {key: value for key, value in replay.items() if key not in ("bars", "keyBars", "structureBars", "macroEsBars")}
             if fields.get("indicators") is not None:
                 fields["indicators"] = dict(fields["indicators"], vwap=[])
-            out["replay"] = dict(ReplayMetadata.model_validate(fields).model_dump(mode="json"), bars=[], keyBars=[], structureBars=[])
+            out["replay"] = dict(ReplayMetadata.model_validate(fields).model_dump(mode="json"),
+                                 bars=[], keyBars=[], structureBars=[], macroEsBars=[])
         data["summary"] = self._hydrate_summary(row["summary_json"], decoded).model_dump(mode="json")
         data["metrics"] = performance(run).model_dump(mode="json")
         data["simulation"] = (SimulationResult.model_validate_json(row["simulation_json"]).model_dump(mode="json")

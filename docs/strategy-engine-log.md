@@ -6,6 +6,42 @@ This file is the **source-of-truth architectural log** for adding new trading st
 
 ## 1. Architecture Decision Log
 
+### Quadrant rejection-wick strategy
+
+Use a completed Daily ETH or 4-hour candle. Anchor Fibonacci 0 where the wick begins at the candle body and 1 at the wick tip. The bands are 0.21–0.38 and 0.62–0.79. Lower wicks provide long setups and upper wicks provide short setups. Defaults require the wick to span at least 50% of the candle and 10 points. The levels expire after 30 calendar days or a close through the wick tip, and reset on a contract roll or a coverage gap.
+
+Within 09:30–11:30 New York, wait for a band touch followed by selected MSS, CISD, or IFVG confirmation on a 15-second, 30-second, or one-minute close. One minute is the default. Any selected, at least two, and all three modes evaluate that same close. Defaults require a directional candle body of at least 60% of its range and 1.25 times the average body of the previous ten candles on the selected timeframe. Enter on the next candle's first print and place the stop one tick beyond the local confirmation swing. Choose 2R, 3R, or the near edge of the opposite band in the profitable direction. Use one entry per cash session and exit by its scheduled close.
+
+### NQ / ES New York reversal with optional SMT
+
+The setup uses one-minute NQ and ES outrights from the same Databento archive. A sweep takes the corresponding high or low of its own market. **Require SMT** accepts an NQ-led or ES-led sweep when exactly one takes that side in the synchronized minute. **SMT off** also allows both markets to take the same side in that minute. Both modes evaluate the same selected MSS and FVG retest rules. The trade is priced on NQ, with NQ or MNQ sizing and costs, and the fill engine uses conservative one-minute OHLC ordering. Missing paired comparison minutes are shown as unavailable.
+
+New setups default to both macros and **Displacement MSS**. After the sweep minute completes, the one-minute signal candle must open on or inside the last confirmed swing wick and close beyond it. That candle must be the middle of the three-candle FVG. Enter on the first later tap. Classic MSS and Pullback MSS remain selectable for earlier setups. The sweep and entry must occur inside the same selected window, with at most one entry per window. The 09:30–14:00 window remains selectable. The target is 2R or 3R, with optional break-even and a 16:00 time exit. All times are New York.
+
+New paired setups use a midnight New York range and the 09:45–10:15 and 10:45–11:15 macros. Previously recorded setups retain their anchor and window settings. The stop is fixed one tick beyond the NQ wick in the sweep minute, including when ES leads. A pre-entry breach invalidates the setup. The 1% budget changes whole-contract quantity after modeled costs.
+
+### New York macro reversal research runner
+
+New Desk setups use the v3 entry rules. After a sweep, a pullback must confirm a new swing on the selected MSS timeframe. The swing uses the pivot wick, with one completed candle on either side. A candle body must open on or inside that level and close at least one tick beyond it. The break candle is the middle or third candle of a same-direction FVG that spans the broken price. Enter at the near edge on the first later retest before the macro closes.
+
+The running trading-day high and low start at 20:00 New York on the previous evening and include overnight prices. A sweep requires a new running extreme during the 09:50–10:10 or 10:50–11:10 macro. A price gap through the whole FVG cancels the entry. Size whole contracts so the modeled stop and round-trip costs fit within 1% of the configured account size. The stop sits one tick beyond the sweep leg extreme known when the FVG confirms. The target is 2R or 3R with a 16:00 New York time exit. Earlier snapshots can reproduce their original entry and sizing rules.
+
+In **Backtests → New backtest → New York Macro Reversal**, select a one-second archive, months, a macro, an MSS timeframe and a target. Run 2R and 3R separately on the same settings to compare the saved drafts. The desk uses Databento DBN and saves the strategy settings and source archive in each run. The command-line runner also accepts the exported Primus Trader day shards in the directory containing `manifest.json`:
+
+```sh
+.venv/bin/python -m backend.nq_macro_reversal /path/to/nq-1s \
+  --start 2025-01-06 --end 2025-01-06 --contract MNQ \
+  --fee-cents 62 --slip-ticks 1 --output /path/to/new-output-directory
+```
+
+The optional break-even trigger moves the stop to the entry price once the trade reaches the configured R multiple. The change takes effect after that one-second bar. For a 3R target, 2R can be used as the trigger. Clearing the setting keeps the initial stop active. Modeled fees and slippage apply to break-even exits.
+
+The command-line runner reproduces the original cash-anchor study. Supply `--london-start`, `--london-end`, and `--london-timezone` to include a separate London reference in that study.
+
+Use identical settings for matched 2R and 3R entries. Net P&L applies the configured contract multiplier and costs. MNQ sizing and costs on NQ prices use a proxy. A time exit models a fill at the last traded second's close during the 15:59 minute. The coverage report identifies early closes and incomplete sessions. Positions for the two macros can overlap.
+
+The command-line exports include trade detail, session coverage, and win rates by reference and target. The final cash-session extreme is an after-close classification and has no role in selecting entries. Verify with `.venv/bin/python -m unittest backend.test_nq_macro_sweeps backend.test_nq_macro_reversal`.
+
 ### 2026-12-12 — HTF Precision controls and research
 
 New-run defaults live in the registry. The schema keeps legacy behavior for earlier requests and frozen holdouts. The key book can require a confirmed structural break and/or an imbalance for a block. Sweep references freeze before the touch. Signal counts apply to enabled events on one structure close. Displacement freezes the leg at the shift and defers eligibility until the third candle proves the gap.

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from 'react'
 import { api } from '../api'
 import { replayExcursions } from '../backtestDiagnostics'
-import { buildAiReview } from '../backtestResearch'
+import { buildAiReview, compareMacroWindows } from '../backtestResearch'
 import { formatEntryConfirmation, formatUsd, formatUtcDateTime } from '../format'
+import { evidenceLabel } from '../researchProtocol'
 import type {
   BacktestOptions,
   BacktestSummary,
@@ -24,6 +25,7 @@ import { BacktestDiagnostics } from './BacktestDiagnostics'
 import { TargetComparison, HtfSequence, htfExitSummary } from './HtfPrecision'
 import { HtfStudy, SetupActivity, type Trial } from './HtfStudy'
 import { RunRobustness } from './RunRobustness'
+import { FillAudit } from './ExecutionAudit'
 
 const nyClock = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', second: '2-digit',
@@ -32,6 +34,14 @@ const nyClock = new Intl.DateTimeFormat('en-GB', {
 const nyDateClock = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'America/New_York', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit',
 })
+const nySessionClock = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23',
+})
+
+function entrySession(stamp: number) {
+  const [date, hour] = nySessionClock.format(stamp * 1000).split(' ')
+  return Number(hour) >= 18 ? new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10) : date
+}
 
 function runTitle(item: BacktestSummary) {
   if (item.strategyVersion !== 'nq-htf-precision-v1') return item.strategyName
@@ -67,6 +77,274 @@ function tradeUnitMultiplier(
 }
 
 const dollars = (cents: number) => formatUsd(cents / 100)
+
+function MacroComparison({ trades, sessions, extended }: {
+  trades: SavedBacktest['trades']
+  sessions: SavedBacktest['sessions']
+  extended: boolean
+}) {
+  const { rows: [early, late], unassigned } = useMemo(() => compareMacroWindows(trades, extended), [trades, extended])
+  const covered = sessions.filter(session => session.outcome !== 'unavailable').length
+  const unavailable = sessions.length - covered
+  const metrics: [string, number | null, number | null, 'count' | 'rate' | 'money'][] = [
+    ['Trades', early.count, late.count, 'count'],
+    ['Win rate', early.winRate, late.winRate, 'rate'],
+    ['Net P&L', early.net, late.net, 'money'],
+    ['Net P&L per trade', early.average, late.average, 'money'],
+    ['Max drawdown', early.count ? early.drawdown : null, late.count ? late.drawdown : null, 'money'],
+    ['Target exits', early.targets, late.targets, 'count'],
+    ['Break-even exits', early.breakevens, late.breakevens, 'count'],
+  ]
+  function value(n: number | null, unit: 'count' | 'rate' | 'money', delta = false) {
+    if (n === null) return '—'
+    const sign = delta && n > 0 ? '+' : ''
+    if (unit === 'rate') return `${sign}${n.toFixed(1)}${delta ? ' pp' : '%'}`
+    return sign + (unit === 'money' ? dollars(n) : n.toLocaleString())
+  }
+  return <section className="panel" aria-label="Macro comparison">
+    <div className="panel-header">
+      <div><h2>Macro comparison</h2>
+        <p className="panel-sub">New York time · Same run settings · {sessions.length ? `${covered} covered · ${unavailable} unavailable` : 'Coverage unrecorded'}</p>
+      </div>
+    </div>
+    <div className="table-wrap"><table className="data-table data-table-compact">
+      <thead><tr><th scope="col">Metric</th><th scope="col" className="num">{early.label}</th>
+        <th scope="col" className="num">{late.label}</th><th scope="col" className="num">{late.start} minus {early.start}</th></tr></thead>
+      <tbody>{metrics.map(([label, a, b, unit]) => (
+        <tr key={label}><th scope="row">{label}</th><td className="num mono">{value(a, unit)}</td>
+          <td className="num mono">{value(b, unit)}</td>
+          <td className="num mono">{value(a === null || b === null ? null : b - a, unit, true)}</td></tr>
+      ))}</tbody>
+    </table></div>
+    {unassigned > 0 && <p className="panel-sub">Entry time unavailable or outside both macro windows for {unassigned} {unassigned === 1 ? 'trade' : 'trades'}.</p>}
+  </section>
+}
+
+function fmtTradePrice(val: number, rep?: { entryPrice: number; pointMultiplier?: number | null } | null): string {
+  const decimals = rep && rep.entryPrice < 20 ? 5 : rep?.pointMultiplier === 1 ? 3 : 2
+  return val.toFixed(decimals)
+}
+
+function HtfPivotBreakdown({
+  trades,
+  onInspect,
+}: {
+  trades: SavedBacktest['trades']
+  onInspect: (index: number) => void
+}) {
+  const [dimension, setDimension] = useState<'pivot' | 'reaction' | 'stop' | 'target'>('pivot')
+  const hasTrace = useMemo(() => trades.some((t) => Boolean(t.replay?.htfPivot)), [trades])
+  const rows = useMemo(() => {
+    if (!hasTrace) return []
+    const map = new Map<string, {
+      label: string; trades: number; wins: number; losses: number; netCents: number; winSum: number; lossSum: number; lastIdx: number
+    }>()
+    trades.forEach((trade, idx) => {
+      const hp = trade.replay?.htfPivot
+      if (!hp) return
+      const label = dimension === 'pivot'
+        ? `Weekly ${hp.pivotName}`
+        : dimension === 'reaction'
+          ? `Weekly ${hp.pivotName} · ${hp.reactionKind}`
+          : dimension === 'stop'
+            ? (hp.stopSource.startsWith('Weekly ') ? 'Weekly Pivot Snap (0 buffer)' : hp.stopSource)
+            : hp.targetName
+      const cur = map.get(label) ?? { label, trades: 0, wins: 0, losses: 0, netCents: 0, winSum: 0, lossSum: 0, lastIdx: idx }
+      cur.trades += 1
+      cur.lastIdx = idx
+      cur.netCents += trade.netPnlCents
+      if (trade.netPnlCents > 0) { cur.wins += 1; cur.winSum += trade.netPnlCents }
+      else if (trade.netPnlCents < 0) { cur.losses += 1; cur.lossSum -= trade.netPnlCents }
+      map.set(label, cur)
+    })
+    return Array.from(map.values())
+      .map((r) => ({
+        ...r,
+        winRate: r.trades > 0 ? (100 * r.wins) / r.trades : 0,
+        pf: r.lossSum > 0 ? r.winSum / r.lossSum : (r.winSum > 0 ? 99 : null),
+        avgCents: r.trades > 0 ? r.netCents / r.trades : 0,
+      }))
+      .sort((a, b) => b.netCents - a.netCents || b.winRate - a.winRate)
+  }, [trades, hasTrace, dimension])
+
+  if (!hasTrace || rows.length === 0) return null
+
+  return (
+    <section className="panel" aria-label="HTF Weekly Pivot setup breakdown">
+      <div className="panel-header">
+        <div>
+          <h2>HTF Weekly Pivot · M15 MSS breakdown</h2>
+          <p className="panel-sub">Compare win rate, net P&amp;L and profit factor by pivot reaction, stop placement rule, or liquidity target.</p>
+        </div>
+        <div className="seg-control" role="group" aria-label="Breakdown dimension">
+          {([
+            ['pivot', 'Pivot hit'],
+            ['reaction', 'Pivot × Reaction'],
+            ['stop', 'Stop source'],
+            ['target', 'Target hit'],
+          ] as const).map(([key, lbl]) => (
+            <button
+              key={key}
+              type="button"
+              className={`seg-btn${dimension === key ? ' seg-btn-active' : ''}`}
+              aria-pressed={dimension === key}
+              onClick={() => setDimension(key)}
+            >{lbl}</button>
+          ))}
+        </div>
+      </div>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>{dimension === 'pivot' ? 'Weekly pivot hit' : dimension === 'reaction' ? 'Pivot & Reaction' : dimension === 'stop' ? 'Stop-Loss Rule' : 'Target Liquidity / Pivot'}</th>
+              <th>Trades</th>
+              <th>W / L</th>
+              <th>Win Rate</th>
+              <th>Net P&amp;L</th>
+              <th>Profit Factor</th>
+              <th>Avg Trade</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.label}>
+                <td className="cell-primary">{row.label}</td>
+                <td className="mono">{row.trades}</td>
+                <td className="mono muted">{row.wins} / {row.losses}</td>
+                <td className={`mono ${row.winRate >= 40 ? 'tone-green' : row.winRate < 25 ? 'tone-red' : ''}`}>
+                  <strong>{row.winRate.toFixed(1)}%</strong>
+                </td>
+                <td className={`mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
+                  {row.netCents >= 0 ? '+' : ''}{formatUsd(row.netCents / 100)}
+                </td>
+                <td className="mono">{row.pf == null ? '—' : row.pf >= 99 ? '∞' : row.pf.toFixed(2)}</td>
+                <td className={`mono ${row.avgCents > 0 ? 'tone-green' : row.avgCents < 0 ? 'tone-red' : ''}`}>
+                  {row.avgCents >= 0 ? '+' : ''}{formatUsd(row.avgCents / 100)}
+                </td>
+                <td>
+                  <button type="button" className="btn-link" onClick={() => onInspect(row.lastIdx)}>
+                    Inspect →
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+}
+
+function AsiaLondonConfirmationBreakdown({
+  trades,
+  esSmt,
+  onInspect,
+}: {
+  trades: SavedBacktest['trades']
+  esSmt: boolean
+  onInspect: (index: number) => void
+}) {
+  const rows = useMemo(() => {
+    const map = new Map<string, {
+      kind: string
+      trades: number
+      wins: number
+      losses: number
+      netCents: number
+      winSum: number
+      lossSum: number
+      lastIdx: number
+    }>()
+    trades.forEach((trade, idx) => {
+      const kind = trade.replay?.asiaLondon?.confirmationKind
+      if (!kind) return
+      const cur = map.get(kind) ?? {
+        kind, trades: 0, wins: 0, losses: 0, netCents: 0, winSum: 0, lossSum: 0, lastIdx: idx,
+      }
+      cur.trades += 1
+      cur.lastIdx = idx
+      cur.netCents += trade.netPnlCents
+      if (trade.netPnlCents > 0) {
+        cur.wins += 1
+        cur.winSum += trade.netPnlCents
+      } else if (trade.netPnlCents < 0) {
+        cur.losses += 1
+        cur.lossSum -= trade.netPnlCents
+      }
+      map.set(kind, cur)
+    })
+    return Array.from(map.values())
+      .map((r) => ({
+        ...r,
+        winRate: r.trades > 0 ? (100 * r.wins) / r.trades : 0,
+        pf: r.lossSum > 0 ? r.winSum / r.lossSum : (r.winSum > 0 ? 99 : null),
+        avgCents: r.trades > 0 ? r.netCents / r.trades : 0,
+      }))
+      .sort((a, b) => b.winRate - a.winRate || b.netCents - a.netCents)
+  }, [trades])
+
+  if (rows.length === 0) return null
+
+  return (
+    <section className="panel" aria-label="Entry confirmation performance breakdown">
+      <div className="panel-header">
+        <div>
+          <h2>Entry confirmation win-rate breakdown</h2>
+          <p className="panel-sub">
+            Ranked by win rate across fired 1-minute confirmations{esSmt ? ' · ES SMT simultaneous 1m MSS required' : ''}.
+          </p>
+        </div>
+      </div>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>Confirmation</th>
+              <th>Trades</th>
+              <th>W / L</th>
+              <th>Win Rate</th>
+              <th>Net P&amp;L</th>
+              <th>Profit Factor</th>
+              <th>Avg Trade</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, idx) => (
+              <tr key={row.kind}>
+                <td className="cell-primary">
+                  {row.kind}
+                  {rows.length > 1 && idx === 0 && (
+                    <span className="tag tag-pos" style={{ marginLeft: 6 }}>Strongest WR</span>
+                  )}
+                </td>
+                <td className="mono">{row.trades}</td>
+                <td className="mono muted">{row.wins} / {row.losses}</td>
+                <td className={`mono ${row.winRate >= 35 ? 'tone-green' : row.winRate < 25 ? 'tone-red' : ''}`}>
+                  <strong>{row.winRate.toFixed(1)}%</strong>
+                </td>
+                <td className={`mono ${row.netCents > 0 ? 'tone-green' : row.netCents < 0 ? 'tone-red' : ''}`}>
+                  {row.netCents >= 0 ? '+' : ''}{formatUsd(row.netCents / 100)}
+                </td>
+                <td className="mono">{row.pf == null ? '—' : row.pf >= 99 ? '∞' : row.pf.toFixed(2)}</td>
+                <td className={`mono ${row.avgCents > 0 ? 'tone-green' : row.avgCents < 0 ? 'tone-red' : ''}`}>
+                  {row.avgCents >= 0 ? '+' : ''}{formatUsd(row.avgCents / 100)}
+                </td>
+                <td>
+                  <button type="button" className="btn-link" onClick={() => onInspect(row.lastIdx)}>
+                    Inspect →
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+}
 const shortMonthFmt = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric', timeZone: 'UTC' })
 const shortMonth = (ym: string) => shortMonthFmt.format(new Date(`${ym}-01T00:00:00Z`))
 
@@ -159,9 +437,9 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
   const [optionsReload, setOptionsReload] = useState(0)
   const [savedRuns, setSavedRuns] = useState<BacktestSummary[]>()
   const [draftRuns, setDraftRuns] = useState<BacktestSummary[]>([])
+  const [batchResults, setBatchResults] = useState<BacktestSummary[]>([])
   const [runSearch, setRunSearch] = useState('')
   const [historyOpen, setHistoryOpen] = useState(false)
-  const [wide, setWide] = useState(false)
   const [listFilter, setListFilter] = useState<'all' | 'drafts' | 'saved'>('all')
   const [runnerStrategyId, setRunnerStrategyId] = useState(initialRunnerId ?? 'nq-opening-structure-shift-v1')
   const [selected, setSelected] = useState(initialRunId ?? '')
@@ -249,6 +527,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
     if (!results.length) return
     setActionError('')
     setDraftRuns((items) => [...results, ...items.filter((item) => !results.some((result) => result.id === item.id))])
+    setBatchResults(results.length > 1 ? results : [])
     setRunSearch('')
     setListFilter('all')
     setSelected(results[0].id)
@@ -257,7 +536,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
     setCompareOpen(Boolean(preset?.trial && preset.source))
     if (preset?.trial && preset.source) setCompareBaselineId(preset.source)
     focusRunResults()
-    setNotice('Backtest complete · Draft ready')
+    setNotice(results.length > 1 ? `Multi-market batch complete · ${results.length} markets ready` : 'Backtest complete · Draft ready')
     setReload((value) => value + 1)
   }, [preset])
 
@@ -326,7 +605,7 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
     setActionError('')
     setSelected(id)
     setSettingsOpen(false)
-    setHistoryOpen(false)
+    if (window.matchMedia('(max-width: 1100px)').matches) setHistoryOpen(false)
     focusRunResults()
   }
 
@@ -461,15 +740,15 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
       <header className="view-header backtests-header">
         <div>
           <h1>Backtests</h1>
-          <p className="panel-sub backtests-local"><span aria-hidden="true" /> Local historical replay</p>
         </div>
         <div className="row-actions">
-          {catalog.some(item => item.runnerKind === 'htf_precision') &&
-            <button type="button" className="btn htf-launch" onClick={() => openRunnerForStrategy('nq-htf-precision-v1')}>
-              <IconChart /> HTF Precision
-            </button>}
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setBlueprintOpen(true)}>Strategy spec</button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setImportOpen(true)}>Import CSV</button>
+          <details className="backtests-menu">
+            <summary className="btn btn-ghost btn-sm">More</summary>
+            <div className="backtests-menu-items" onClick={closeActionMenu}>
+              <button type="button" onClick={() => setBlueprintOpen(true)}>Strategy spec</button>
+              <button type="button" onClick={() => setImportOpen(true)}>Import CSV</button>
+            </div>
+          </details>
           <button type="button" className="btn btn-primary" aria-controls="backtest-settings"
             onClick={() => openRunnerForStrategy(activeRunnerStrategy?.id ?? 'nq-opening-structure-shift-v1')}>
             <IconPlus /> New backtest
@@ -488,10 +767,6 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
             <IconTerminal /> Setup
           </button>
         </div>
-        <button type="button" className="btn btn-ghost btn-sm backtests-expand"
-          aria-expanded={!wide} aria-controls="backtest-history" onClick={() => setWide(v => !v)}>
-          {wide ? 'Show run history' : 'Hide run history'}
-        </button>
         <button type="button" className="btn btn-ghost btn-sm backtests-history-toggle"
           aria-expanded={historyOpen} aria-controls="backtest-history" onClick={() => setHistoryOpen((value) => !value)}>
           <IconSearch /> Run history <span className="muted">{allRuns.length}</span>
@@ -503,8 +778,8 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
         <button type="button" className="btn-link" onClick={() => { setActionError(''); setReload((value) => value + 1) }}>Retry</button>
       </div>}
 
-      <div className={`backtests-workspace${wide ? ' is-wide' : ''}`}>
-        <aside id="backtest-history" aria-label="Run history" className={`panel backtests-history${historyOpen ? ' is-open' : ''}`}>
+      <div className={`backtests-workspace${historyOpen ? '' : ' is-wide'}`}>
+        <aside id="backtest-history" aria-label="Run history" className="panel backtests-history" hidden={!historyOpen}>
           <div className="backtests-history-title">
             <h2>Run history <span className="muted">{allRuns.length}</span></h2>
             {(draftRuns.length > 1 || (savedRuns?.length ?? 0) > 1) && <details className="backtests-menu">
@@ -574,10 +849,68 @@ export function Backtests({ active, initialSaved, strategies, datasets, initialR
           <div id="selected-backtest-result" className="backtests-results" hidden={settingsOpen} tabIndex={-1}>
             {!savedRuns && !listError && <p role="status">Loading runs…</p>}
             {savedRuns && allRuns.length === 0 && <section className="panel empty-panel">
-              <h2>No backtests yet</h2>
+          <h2>No backtests yet</h2>
               <p>Start a historical replay from a local archive.</p>
 
             </section>}
+            {batchResults.length > 1 && (
+              <section className="panel" aria-label="Multi-market comparison">
+                <div className="panel-header">
+                  <div>
+                    <h2>All markets comparison ({batchResults.length})</h2>
+                    <p className="panel-sub">Same strategy rules run cleanly on each market’s native archive &amp; fees. Click a market to inspect its trades &amp; replay below.</p>
+                  </div>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={() => setBatchResults([])}>Dismiss</button>
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table data-table-compact">
+                    <thead>
+                      <tr>
+                        <th scope="col">Market</th>
+                        <th scope="col">Period</th>
+                        <th scope="col" className="num">Trades</th>
+                        <th scope="col" className="num">Win rate</th>
+                        <th scope="col" className="num">Net P&amp;L</th>
+                        <th scope="col" className="num">Max DD</th>
+                        <th scope="col" className="num">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {batchResults.map((item) => {
+                        const isActive = item.id === selected
+                        const marketLabel = item.executionInstrument ?? item.dataInstrument ?? item.strategyName
+                        return (
+                          <tr key={item.id} className={isActive ? 'is-selected' : undefined}>
+                            <th scope="row">
+                              <strong>{marketLabel}</strong>
+                              {item.dataInstrument && item.executionInstrument && item.dataInstrument !== item.executionInstrument && (
+                                <span className="muted"> ({item.dataInstrument} proxy)</span>
+                              )}
+                            </th>
+                            <td className="mono">{formatRunPeriod(item.periodStart, item.periodEnd)}</td>
+                            <td className="num mono">{item.tradeCount}</td>
+                            <td className="num mono">{item.winRatePct.toFixed(1)}%</td>
+                            <td className={`num mono ${item.netPnlCents > 0 ? 'tone-green' : item.netPnlCents < 0 ? 'tone-red' : ''}`}>
+                              {dollars(item.netPnlCents)}
+                            </td>
+                            <td className="num mono">{dollars(item.maxDrawdownCents)}</td>
+                            <td className="num">
+                              <button
+                                type="button"
+                                className={`btn btn-xs ${isActive ? 'btn-primary' : 'btn-ghost'}`}
+                                onClick={() => setSelected(item.id)}
+                              >
+                                {isActive ? 'Viewing' : 'Inspect'}
+                              </button>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
             {run?.summary.id === selected ? (
               <RunDetails
                 key={selected}
@@ -754,6 +1087,7 @@ function ImportResults({ strategies, datasets, initialStrategy, onSaved, onClose
       const item = await api.importBacktest({
         strategy: { name, version: read('version'), rules, parameters: readParameters(params) },
         dataset: read('dataset'), executionNotes: read('executionNotes'),
+        forwardPaper: form.get('source') === 'paper',
         periodStart: read('periodStart'), periodEnd: read('periodEnd'), tradeCsv: await file.text(),
       })
       onSaved(item)
@@ -764,9 +1098,12 @@ function ImportResults({ strategies, datasets, initialStrategy, onSaved, onClose
     }
   }
 
-  return <ModalFrame title="Import backtest results" onClose={() => { if (!busy) onClose() }}>
+  return <ModalFrame title="Import trade results" onClose={() => { if (!busy) onClose() }}>
     <form className="desk-form" onSubmit={(event) => void submit(event)}>
       {error && <p className="form-error" role="alert">{error}</p>}
+      <label className="field">Result source<select name="source" defaultValue="historical">
+        <option value="historical">Historical trade log</option><option value="paper">Forward paper trading log</option>
+      </select></label>
       <div className="field">
         <label htmlFor="backtest-file">Closed trades CSV</label>
         <input id="backtest-file" name="file" type="file" accept=".csv,text/csv" data-initial-focus required />
@@ -808,6 +1145,8 @@ const resultTabs = [
   ['performance', 'Performance'], ['trades', 'Trades & replay'], ['diagnostics', 'Diagnostics'],
   ['robustness', 'Robustness'], ['simulation', 'Monte Carlo'], ['settings', 'Rules & data'],
 ] as const
+const primaryResultTabs = resultTabs.slice(0, 3)
+const additionalResultTabs = resultTabs.slice(3)
 type RunTab = typeof resultTabs[number][0]
 const moneyOrDash = (value: number | null) => value === null ? '—' : dollars(value)
 const ratio = (value: number | null) => value === null ? '—' : value.toFixed(2)
@@ -867,7 +1206,16 @@ function RunDetails({
   const [reviewFallback, setReviewFallback] = useState('')
 
   async function copyReview() {
-    const markdown = buildAiReview(run, reviewBaseline)
+    let ctx = context
+    if (!ctx) {
+      try {
+        ctx = await api.backtestDiagnostics(run.summary.id, run.summary.saved)
+        setContext(ctx)
+      } catch {
+        // Proceed with review even if optional diagnostics context is unavailable.
+      }
+    }
+    const markdown = buildAiReview(run, reviewBaseline, ctx)
     setReviewCopy('')
     try {
       await navigator.clipboard.writeText(markdown)
@@ -1068,7 +1416,6 @@ function RunDetails({
   const { summary, strategy, metrics } = run
   const runPeriod = formatRunPeriod(summary.periodStart, summary.periodEnd)
   const compactSummaryLine = compactSettingTags(summary.settingsLabel).join(' · ')
-  const engine = run.historical?.request.engine ?? run.legacyQqq?.request.engine
   const lookahead = strategy.parameters.entryLookaheadChecks
   const htfSettings = run.historical?.request.settings
   const htf = htfSettings && 'keyMinutes' in htfSettings ? htfSettings : undefined
@@ -1201,14 +1548,15 @@ function RunDetails({
       focusReplay()
     }
   }
-  const statPairs: Array<[[string, string, string?], [string, string, string?]]> = [
-    [['Closed trades', String(scopedStats.tradeCount)], ['W / L / Flat', `${scopedStats.wins} / ${scopedStats.losses} / ${scopedStats.breakeven}`]],
-    [['Profit factor', ratio(scopedStats.profitFactor)], ['Average trade', moneyOrDash(scopedStats.averageTradeCents), scopedStats.averageTradeCents !== null ? (scopedStats.averageTradeCents > 0 ? 'tone-green' : scopedStats.averageTradeCents < 0 ? 'tone-red' : '') : '']],
-    [['Average win', moneyOrDash(scopedStats.averageWinCents), 'tone-green'], ['Average loss', moneyOrDash(scopedStats.averageLossCents), 'tone-red']],
-    [['Best trade', moneyOrDash(scopedStats.bestTradeCents), 'tone-green'], ['Worst trade', moneyOrDash(scopedStats.worstTradeCents), 'tone-red']],
-    [['Sharpe', ratio(scopedStats.sharpe)], ['Sortino', ratio(scopedStats.sortino)]],
-    [['Gross gains', dollars(scopedStats.positivePnlCents), 'tone-green'], ['Trade losses', dollars(-scopedStats.negativePnlCents), scopedStats.negativePnlCents > 0 ? 'tone-red' : '']],
+  const tradeStats: Array<[string, string, string?]> = [
+    ['Win rate', winRate], ['Wins / Losses / Flat', `${scopedStats.wins} / ${scopedStats.losses} / ${scopedStats.breakeven}`],
+    ['Average win', moneyOrDash(scopedStats.averageWinCents), 'tone-green'], ['Average loss', moneyOrDash(scopedStats.averageLossCents), 'tone-red'],
+    ['Best trade', moneyOrDash(scopedStats.bestTradeCents)], ['Worst trade', moneyOrDash(scopedStats.worstTradeCents)],
+    ['Sharpe', ratio(scopedStats.sharpe)], ['Sortino', ratio(scopedStats.sortino)],
+    ['Gross gains', dollars(scopedStats.positivePnlCents), 'tone-green'], ['Trade losses', dollars(-scopedStats.negativePnlCents), 'tone-red'],
   ]
+  const averageTrade = scopedStats.averageTradeCents ?? 0
+  const averageTone = averageTrade > 0 ? 'tone-green' : averageTrade < 0 ? 'tone-red' : ''
   const maxAbsMonthNet = Math.max(1, ...yearMonths.map((row) => Math.abs(row.netCents)))
   const maxAbsYearNet = Math.max(1, ...yearlyRows.map((row) => Math.abs(row.netCents)))
   const totalMonths = summary.selectedMonths
@@ -1360,7 +1708,8 @@ function RunDetails({
       </h2>
       <span className="mono">{activeMonth ?? activeYear ?? `${summary.periodStart} – ${summary.periodEnd}`}</span>
       <strong className={hasProxyPrices ? 'run-result-proxy' : ''}>
-        {summary.dataInstrument ?? 'Unknown'} prices → {summary.executionInstrument ?? 'unknown'} sizing &amp; costs
+        {hasProxyPrices ? `${summary.dataInstrument} prices · ${summary.executionInstrument} sizing`
+          : summary.executionInstrument ?? summary.dataInstrument ?? 'Imported run'}
       </strong>
     </header>
     <section className="panel backtest-summary backtest-summary-compact" aria-label="Run results">
@@ -1369,9 +1718,8 @@ function RunDetails({
           <span className={`status-pill ${summary.saved ? 'status-pill-saved' : 'status-pill-draft'}`}>
             {summary.saved ? 'Saved' : 'Draft'}
           </span>
-          <span>{scopedStats.tradeCount} trades
-            {engine && ` · ${engine === 'primus-python' ? 'Primus Python' : engine === 'lean' ? 'LEAN' : 'LumiBot'}`}
-          </span>
+          <span>{evidenceLabel(run)}</span>
+          <span>{scopedStats.tradeCount} trades · {coverageLabel(scopedStats.coveredSessions, scopedStats.unavailableSessions)}</span>
         </div>
         <div className="row-actions run-result-actions">
           {onSaveDraft && (
@@ -1385,14 +1733,12 @@ function RunDetails({
           }}>
             {compareOpen ? 'Hide compare' : 'Compare'}
           </button>
-          <button type="button" className="btn btn-ghost btn-xs" title="Copy the full run and any selected baseline" disabled={reviewBaselinePending} onClick={() => void copyReview()}>
-            Copy for AI review
-          </button>
           {reviewCopy && <span role="status" className="desk-toast">{reviewCopy}</span>}
           {onEdit && <button type="button" className="btn btn-ghost btn-xs" disabled={busyAction} onClick={() => onEdit()}>Edit settings</button>}
           <details className="backtests-menu">
             <summary className="btn btn-ghost btn-xs" aria-label="More run actions">•••</summary>
             <div className="backtests-menu-items" onClick={closeActionMenu}>
+              <button type="button" disabled={reviewBaselinePending} onClick={() => void copyReview()}>Copy for AI review</button>
               {onExportCsv && <button type="button" onClick={onExportCsv}>Export CSV</button>}
               {!hasProxyPrices && summary.executionInstrument !== 'QQQ' && summary.saved &&
                 <button type="button" onClick={onPlanBot}>Plan bot</button>}
@@ -1403,14 +1749,8 @@ function RunDetails({
           </details>
         </div>
       </div>
-      <div className="run-result-quality" aria-label="Contract and data quality">
-        <span>{coverageLabel(scopedStats.coveredSessions, scopedStats.unavailableSessions)}</span>
-        {htf ? <span>{htfExitSummary(htf)} · {htf.entryModel === 'quadrant' ? htf.quadrant + '% leg' : htf.entryModel.toUpperCase()} · {htf.fillMode === 'limit' ? 'Limit' : htf.fillMode === 'reaction' ? 'Reaction' : 'Next open'} · {htf.confirmationMode === 'two' ? '2+ signals' : htf.confirmationMode === 'all' ? 'All selected' : 'Any signal'}{htf.requireDisplacement && ' + displacement'} · {htf.maxSessions} session limit{htf.weekendMode === 'flat' && ' · Weekend exit'}</span>
-          : <span>{typeof lookahead === 'number' ? `${lookahead.toLocaleString('en-US')} lookahead checks · full run` : 'Lookahead unrecorded'}</span>}
-      </div>
-
       {run.pnlBasis === 'gross' && <p className="backtest-basis">Before fees and slippage</p>}
-      <dl className={`backtest-metrics backtest-key-metrics${endingBalanceUsd === null || riskBudgetUsd === null ? ' three-metrics' : ''}`}>
+      <dl className="backtest-metrics backtest-key-metrics">
         <div>
           <dt>{activeMonth ? `${shortMonth(activeMonth)} ${pnlLabel}` : activeYear ? `${activeYear} ${pnlLabel}` : pnlLabel}</dt>
           <dd className={scopedStats.netPnlCents < 0 ? 'tone-red' : scopedStats.netPnlCents > 0 ? 'tone-green' : ''}>
@@ -1422,32 +1762,25 @@ function RunDetails({
             </span>
           )}
         </div>
-        {endingBalanceUsd !== null && riskBudgetUsd !== null ? (
-          <div>
-            <dt>Ending balance</dt>
-            <dd className="mono">{hasObservations ? formatUsd(endingBalanceUsd) : '—'}</dd>
-            <span className="metric-sub mono">
-              {riskPercent}% risk{minStopRisk !== null && maxStopRisk !== null
-                ? Math.abs(maxStopRisk - minStopRisk) < 0.005
-                  ? ` · ${formatUsd(minStopRisk)}/tr`
-                  : ` · ${formatUsd(minStopRisk)}–${formatUsd(maxStopRisk)}`
-                : ''}
-            </span>
-          </div>
-        ) : null}
         <div>
           <dt>Max drawdown</dt>
           <dd>{hasObservations ? dollars(scopedStats.maxDrawdownCents) : '—'}</dd>
           {hasObservations && ddPct !== null && <span className="metric-sub mono">{ddPct.toFixed(2)}% of account</span>}
         </div>
         <div>
-          <dt>Win rate</dt>
-          <dd>{winRate}</dd>
+          <dt>Average trade</dt>
+          <dd className={averageTone}>{moneyOrDash(scopedStats.averageTradeCents)}</dd>
+        </div>
+        <div>
+          <dt>Profit factor</dt>
+          <dd>{ratio(scopedStats.profitFactor)}</dd>
         </div>
       </dl>
-      {(isMultiYear || monthlyRows.length > 1 || compactSummaryLine) && <details className="desk-details run-result-scope">
+      <details className="desk-details run-result-scope">
         <summary>Period &amp; settings <span>{activeScopeLabel}</span></summary>
         {compactSummaryLine && <p className="panel-sub">{compactSummaryLine}</p>}
+        {htf ? <p className="panel-sub">{htfExitSummary(htf)} · {htf.maxSessions} session limit{htf.weekendMode === 'flat' && ' · Weekend exit'}</p>
+          : typeof lookahead === 'number' && <p className="panel-sub">{lookahead.toLocaleString('en-US')} lookahead checks across the full run.</p>}
       {fullRunView ? <p className="panel-sub">This view uses the full run.</p> : isMultiYear ? (
         <div className="scope-stack">
           <div className="month-scope-bar" role="group" aria-label="Filter run by year">
@@ -1534,7 +1867,7 @@ function RunDetails({
         </div>
       )}
 
-      </details>}
+      </details>
       {reviewFallback && <ModalFrame title="AI review brief" subtitle="Automatic copy was unavailable. Select and copy this Markdown."
         onClose={() => setReviewFallback('')}>
         <label className="field">Review Markdown
@@ -1544,20 +1877,29 @@ function RunDetails({
     </section>
 
     {!compareOpen && <div className="filter-bar research-tabs backtests-result-nav" role="group" aria-label="Run view">
-      {resultTabs.map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key}
-        className={`filter-pill${tab === key ? ' filter-pill-active' : ''}`} onClick={() => {
-          if (key === 'robustness' || key === 'simulation') focusYear(null)
-          setTab(key)
-        }}>{label}</button>)}
+      {primaryResultTabs.map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key}
+        className={`filter-pill${tab === key ? ' filter-pill-active' : ''}`} onClick={() => setTab(key)}>{label}</button>)}
+      <details className="backtests-menu">
+        <summary className={`filter-pill${additionalResultTabs.some(([key]) => tab === key) ? ' filter-pill-active' : ''}`}>
+          {additionalResultTabs.find(([key]) => tab === key)?.[1] ?? 'More analysis'} <span aria-hidden="true">▾</span>
+        </summary>
+        <div className="backtests-menu-items" onClick={closeActionMenu}>
+          {additionalResultTabs.map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key}
+            onClick={() => {
+              if (key === 'robustness' || key === 'simulation') focusYear(null)
+              setTab(key)
+            }}>{label}</button>)}
+        </div>
+      </details>
       {(activeMonth || activeYear) && (
         <button type="button" className="mini-chip mini-chip-active" onClick={() => focusYear(null)}>Clear period</button>
       )}
     </div>}
 
     {compareOpen ? comparison : <>
-    {tab === 'robustness' && <RunRobustness run={run} onTestLater={onTestLater} />}
+    {tab === 'robustness' && <RunRobustness run={run} onTestLater={onTestLater} onInspect={openTradeReplayFromCurve} />}
 
-    <div className="performance-workbench" hidden={tab !== 'performance'}>
+    <div className={`performance-workbench${activeCurveDay && curveDate ? ' has-inspection' : ''}`} hidden={tab !== 'performance'}>
         <EquityChart
           trades={scopedTrades}
           startingBalanceUsd={accountSizeUsd}
@@ -1569,19 +1911,7 @@ function RunDetails({
               ? `${activeYear} · ${scopedTrades.length} closed trades · UTC`
               : `${runPeriod} · ${scopedTrades.length} closed trades · UTC`}
         />
-        <div className="performance-side">
-          <section className="panel backtests-advanced-metrics" aria-labelledby="advanced-metrics-title">
-            <h2 id="advanced-metrics-title">Advanced metrics</h2>
-            <dl className="backtests-stat-grid">
-              {statPairs.flat().map(([label, value, tone]) => (
-                <div key={label}>
-                  <dt>{label}</dt>
-                  <dd className={`mono ${tone ?? ''}`}>{value}</dd>
-                </div>
-              ))}
-            </dl>
-          </section>
-          {activeCurveDay && curveDate &&
+        {activeCurveDay && curveDate &&
             <section className="day-inspector-card" aria-label={`Trades on ${curveDate}`}>
               <div className="day-inspector-head">
                 <div>
@@ -1650,11 +1980,11 @@ function RunDetails({
                         <>
                           <div>
                             <dt>Entry → Exit</dt>
-                            <dd>{row.rep.entryPrice.toFixed(2)} → {row.rep.exitPrice.toFixed(2)}</dd>
+                            <dd>{fmtTradePrice(row.rep.entryPrice, row.rep)} → {fmtTradePrice(row.rep.exitPrice, row.rep)}</dd>
                           </div>
                           <div>
                             <dt>Stop / Risk</dt>
-                            <dd>{row.rep.stopPrice.toFixed(2)}{row.totalRiskUsd ? ` (${formatUsd(row.totalRiskUsd)})` : ''}</dd>
+                            <dd>{fmtTradePrice(row.rep.stopPrice, row.rep)}{row.totalRiskUsd ? ` (${formatUsd(row.totalRiskUsd)})` : ''}</dd>
                           </div>
                         </>
                       )}
@@ -1687,18 +2017,41 @@ function RunDetails({
                 </span>
               </div>
             </section>
-          }
-        </div>
+        }
       </div>
 
     {tab === 'performance' && <>
+      {strategy.parameters.macroStart === 'both' && <MacroComparison trades={scopedTrades} sessions={scopedSessions} extended={strategy.parameters.macroSchedule === 'extended'} />}
+      <AsiaLondonConfirmationBreakdown
+        trades={scopedTrades}
+        esSmt={Boolean(strategy.parameters.esSmtConfirm)}
+        onInspect={openTradeReplayFromCurve}
+      />
+      <HtfPivotBreakdown
+        trades={scopedTrades}
+        onInspect={openTradeReplayFromCurve}
+      />
+      <details className="panel desk-details backtests-advanced-metrics">
+        <summary>More metrics</summary>
+        <dl className="backtests-stat-grid">
+          {tradeStats.map(([label, value, tone]) => <div key={label}>
+            <dt>{label}</dt><dd className={`mono ${tone ?? ''}`}>{value}</dd>
+          </div>)}
+          {endingBalanceUsd !== null && <div><dt>Ending balance</dt><dd className="mono">{hasObservations ? formatUsd(endingBalanceUsd) : '—'}</dd></div>}
+          {riskBudgetUsd !== null && riskPercent !== null && <div><dt>Planned risk budget</dt><dd className="mono">{formatUsd(riskBudgetUsd)} · {riskPercent}%</dd></div>}
+          {minStopRisk !== null && maxStopRisk !== null && <div><dt>Initial stop risk</dt><dd className="mono">
+            {formatUsd(minStopRisk)}{Math.abs(maxStopRisk - minStopRisk) >= 0.005 && `–${formatUsd(maxStopRisk)}`}
+          </dd></div>}
+        </dl>
+      </details>
       {htf && scopedTrades.some(t => t.replay?.htf) &&
         <HtfStudy key={activeMonth ?? activeYear ?? 'all'} trades={scopedTrades} settings={htf}
           replay={openTradeReplayFromCurve} edit={busyAction ? undefined : onEdit} />}
       {htf && <SetupActivity sessions={scopedSessions} />}
       <TargetComparison run={run} trades={scopedTrades} />
       {monthlyRows.length > 1 && (
-        <section className="panel" aria-label={isMultiYear && !activeYear && breakdownMode === 'year' ? 'Yearly breakdown' : 'Monthly breakdown'}>
+        <details className="panel desk-details">
+          <summary>Performance by period</summary>
           <div className="panel-header">
             <h2>
               {isMultiYear && !activeYear && breakdownMode === 'year'
@@ -1856,9 +2209,9 @@ function RunDetails({
             </tfoot>
           </table></div>
           )}
-        </section>
+        </details>
       )}
-      <details className="desk-details">
+      <details className="desk-details panel">
         <summary>How metrics are calculated</summary>
         <p className="panel-sub">Sharpe and Sortino use daily closed-trade P&amp;L at a fixed capital basis, a zero benchmark, and annualization by the square root of 252. Covered no-trade dates count as zero. Dates with unavailable data are excluded. A short sample can make both ratios unstable.</p>
         <p className="panel-sub">Win rate uses all closed trades. Profit factor is positive trade P&amp;L divided by absolute trade losses, and is undefined without losses. Drawdown uses closed trades only. Intratrade losses and starting-account percentage returns need additional data.</p>
@@ -1887,9 +2240,13 @@ function RunDetails({
                 <p className="panel-sub">
                   {selectedReplay.htf
                     ? 'Multi-timeframe setup replay'
+                    : selectedReplay.htfPivot
+                      ? `15-minute entry · ${selectedReplay.htfPivot.htfMinutes === 240 ? '4H' : 'Daily'} bias · Weekly Pivots`
                     : selectedReplay.barIntervalSeconds < 60
                       ? `${selectedReplay.barIntervalSeconds}-second candles`
-                      : '1-minute candles'} · New York time · Hover any bar for OHLC
+                      : selectedReplay.barIntervalSeconds === 900
+                        ? '15-minute candles'
+                        : '1-minute candles'} · New York time · Hover any bar for OHLC
                 </p>
               </div>
               <div className="replay-nav">
@@ -1970,20 +2327,38 @@ function RunDetails({
                 <span className="telemetry-val mono">{phase.exited ? (selectedReplay.htf?.weekendExit ? 'Weekend cutoff' : exitLabels[selectedReplay.exitKind]) : 'Open…'}</span>
               </div>
             </div>
+            {selectedReplay.htfPivot && (
+              <div className="telemetry-tile" style={{ borderColor: 'rgba(245, 158, 11, 0.45)' }}>
+                <div>
+                  <span className="telemetry-label">Weekly pivot hit</span>
+                  <span className="telemetry-val mono" style={{ color: '#fbbf24' }}>
+                    Weekly {selectedReplay.htfPivot.pivotName} · {selectedReplay.htfPivot.reactionKind}
+                  </span>
+                  <span className="panel-sub mono">
+                    @ {fmtTradePrice(selectedReplay.htfPivot.pivotPrice, selectedReplay)}
+                  </span>
+                </div>
+                <div>
+                  <span className="telemetry-label">SL / TP anchor</span>
+                  <span className="telemetry-val mono">{selectedReplay.htfPivot.stopSource}</span>
+                  <span className="panel-sub mono">TP: {selectedReplay.htfPivot.targetName}</span>
+                </div>
+              </div>
+            )}
             <div className="telemetry-tile">
               <div>
                 <span className="telemetry-label">Entry price</span>
-                <span className="telemetry-val mono">{phase.entered ? (selectedReplay.pointMultiplier ? selectedReplay.entryPrice.toFixed(2) : `$${selectedReplay.entryPrice.toFixed(2)}`) : '—'}</span>
+                <span className="telemetry-val mono">{phase.entered ? (selectedReplay.pointMultiplier ? fmtTradePrice(selectedReplay.entryPrice, selectedReplay) : `$${selectedReplay.entryPrice.toFixed(2)}`) : '—'}</span>
               </div>
               <div>
                 <span className="telemetry-label">Exit price</span>
-                <span className="telemetry-val mono">{phase.exited ? (selectedReplay.pointMultiplier ? selectedReplay.exitPrice.toFixed(2) : `$${selectedReplay.exitPrice.toFixed(2)}`) : '—'}</span>
+                <span className="telemetry-val mono">{phase.exited ? (selectedReplay.pointMultiplier ? fmtTradePrice(selectedReplay.exitPrice, selectedReplay) : `$${selectedReplay.exitPrice.toFixed(2)}`) : '—'}</span>
               </div>
             </div>
             <div className="telemetry-tile">
               <div>
                 <span className="telemetry-label">Stop loss</span>
-                <span className="telemetry-val mono tone-red">{phase.entered ? (selectedReplay.pointMultiplier ? selectedReplay.stopPrice.toFixed(2) : `$${selectedReplay.stopPrice.toFixed(2)}`) : '—'}</span>
+                <span className="telemetry-val mono tone-red">{phase.entered ? (selectedReplay.pointMultiplier ? fmtTradePrice(selectedReplay.stopPrice, selectedReplay) : `$${selectedReplay.stopPrice.toFixed(2)}`) : '—'}</span>
               </div>
               <div>
                 <span className="telemetry-label">{selectedTotalRisk !== null && selectedReplay.shares ? 'Planned risk' : 'Risk / unit'}</span>
@@ -1998,7 +2373,7 @@ function RunDetails({
               <div>
                 <span className="telemetry-label">Target</span>
                 <span className="telemetry-val mono tone-green">
-                  {selectedReplay.targetPrice != null ? (phase.entered ? (selectedReplay.pointMultiplier ? selectedReplay.targetPrice.toFixed(2) : `$${selectedReplay.targetPrice.toFixed(2)}`) : '—') : 'None'}
+                  {selectedReplay.targetPrice != null ? (phase.entered ? (selectedReplay.pointMultiplier ? fmtTradePrice(selectedReplay.targetPrice, selectedReplay) : `$${selectedReplay.targetPrice.toFixed(2)}`) : '—') : 'None'}
                 </span>
               </div>
               <div>
@@ -2029,12 +2404,16 @@ function RunDetails({
               </div>
               <div>
                 <span className="telemetry-label">Trigger bar</span>
-                <span className="telemetry-val mono">{selectedReplay.barIntervalSeconds}s</span>
+                <span className="telemetry-val mono">
+                  {selectedReplay.barIntervalSeconds >= 60 ? `${selectedReplay.barIntervalSeconds / 60}m` : `${selectedReplay.barIntervalSeconds}s`}
+                </span>
               </div>
             </div>
           </aside>
         </div>
 
+        <details className="panel desk-details replay-details">
+        <summary>Execution details</summary>
         <div className="sequence-grid">
           <section className="panel sequence-card">
             <h3><span className="seq-bullet seq-bullet-lime" /> Trade execution</h3>
@@ -2059,7 +2438,7 @@ function RunDetails({
               </>}
             </dl>
             {phase.exited && excursion && (selectedReplay.htf?.favorableR != null
-              ? <p className="panel-sub">Best {selectedReplay.htf.favorableR.toFixed(2)}R · Worst −{selectedReplay.htf.adverseR?.toFixed(2)}R. One-second prices before costs. Unknown extremes in the fill seconds are excluded.</p>
+              ? <p className="panel-sub">Best {selectedReplay.htf.favorableR.toFixed(2)}R · Worst −{selectedReplay.htf.adverseR?.toFixed(2)}R before costs. Fill-bar extremes are excluded where their order is unknown.</p>
               : excursion.interior > 0
               ? <p className="panel-sub">Price moves use fills and complete candles between entry and exit. Extremes in the partial fill candles are excluded, so the measured moves can be smaller than the true moves.</p>
               : <p className="panel-sub">This trade closed before a complete candle formed between the fills. The chart can’t reliably estimate its intratrade extremes.</p>)}
@@ -2075,7 +2454,28 @@ function RunDetails({
                 </li>
               ))}
               {selectedReplay.htf && <HtfSequence trace={selectedReplay.htf} confirmed={selectedReplay.signalConfirmedAt!} />}
-              {selectedReplay.signalTime != null && !selectedReplay.signalKind && !selectedReplay.htf && (
+              {selectedReplay.htfPivot && <>
+                <li>
+                  <span className="seq-tag seq-tag-signal">BIAS</span>
+                  <span className="mono">{selectedReplay.htfPivot.htfMinutes === 240 ? '4H' : '1D'} {selectedReplay.htfPivot.htfBias}</span>
+                  <span>
+                    {selectedReplay.htfPivot.fibUsed !== false
+                      ? `Fib ${selectedReplay.htfPivot.fibMinPct}–${selectedReplay.htfPivot.fibMaxPct}% zone (${fmtTradePrice(selectedReplay.htfPivot.fibZoneLow, selectedReplay)}–${fmtTradePrice(selectedReplay.htfPivot.fibZoneHigh, selectedReplay)})`
+                      : 'HTF directional bias active (Fib filter off)'}
+                  </span>
+                </li>
+                <li>
+                  <span className="seq-tag" style={{ background: 'rgba(245, 158, 11, 0.2)', color: '#fbbf24' }}>PIVOT HIT</span>
+                  <span className="mono">{nyDateClock.format(selectedReplay.htfPivot.reactionAt * 1000)} NY</span>
+                  <span><strong>Weekly {selectedReplay.htfPivot.pivotName}</strong> ({fmtTradePrice(selectedReplay.htfPivot.pivotPrice, selectedReplay)}) — {selectedReplay.htfPivot.reactionKind}</span>
+                </li>
+                <li>
+                  <span className="seq-tag seq-tag-signal">M15 MSS</span>
+                  <span className="mono">{nyDateClock.format((selectedReplay.signalConfirmedAt ?? (selectedReplay.signalTime ?? 0) + 900) * 1000)} NY</span>
+                  <span>15m body closed {selectedReplay.side === 'long' ? 'above' : 'below'} {fmtTradePrice(selectedReplay.htfPivot.mssLevel, selectedReplay)}</span>
+                </li>
+              </>}
+              {selectedReplay.signalTime != null && !selectedReplay.signalKind && !selectedReplay.htf && !selectedReplay.htfPivot && (
                 <li>
                   <span className="seq-tag seq-tag-signal">SHIFT</span>
                   <span className="mono">{nyClock.format((selectedReplay.signalConfirmedAt ?? selectedReplay.signalTime + selectedReplay.barIntervalSeconds) * 1000)} NY</span>
@@ -2084,18 +2484,23 @@ function RunDetails({
               )}
               <li>
                 <span className="seq-tag seq-tag-entry">ENTRY</span>
-                <span className="mono">{(selectedReplay.htf ? nyDateClock : nyClock).format((selectedReplay.modeledEntryAt ?? selectedReplay.entryTime) * 1000)} NY</span>
-                <span>{selectedReplay.side === 'long' ? 'Long' : 'Short'} next-bar open @ {selectedReplay.pointMultiplier ? selectedReplay.entryPrice.toFixed(2) : `$${selectedReplay.entryPrice.toFixed(2)}`} (stop {selectedReplay.pointMultiplier ? selectedReplay.stopPrice.toFixed(2) : `$${selectedReplay.stopPrice.toFixed(2)}`})</span>
+                <span className="mono">{(selectedReplay.htf || selectedReplay.htfPivot ? nyDateClock : nyClock).format((selectedReplay.modeledEntryAt ?? selectedReplay.entryTime) * 1000)} NY</span>
+                <span>{selectedReplay.side === 'long' ? 'Long' : 'Short'} fill @ {selectedReplay.pointMultiplier ? fmtTradePrice(selectedReplay.entryPrice, selectedReplay) : `$${selectedReplay.entryPrice.toFixed(2)}`} (stop {selectedReplay.pointMultiplier ? fmtTradePrice(selectedReplay.stopPrice, selectedReplay) : `$${selectedReplay.stopPrice.toFixed(2)}`})</span>
               </li>
               <li>
                 <span className="seq-tag seq-tag-exit">EXIT</span>
-                <span className="mono">{(selectedReplay.htf ? nyDateClock : nyClock).format((selectedReplay.modeledExitAt ?? selectedReplay.exitTime) * 1000)} NY</span>
-                <span>{(selectedReplay.htf?.weekendExit ? 'Weekend cutoff' : exitLabels[selectedReplay.exitKind])} @ {selectedReplay.pointMultiplier ? selectedReplay.exitPrice.toFixed(2) : `$${selectedReplay.exitPrice.toFixed(2)}`} · {dollars(trade.netPnlCents)}</span>
+                <span className="mono">{(selectedReplay.htf || selectedReplay.htfPivot ? nyDateClock : nyClock).format((selectedReplay.modeledExitAt ?? selectedReplay.exitTime) * 1000)} NY</span>
+                <span>{(selectedReplay.htf?.weekendExit ? 'Weekend cutoff' : exitLabels[selectedReplay.exitKind])} @ {selectedReplay.pointMultiplier ? fmtTradePrice(selectedReplay.exitPrice, selectedReplay) : `$${selectedReplay.exitPrice.toFixed(2)}`} · {dollars(trade.netPnlCents)}</span>
               </li>
             </ol>
             {trade.reason && <p className="trade-focus-reason">{trade.reason}</p>}
           </section>
         </div>
+        </details>
+        <FillAudit key={selectedRunIndex} trade={trade} replay={selectedReplay} sourceSeconds={
+          run.sessions.find(row => row.date === entrySession(selectedReplay.modeledEntryAt ?? selectedReplay.entryTime))?.sourceBarSeconds
+          ?? (typeof strategy.parameters.executionSeconds === 'number' ? strategy.parameters.executionSeconds : null)
+        } />
       </>}
       <section className="panel trades-ledger-panel">
         <div className="panel-header trades-ledger-head">
@@ -2327,17 +2732,49 @@ function RunDetails({
             : `Nearest ${p.triggerSeconds}s swing`
       const moveLimit = typeof p.maxMoveToRange === 'number' ? Math.round(p.maxMoveToRange * 1000) / 10 : null
       const contractCode = run.historical?.request.settings.contract ?? summary.executionInstrument ?? 'Unknown'
-      const mult = typeof p.pointMultiplier === 'number' ? p.pointMultiplier : (contractCode === 'NQ' ? 20 : 2)
+      const mult = typeof p.pointMultiplier === 'number' ? p.pointMultiplier : ({ MNQ: 2, NQ: 20, ES: 50, XAUUSD: 1, EURUSD: 1000, GBPUSD: 1000 }[contractCode] ?? 2)
       const fee = run.historical?.request.settings.feeCentsPerContractPerSide
       const slipTicks = run.historical?.request.settings.slippageTicksPerSide
       const tradedCnt = scopedSessions.filter((s) => s.outcome === 'traded').length
       const skippedCnt = scopedSessions.filter((s) => s.outcome === 'skipped').length
       const unavailCnt = scopedSessions.filter((s) => s.outcome === 'unavailable').length
+      const sourceCounts = scopedSessions.reduce((counts, row) => {
+        if (row.outcome !== 'unavailable' && row.sourceBarSeconds) counts[row.sourceBarSeconds]++
+        return counts
+      }, { 1: 0, 60: 0 })
+      const missingReasons = Array.from(scopedSessions.reduce((counts, row) => {
+        if (row.outcome === 'unavailable') counts.set(row.reason, (counts.get(row.reason) ?? 0) + 1)
+        return counts
+      }, new Map<string, number>())).sort((a, b) => b[1] - a[1])
+      const roles = run.historical?.experiment?.markets
+      const paired = run.historical?.request.strategy === 'nq-es-ny-smt-reversal-v1'
       const filteredSessions = sessionFilter === 'all'
         ? scopedSessions
         : scopedSessions.filter((s) => s.outcome === sessionFilter)
 
       return <>
+        <section className="panel research-panel">
+          <h2>Markets &amp; coverage</h2>
+          <dl className="research-facts">
+            <div><dt>Signal markets</dt><dd>{roles?.signal.join(' + ') ?? (paired ? 'NQ + ES' : summary.dataInstrument ?? 'Unrecorded')}</dd></div>
+            <div><dt>Confirmation</dt><dd>{paired && (run.historical?.request.settings as { smtMode?: string } | undefined)?.smtMode === 'required'
+              ? 'ES divergence check' : 'Selected signal series'}
+              {run.historical?.request.settings.allowedRegimes && ' · prior-day NQ regime'}</dd></div>
+            <div><dt>Price series</dt><dd>{summary.dataInstrument ?? 'Unrecorded'}</dd></div>
+            <div><dt>Contract sizing</dt><dd>{summary.executionInstrument ?? 'Unrecorded'}</dd></div>
+            <div><dt>Actual coverage</dt><dd>{coverageLabel(tradedCnt + skippedCnt, unavailCnt)}</dd></div>
+            <div><dt>Recorded bar resolution</dt><dd>{sourceCounts[1] || sourceCounts[60] ? `${sourceCounts[1]} × 1s sessions · ${sourceCounts[60]} × 1m sessions` : 'Session resolution unrecorded'}</dd></div>
+          </dl>
+          {!!missingReasons.length && <details className="desk-details"><summary>Why sessions were skipped ({unavailCnt})</summary>
+            <ul className="coverage-reasons">{missingReasons.map(([reason, count]) => <li key={reason}><strong>{count}</strong> · {reason}</li>)}</ul>
+          </details>}
+          {run.historical && <details className="desk-details"><summary>Data version</summary>
+            <p className="panel-sub mono">Archive {run.historical.archiveModifiedAt} · {Math.round(run.historical.archiveSizeBytes / 1024 / 1024).toLocaleString()} MB</p>
+            {run.historical.archiveParts?.map(part => <p className="panel-sub mono" key={part.file}>{part.barSeconds}s · {part.file} · {part.version}</p>)}
+            {run.historical.regimeVersion && <p className="panel-sub mono">Regime data {run.historical.regimeVersion}</p>}
+            {run.historical.engineVersion && <p className="panel-sub mono">Replay version {run.historical.engineVersion}</p>}
+          </details>}
+        </section>
         <section className="panel rules-clean-panel">
           <div className="panel-header">
             <div className="strategy-catalog-top">
@@ -2367,7 +2804,7 @@ function RunDetails({
                   <div><dt>Min stop rule</dt><dd>{minStopSummary}</dd></div>
                   <div><dt>Profit target</dt><dd>{targetLabel}</dd></div>
                   <div><dt>Time exit</dt><dd className="mono">{String(p.timedExit ?? '09:55')} NY (1st print in min)</dd></div>
-                  <div><dt>Fill priority</dt><dd>1s OHLC · stop wins intrabar tie</dd></div>
+                  <div><dt>Fill priority</dt><dd>Source OHLC · stop wins intrabar tie</dd></div>
                 </dl>
               </div>
 
@@ -2462,7 +2899,7 @@ function RunDetails({
                 <td className={`num mono nowrap ${session.outcome !== 'unavailable' ? (cents > 0 ? 'tone-green' : cents < 0 ? 'tone-red' : '') : 'muted'}`}>
                   {session.outcome === 'unavailable' ? '—' : dollars(cents)}
                 </td>
-                <td className="panel-sub">{session.reason}</td>
+                <td className="panel-sub">{session.sourceBarSeconds ? `${session.sourceBarSeconds === 60 ? '1m' : '1s'} · ` : ''}{session.reason}</td>
               </tr>
             })}</tbody>
           </table></div>

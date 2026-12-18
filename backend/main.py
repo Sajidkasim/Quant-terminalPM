@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import BoundedSemaphore
+from typing import Optional
 
 from pydantic import ValidationError
 
@@ -33,6 +34,17 @@ from .models import (
     DataSourceCreate,
     DeskState,
     StrategyCreate,
+)
+from .portfolio import PortfolioSimulateRequest, PortfolioSimulateResponse, simulate_portfolio
+from .quote_sample import QuoteSample, find_quote
+from .research_plans import LockExperimentRequest, ResearchPlan, list_experiments, lock_experiment, prepared_experiment
+from .research_loop import (
+    ResearchEvaluateRequest,
+    ResearchLogResponse,
+    audit_all_runs,
+    delete_experiment,
+    evaluate_and_log,
+    get_research_log,
 )
 
 SIMULATION_SLOT = BoundedSemaphore(1)
@@ -230,11 +242,15 @@ def list_backtests(request: Request) -> list[RunSummary]:
 
 @app.post("/api/backtests", response_model=BacktestDetail, status_code=201)
 def save_backtest(request: Request, payload: BacktestCreate) -> BacktestDetail:
+    if payload.historical and payload.historical.experiment:
+        raise DomainError(422, "invalid_experiment_import", "Save a replay draft to record a locked experiment result.")
     return _store(request).save_backtest(payload)
 
 
 @app.post("/api/backtests/import", response_model=BacktestDetail, status_code=201)
 def import_backtest(request: Request, payload: BacktestImport) -> BacktestDetail:
+    if payload.historical and payload.historical.experiment:
+        raise DomainError(422, "invalid_experiment_import", "A CSV cannot supply a locked experiment result.")
     try:
         config = payload.model_dump(exclude={"tradeCsv"})
         run = BacktestCreate(**dict(config, pnlBasis="net"), trades=parse_trade_csv(payload.tradeCsv))
@@ -248,6 +264,12 @@ def import_backtest(request: Request, payload: BacktestImport) -> BacktestDetail
 @app.get("/api/backtests/options", response_model=BacktestOptions)
 def backtest_options(request: Request) -> BacktestOptions:
     return build_options(_store(request))
+
+
+@app.get("/api/execution/quote", response_model=Optional[QuoteSample])
+def execution_quote(request: Request, contract: str = Query(max_length=12),
+                    at: int = Query(ge=5, le=4_102_444_800)):
+    return find_quote(_store(request).data_roots, contract, at)
 
 
 @app.get("/api/backtests/blueprint")
@@ -297,6 +319,24 @@ def backtest_job(job_id: str) -> HistoricalJob:
     return BACKTEST_JOBS.get(job_id)
 
 
+@app.get("/api/research/plans", response_model=list[ResearchPlan])
+def research_plans(request: Request) -> list[ResearchPlan]:
+    return list_experiments(_store(request))
+
+
+@app.post("/api/research/plans", response_model=ResearchPlan, status_code=201)
+def create_research_plan(request: Request, payload: LockExperimentRequest) -> ResearchPlan:
+    return lock_experiment(_store(request), payload)
+
+
+@app.post("/api/research/plans/{plan_id}/run", response_model=HistoricalJob, status_code=202)
+def run_research_plan(request: Request, plan_id: str, background: BackgroundTasks) -> HistoricalJob:
+    plan, archive = prepared_experiment(_store(request), plan_id)
+    job = BACKTEST_JOBS.enqueue(plan_id)
+    background.add_task(BACKTEST_JOBS.execute, archive, plan.request, job.id, plan.baseline, plan.experiment, plan.regimeVersion)
+    return job
+
+
 @app.get("/api/backtests/drafts", response_model=list[RunSummary])
 def list_backtest_drafts() -> list[RunSummary]:
     return BACKTEST_JOBS.list_drafts()
@@ -316,11 +356,12 @@ def _serialize_detail(detail: BacktestDetail, include_replay: bool, *, status_co
     if include_replay:
         return detail
     data = detail.model_dump(mode="json", exclude={
-        "trades": {"__all__": {"replay": {"bars": True, "keyBars": True, "structureBars": True, "indicators": {"vwap"}}}},
+        "trades": {"__all__": {"replay": {"bars": True, "macroEsBars": True, "keyBars": True, "structureBars": True, "indicators": {"vwap"}}}},
     })
     for trade in data.get("trades", []):
         if trade.get("replay") is not None:
             trade["replay"]["bars"] = []
+            trade["replay"]["macroEsBars"] = []
             trade["replay"]["keyBars"] = []
             trade["replay"]["structureBars"] = []
             if trade["replay"].get("indicators") is not None:
@@ -376,7 +417,7 @@ def read_backtest_trade_replay(request: Request, run_id: str, trade_index: int) 
 
 @app.get("/api/backtests/{run_id}/diagnostics", response_model=DiagnosticContext)
 def backtest_diagnostics(request: Request, run_id: str) -> DiagnosticContext:
-    return diagnostic_context(_store(request).get_backtest(run_id))
+    return diagnostic_context(_store(request).get_backtest_for_diagnostics(run_id))
 
 
 @app.delete("/api/backtests/{run_id}", response_model=list[RunSummary])
@@ -404,3 +445,32 @@ def monte_carlo(request: Request, run_id: str, settings: SimulationRequest) -> S
         return result
     finally:
         SIMULATION_SLOT.release()
+
+
+# --- Multi-Bot Portfolio Simulator & Guardrailed Research Loop ---
+
+
+@app.post("/api/portfolio/simulate", response_model=PortfolioSimulateResponse)
+def portfolio_simulate(request: Request, payload: PortfolioSimulateRequest) -> PortfolioSimulateResponse:
+    return simulate_portfolio(_store(request), payload)
+
+
+@app.get("/api/research/log", response_model=ResearchLogResponse)
+def research_log(request: Request) -> ResearchLogResponse:
+    return get_research_log(_store(request))
+
+
+@app.post("/api/research/evaluate", response_model=ResearchLogResponse)
+def research_evaluate(request: Request, payload: ResearchEvaluateRequest) -> ResearchLogResponse:
+    return evaluate_and_log(_store(request), payload)
+
+
+@app.post("/api/research/audit-all", response_model=ResearchLogResponse)
+def research_audit_all(request: Request) -> ResearchLogResponse:
+    return audit_all_runs(_store(request))
+
+
+@app.delete("/api/research/log/{exp_id}", response_model=ResearchLogResponse)
+def research_delete(request: Request, exp_id: str) -> ResearchLogResponse:
+    return delete_experiment(_store(request), exp_id)
+

@@ -13,6 +13,53 @@ from backend.nq_structure_shift import (
 
 
 class AnalysisTests(unittest.TestCase):
+    def test_hybrid_archive_only_supplies_minute_only_months_to_minute_runs(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from backend.backtest_jobs import DatasetOption, LocalArchive, MonthCoverage, pick_archive
+        from backend.db import DomainError
+
+        dataset_id = "a" * 64
+        covered = MonthCoverage(month="2025-03", coverage="in-range")
+        archive = LocalArchive(Path("seconds"), DatasetOption(
+            id=dataset_id, label="NQ", dataContracts=["NQ"], months=[covered],
+            secondMonths=[covered.model_copy(update={"coverage": "outside-range"})],
+            archiveSizeBytes=100, archiveModifiedAt="1",
+        ), fallback=Path("minutes"))
+        self.assertEqual(choose_data_contract(["ES", "NQ"], "MNQ", True), "NQ")
+        with patch("backend.backtest_jobs.local_archives", return_value={dataset_id: archive}):
+            for interval in (15, 30, 60):
+                request = HistoricalRunRequest(datasetId=dataset_id, months=["2025-03"],
+                                               settings=OpeningSettings(contract="NQ", triggerSeconds=interval))
+                if interval == 60:
+                    self.assertIs(pick_archive(None, request), archive)
+                else:
+                    with self.assertRaises(DomainError) as error:
+                        pick_archive(None, request)
+                    self.assertEqual(error.exception.code, "backtest_month_unavailable")
+
+    def test_minute_fallback_replaces_the_session_without_mixing_bars(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from backend.nq_structure_shift import replay_sessions
+
+        day = date(2025, 3, 10)
+        primary_path, fallback_path = Path("seconds"), Path("minutes")
+        bar = Bar(100, 102, 99, 101)
+        seconds = (day, {1: bar}, "", "NQH5", None, "")
+        minute_data = (day, {0: bar, 60: bar}, "", "NQH5", None, "")
+        for candidate, expected in [(minute_data, (minute_data, 60)),
+                                    ((day, {0: bar}, "", "NQH5", None, ""), (seconds, 1)),
+                                    ((day, {0: bar, 60: bar}, "", "NQM5", None, ""), (seconds, 1))]:
+            with patch("backend.nq_structure_shift.archive_header"), patch(
+                "backend.nq_structure_shift.read_sessions", side_effect=[(row for row in [seconds]),
+                                                                        (row for row in [candidate])],
+            ):
+                rows = list(replay_sessions(primary_path, [day], OpeningSettings(triggerSeconds=60),
+                                            SimpleNamespace(schema="ohlcv-1s"), fallback=fallback_path))
+            self.assertEqual(rows, [expected])
+
     def test_job_reports_phases_and_retains_progress_on_failure(self):
         from pathlib import Path
         from unittest.mock import patch
@@ -442,7 +489,7 @@ class StructureShiftTests(unittest.TestCase):
                                    open=px, high=px, low=px, close=px, volume=7)
         raw = [msg(second, 110 if second == close_at - 60 else 100) for second in range(open_at, close_at, 60)]
         raw.extend([msg(close_at, 999), msg(epoch(day, 9 * 60 + 30), 105)])
-        header = SimpleNamespace(stype_in="parent", symbols=["NQ.FUT"])
+        header = SimpleNamespace(stype_in="parent", symbols=["NQ.FUT"], schema="ohlcv-1s")
         settings = OpeningSettings(contract="NQ", showPriorPivots=True)
 
         def read(records, today_id):

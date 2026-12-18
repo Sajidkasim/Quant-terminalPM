@@ -1,4 +1,5 @@
-import type { ClosedTrade, OpeningSettings, SavedBacktest } from './types'
+import type { ClosedTrade, DiagnosticContext, OpeningSettings, SavedBacktest } from './types'
+import { REGIME_META, REGIME_ORDER } from './backtestDiagnostics.ts'
 
 const nyDay = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -227,6 +228,39 @@ export function studyMetrics(items: StudyTrade[]) {
     withoutBest: items.length > 1 && best ? net - best.trade.netPnlCents : null }
 }
 
+const macroClock = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
+
+export function macroWindows(extended: boolean) {
+  return extended ? [['09:45', '10:15'], ['10:45', '11:15']] as const
+    : [['09:50', '10:10'], ['10:50', '11:10']] as const
+}
+
+export function compareMacroWindows(trades: ClosedTrade[], extended = false) {
+  const windows = macroWindows(extended).map(([start, end]) => ({ start, end, trades: [] as StudyTrade[] }))
+  let unassigned = 0
+  trades.forEach((trade, index) => {
+    const entry = trade.replay?.modeledEntryAt ?? trade.replay?.entryTime
+    const clock = entry == null ? '' : macroClock.format(entry * 1000)
+    const window = windows.find(({ start, end }) => start <= clock && clock < end)
+    if (window) window.trades.push({ trade, index })
+    else unassigned++
+  })
+  const rows = windows.map(({ start, end, trades: group }) => {
+    group.sort((a, b) => Date.parse(a.trade.closedAt) - Date.parse(b.trade.closedAt))
+    const { net, drawdown, wins, count } = studyMetrics(group)
+    return {
+      start, label: `${start}–${end}`, net, drawdown, count,
+      winRate: count ? 100 * wins / count : null,
+      average: count ? net / count : null,
+      targets: group.filter(({ trade }) => trade.replay?.exitKind === 'target').length,
+      breakevens: group.filter(({ trade }) => trade.replay?.exitKind === 'breakeven').length,
+    }
+  })
+  return { rows, unassigned }
+}
+
 export function groupStudy(items: StudyTrade[], by: StudyGroup) {
   const groups = new Map<string, StudyTrade[]>()
   for (const item of items) {
@@ -241,8 +275,9 @@ export function groupStudy(items: StudyTrade[], by: StudyGroup) {
 export function costStress(run: SavedBacktest) {
   const settings = run.historical?.request.settings
   if (!settings || run.pnlBasis !== 'net') return null
-  const multiplier = { MNQ: 2, NQ: 20 }[settings.contract]
-  const tickCents = multiplier * 25
+  const multiplier = { MNQ: 2, NQ: 20, ES: 50, XAUUSD: 1, EURUSD: 1000, GBPUSD: 1000 }[settings.contract]
+  const tickCents = { MNQ: 50, NQ: 500, ES: 1250, XAUUSD: 10, EURUSD: 10, GBPUSD: 10 }[settings.contract]
+  if (!multiplier || !tickCents) return null
   const sideCostCents = settings.feeCentsPerContractPerSide + settings.slippageTicksPerSide * tickCents
   let contracts = 0
   let currentNetCents = 0
@@ -260,7 +295,7 @@ export function costStress(run: SavedBacktest) {
 
 export function runSettings(run: SavedBacktest): Record<string, unknown> {
   const source = run.historical ?? run.legacyQqq
-  if (run.historical && 'keyMinutes' in run.historical.request.settings) {
+  if (run.historical && ('keyMinutes' in run.historical.request.settings || 'tpMode' in run.historical.request.settings || 'macroStart' in run.historical.request.settings || 'htfMinutes' in run.historical.request.settings)) {
     return { strategyVersion: run.strategy.version, engine: run.historical.request.engine, ...run.historical.request.settings }
   }
   return source ? { strategyVersion: run.strategy.version, engine: source.request.engine,
@@ -283,9 +318,18 @@ const settingLabels: Record<string, string> = {
   triggerSeconds: 'Trigger (seconds)', minRewardRisk: 'Minimum reward / risk', entryStart: 'Entry start (NY)',
   entryEnd: 'Entry end (NY)', stopReference: 'Stop reference (NY)', timedExit: 'Time exit (NY)', engine: 'Engine', contract: 'Execution contract',
   entryConfirmation: 'Entry confirmation', feeCentsPerContractPerSide: 'Fee (cents/contract/side)',
+  sessionTimezone: 'Session timezone', asiaStart: 'Asia start', asiaEnd: 'Asia end',
+  londonStart: 'London start', londonEnd: 'London end', pivotLength: 'Swing pivot length',
+  ifvgLookback: 'IFVG lookback (bars)', tpMode: 'Take profit mode',
+  stopBufferTicks: 'Stop buffer (ticks)', oneTradePerSession: '1 trade per session',
   slippageTicksPerSide: 'Slippage (ticks/side)', showSessionVwap: 'Show VWAP on chart',
   vwapMaxDistancePoints: 'VWAP distance filter (pts)', showPriorPivots: 'Show pivots on chart',
   pivotLevel: 'Prior-session level', pivotMaxDistancePoints: 'Prior-session distance filter (pts)',
+  allowedRegimes: 'Market regime gate',
+  htfMinutes: 'HTF bias timeframe (min)', htfSwingStrength: 'HTF swing strength',
+  m15PivotLength: 'M15 MSS pivot length', entryMode: 'MSS entry mode', retracePct: 'MSS retracement (%)', retraceMaxBars: 'MSS retrace wait (M15 bars)', requireFib: 'Require Fib retracement', fibMinPct: 'Fib min retracement (%)', fibMaxPct: 'Fib max retracement (%)',
+  pivotReaction: 'Weekly pivot reaction', pivotLookbackBars: 'Pivot & Fib lookback (M15 bars)',
+  pivotSnapPct: 'SL pivot snap (%)', holdMode: 'Holding mode',
 }
 export const settingLabel = (key: string) => settingLabels[key] ?? key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, letter => letter.toUpperCase())
 
@@ -294,7 +338,7 @@ const reviewSettings: readonly (keyof OpeningSettings)[] = [
   'stopReference', 'stopBufferTicks', 'targetMode', 'targetRangePercent', 'minRewardRisk',
   'minStopPoints', 'minStopMode', 'maxStopPoints', 'maxStopRangeMultiple', 'minTargetPoints',
   'maxMoveToRange', 'breakevenAtR', 'timedExit', 'showSessionVwap', 'vwapMaxDistancePoints',
-  'showPriorPivots', 'pivotLevel', 'pivotMaxDistancePoints', 'postExitMinutes',
+  'showPriorPivots', 'pivotLevel', 'pivotMaxDistancePoints', 'allowedRegimes', 'postExitMinutes',
 ]
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 const dollars = (cents: number) => money.format(cents / 100)
@@ -318,17 +362,20 @@ function legacyReviewSettings(values: Record<string, unknown>): Record<string, n
 }
 
 // Imported names, notes, paths and arbitrary parameters are intentionally excluded.
-function reviewRun(run: SavedBacktest, heading: string): string[] {
+function reviewRun(run: SavedBacktest, heading: string, context?: DiagnosticContext): string[] {
   const { summary, historical, legacyQqq, metrics } = run
   const snapshot = historical ?? legacyQqq
-  const code = (value: unknown) => ['NQ', 'MNQ', 'QQQ'].find((symbol) => symbol === value) ?? 'Unknown'
+  const code = (value: unknown) => ['NQ', 'MNQ', 'ES', 'QQQ', 'XAUUSD', 'EURUSD', 'GBPUSD'].find((symbol) => symbol === value) ?? 'Unknown'
   const price = code(summary.dataInstrument)
   const sizing = code(summary.executionInstrument)
   const instrumentMode = [price, sizing].includes('Unknown') ? 'proxy status unknown' : price === sizing ? 'native' : 'proxy'
   const basis = run.pnlBasis === 'unknown' ? 'P&L (cost basis unknown)' : `${run.pnlBasis === 'net' ? 'Net' : 'Gross'} P&L`
   const settings = historical?.request.settings
-  const version = ['nq-htf-precision-v1', 'nq-opening-structure-shift-v1', 'nq-1120-structure-shift-v1', 'qqq-opening-structure-shift-v1']
-    .find((value) => value === snapshot?.request.strategy) ?? 'Unknown'
+  const version = [
+    'nq-htf-pivot-m15-v1', 'nq-asia-london-reversal-v1', 'nq-htf-precision-v1',
+    'nq-opening-structure-shift-v1', 'nq-1120-structure-shift-v1', 'nq-ny-macro-reversal-v1',
+    'nq-es-ny-smt-reversal-v1', 'nq-rejection-quadrant-v1', 'qqq-opening-structure-shift-v1',
+  ].find((value) => value === snapshot?.request.strategy) ?? 'Unknown'
   const notes = [
     `## ${heading}`,
     `- Strategy version ${version} · engine ${snapshot?.request.engine ?? 'unknown'}.`,
@@ -412,7 +459,7 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
       const avgSize = sizes.reduce((sum, v) => sum + v, 0) / sizes.length
       const minSize = Math.min(...sizes)
       const maxSize = Math.max(...sizes)
-      const maxCap = settings?.maxContracts ?? null
+      const maxCap = settings && 'maxContracts' in settings ? settings.maxContracts : null
       const capText = maxCap != null
         ? (() => {
             const capped = sizes.filter((sz) => sz >= maxCap).length
@@ -427,12 +474,46 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
         .map(([yr, row]) => `${yr}: ${row.n}t (${(100 * row.w / row.n).toFixed(1)}% WR${hasGross ? `, gross ${signedDollars(row.gross)}` : ''}, net ${signedDollars(row.net)})`)
       notes.push(`- Yearly breakdown · ${yearParts.join(' | ')}.`)
     }
+    if (context?.regimeStatus === 'ready' && context.regimes && context.regimes.length > 0) {
+      const byDate = new Map(context.regimes.map((row) => [row.date, row]))
+      const rMap = new Map(REGIME_ORDER.map((code) => [code, { n: 0, w: 0, net: 0, winSum: 0, lossSum: 0 }]))
+      const bMap = { bull: { n: 0, w: 0, net: 0 }, bear: { n: 0, w: 0, net: 0 } }
+      let matched = 0
+      for (const trade of run.trades) {
+        const day = (trade.sessionDate ?? trade.closedAt).slice(0, 10)
+        const reg = byDate.get(day)
+        if (!reg) continue
+        matched += 1
+        const r = rMap.get(reg.regime)!
+        r.n += 1
+        if (trade.netPnlCents > 0) { r.w += 1; r.winSum += trade.netPnlCents }
+        else if (trade.netPnlCents < 0) r.lossSum -= trade.netPnlCents
+        r.net += trade.netPnlCents
+        const b = bMap[reg.bias]
+        b.n += 1
+        if (trade.netPnlCents > 0) b.w += 1
+        b.net += trade.netPnlCents
+      }
+      if (matched > 0) {
+        const regParts = REGIME_ORDER.map((code) => {
+          const r = rMap.get(code)!
+          if (!r.n) return `${REGIME_META[code].label}: 0t`
+          const pf = r.lossSum > 0 ? (r.winSum / r.lossSum).toFixed(2) : (r.winSum > 0 ? '∞' : '0.00')
+          return `${REGIME_META[code].label}: ${r.n}t (${(100 * r.w / r.n).toFixed(1)}% WR, PF ${pf}, net ${signedDollars(r.net)})`
+        })
+        notes.push(`- Market regime (4-box, prior-day NQ, matched ${matched}/${run.trades.length}) · ${regParts.join(' | ')}.`)
+        const biasParts = (['bull', 'bear'] as const)
+          .filter((k) => bMap[k].n > 0)
+          .map((k) => `${k === 'bull' ? 'Bull' : 'Bear'} ${bMap[k].n}t (${(100 * bMap[k].w / bMap[k].n).toFixed(1)}% WR, net ${signedDollars(bMap[k].net)})`)
+        if (biasParts.length) notes.push(`- Daily trend bias (20d prior NQ) · ${biasParts.join(' · ')}.`)
+      }
+    }
   }
   if (settings) {
-    notes.push(`- Risk sizing ${settings.sizingMode === 'risk_percent' ? `${settings.riskPercent}% of ${money.format(settings.accountSizeUsd)}` : `${settings.contracts} fixed contracts`} · max contracts ${recorded(settings.maxContracts)}.`)
+    notes.push(`- Risk sizing ${settings.sizingMode === 'risk_percent' ? `${settings.riskPercent}% of ${money.format(settings.accountSizeUsd)}` : `${settings.contracts} fixed contracts`} · max contracts ${recorded('maxContracts' in settings ? settings.maxContracts : null)}.`)
     notes.push(`- Fee ${dollars(settings.feeCentsPerContractPerSide)} and slippage ${settings.slippageTicksPerSide} ticks per contract per side.`)
     const values = runSettings(run)
-    notes.push(`- Settings (times NY) ${('keyMinutes' in settings ? Object.keys(settings) : reviewSettings).map((key) => `${key}=${recorded(values[key])}`).join(', ')}.`)
+    notes.push(`- Settings ${('keyMinutes' in settings || 'macroStart' in settings || 'tpMode' in settings || 'htfMinutes' in settings ? Object.keys(settings) : reviewSettings).map((key) => `${key}=${recorded(values[key])}`).join(', ')}.`)
   } else if (legacyQqq) {
     const { sizingMode, accountSizeUsd, riskPercent, shares, buyingPowerUsd, feeCentsPerOrder,
       slippageCentsPerSharePerSide, ...rules } = legacyReviewSettings(legacyQqq.request.settings)
@@ -462,6 +543,55 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
         study.reached.map((count, i) => `${i + 1}R reached on ${count}`).join(', ') + '.')
     }
   }
+  if (settings && 'tpMode' in settings) {
+    const byConf = new Map<string, { n: number; w: number; net: number; winSum: number; lossSum: number }>()
+    for (const trade of run.trades) {
+      const kind = trade.replay?.asiaLondon?.confirmationKind
+      if (!kind) continue
+      const row = byConf.get(kind) ?? { n: 0, w: 0, net: 0, winSum: 0, lossSum: 0 }
+      row.n += 1
+      if (trade.netPnlCents > 0) { row.w += 1; row.winSum += trade.netPnlCents }
+      else if (trade.netPnlCents < 0) row.lossSum -= trade.netPnlCents
+      row.net += trade.netPnlCents
+      byConf.set(kind, row)
+    }
+    if (byConf.size > 0) {
+      const parts = Array.from(byConf.entries())
+        .sort((a, b) => (b[1].w / b[1].n) - (a[1].w / a[1].n) || b[1].net - a[1].net)
+        .map(([kind, r]) => {
+          const pf = r.lossSum > 0 ? (r.winSum / r.lossSum).toFixed(2) : (r.winSum > 0 ? '∞' : '0.00')
+          return `${kind}: ${r.n}t (${(100 * r.w / r.n).toFixed(1)}% WR, PF ${pf}, net ${signedDollars(r.net)})`
+        })
+      notes.push(`- Confirmation breakdown · ${parts.join(' | ')}.`)
+    }
+  }
+  if (settings && 'htfMinutes' in settings) {
+    const agg = (extract: (t: ClosedTrade) => string | undefined) => {
+      const m = new Map<string, { n: number; w: number; net: number; winSum: number; lossSum: number }>()
+      for (const trade of run.trades) {
+        const key = extract(trade)
+        if (!key) continue
+        const row = m.get(key) ?? { n: 0, w: 0, net: 0, winSum: 0, lossSum: 0 }
+        row.n += 1
+        if (trade.netPnlCents > 0) { row.w += 1; row.winSum += trade.netPnlCents }
+        else if (trade.netPnlCents < 0) row.lossSum -= trade.netPnlCents
+        row.net += trade.netPnlCents
+        m.set(key, row)
+      }
+      return Array.from(m.entries())
+        .sort((a, b) => b[1].n - a[1].n)
+        .map(([k, r]) => {
+          const pf = r.lossSum > 0 ? (r.winSum / r.lossSum).toFixed(2) : (r.winSum > 0 ? '∞' : '0.00')
+          return `${k}: ${r.n}t (${(100 * r.w / r.n).toFixed(1)}% WR, PF ${pf}, net ${signedDollars(r.net)})`
+        })
+    }
+    const reactParts = agg((t) => t.replay?.htfPivot?.reactionKind)
+    if (reactParts.length) notes.push(`- Pivot reaction breakdown · ${reactParts.join(' | ')}.`)
+    const stopParts = agg((t) => t.replay?.htfPivot?.stopSource.startsWith('Weekly ') ? 'Weekly Pivot Snap' : t.replay?.htfPivot?.stopSource)
+    if (stopParts.length) notes.push(`- Stop-loss source breakdown · ${stopParts.join(' | ')}.`)
+    const tgtParts = agg((t) => t.replay?.htfPivot?.targetName)
+    if (tgtParts.length) notes.push(`- Target breakdown · ${tgtParts.join(' | ')}.`)
+  }
   const stress = costStress(run)
   if (stress) {
     notes.push(`- Slippage stress (fixed fills and sizes) +1 tick/side ${dollars(stress.currentNetCents - stress.extraTickCents)}, +2 ticks/side ${dollars(stress.currentNetCents - 2 * stress.extraTickCents)}. Break-even extra ticks/side ${stress.breakEvenTicks?.toFixed(3) ?? 'not applicable'}.`)
@@ -469,8 +599,8 @@ function reviewRun(run: SavedBacktest, heading: string): string[] {
   return notes
 }
 
-export function buildAiReview(run: SavedBacktest, baseline?: SavedBacktest): string {
-  const lines = ['# Primus backtest review', '', ...reviewRun(run, 'Selected run')]
+export function buildAiReview(run: SavedBacktest, baseline?: SavedBacktest, context?: DiagnosticContext): string {
+  const lines = ['# Primus backtest review', '', ...reviewRun(run, 'Selected run', context)]
   if (baseline) {
     lines.push('', ...reviewRun(baseline, baseline.summary.saved === false ? 'Draft baseline' : 'Saved baseline'), '', '## Selected minus baseline')
     if (baseline.historical && run.historical) {

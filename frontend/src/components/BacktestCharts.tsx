@@ -4,7 +4,7 @@ import {
   type IChartApi, type IPriceLine, type ISeriesApi, type SeriesMarker, type Time, type UTCTimestamp,
 } from 'lightweight-charts'
 import { PIVOT_LABELS, formatUsd } from '../format'
-import type { ClosedTrade, PivotLevel, ReplayBar, TradeReplay } from '../types'
+import type { ClosedTrade, MacroSweepTrace, PivotLevel, ReplayBar, TradeReplay } from '../types'
 
 const SPEED_KEY = 'primus-replay-speed-ms'
 const MIN_MS = 100
@@ -367,6 +367,48 @@ export type HtfTimeframeHint = {
   entryMinutes: number
 }
 
+function sweepMarkers(trace: MacroSweepTrace, market: 'nq' | 'es', times: Set<number>): SeriesMarker<Time>[] {
+  const info = trace[market]
+  const position = trace.side === 'high' ? 'aboveBar' : 'belowBar'
+  const color = '#fbbf24'
+  const markers: SeriesMarker<Time>[] = []
+  if (times.has(info.levelAt)) markers.push({
+    time: info.levelAt as UTCTimestamp, position, color, shape: 'circle', text: `Prior ${trace.side}`,
+  })
+  if (times.has(trace.sweepAt)) markers.push({
+    time: trace.sweepAt as UTCTimestamp, position, color, shape: 'square',
+    text: `${market.toUpperCase()} ${info.swept ? 'sweep' : 'held'}`,
+  })
+  return markers
+}
+
+function EsSweepChart({ bars, trace }: { bars: ReplayBar[]; trace: MacroSweepTrace }) {
+  const container = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!container.current) return
+    const { chart, dispose } = createDeskChart(container.current)
+    const formatTime = (time: Time) => typeof time === 'number' ? nyTime.format(time * 1000) : String(time)
+    chart.applyOptions({
+      localization: { timeFormatter: formatTime },
+      timeScale: { timeVisible: true, secondsVisible: false, minBarSpacing: 0.4, tickMarkFormatter: formatTime },
+    })
+    const candles = chart.addSeries(CandlestickSeries, {
+      upColor: '#34d399', downColor: '#fb7185', wickUpColor: '#34d399', wickDownColor: '#fb7185',
+      borderVisible: false, priceLineVisible: false,
+    })
+    candles.setData(bars.map(bar => ({ ...bar, time: bar.time as UTCTimestamp })))
+    candles.createPriceLine({
+      price: trace.es.level, title: `ES prior ${trace.side}`, color: '#fbbf24', lineStyle: LineStyle.Dotted, lineWidth: 1,
+    })
+    createSeriesMarkers(candles, sweepMarkers(trace, 'es', new Set(bars.map(bar => bar.time))))
+    chart.timeScale().fitContent()
+    return dispose
+  }, [bars, trace])
+  return <div className="chart-canvas-frame">
+    <div className="backtest-chart trade-candles" ref={container} role="img" aria-label="Full-day ES candles with the sweep reference" />
+  </div>
+}
+
 export function TradeChart({
   replay,
   netPnlCents,
@@ -385,19 +427,37 @@ export function TradeChart({
   const baseInterval = replay.barIntervalSeconds
   const isSubMinute = baseInterval < 60
   const h = replay.htf ?? null
+  const macroSweep = replay.macroSweep
+  const quadrant = replay.quadrant
+  const asiaLondon = replay.asiaLondon ?? null
+  const htfPivot = replay.htfPivot ?? null
 
-  const keySec = h ? (h.keyMinutes ?? htfTimeframes?.keyMinutes ?? 60) * 60 : null
+  const isFxPrice = replay.entryPrice < 20
+  const isGoldPrice = !isFxPrice && replay.pointMultiplier === 1
+  const priceDecimals = isFxPrice ? 5 : isGoldPrice ? 3 : 2
+  const priceFmt = useMemo(
+    () => new Intl.NumberFormat('en-US', { minimumFractionDigits: priceDecimals, maximumFractionDigits: priceDecimals }),
+    [priceDecimals],
+  )
+  const formatDist = (dist: number) =>
+    isFxPrice ? `${(dist * 10000).toFixed(1)}pip` : isGoldPrice ? `$${dist.toFixed(2)}` : `${dist.toFixed(2)}pt`
+  const unitTag = replay.pointMultiplier === 1 ? 'oz' : replay.pointMultiplier === 1000 ? 'μlot' : replay.pointMultiplier ? 'ct' : 'sh'
+
+  const keySec = h ? (h.keyMinutes ?? htfTimeframes?.keyMinutes ?? 60) * 60 : htfPivot ? htfPivot.htfMinutes * 60 : null
   const structSec = h ? (h.structureMinutes ?? htfTimeframes?.structureMinutes ?? 5) * 60 : null
   const entrySec = h ? (h.entrySeconds ?? Math.round((htfTimeframes?.entryMinutes ?? 1) * 60)) : baseInterval
 
   const htfIntervals = useMemo(() => {
+    if (htfPivot && keySec) {
+      return replay.keyBars && replay.keyBars.length > 0 ? [baseInterval, keySec] : null
+    }
     if (!h || !keySec || !structSec) return null
     const set = new Set<number>([baseInterval, entrySec, structSec, keySec])
     if (entrySec < 900 && keySec > 900) set.add(900) // handy 15m scan view
     if (entrySec < 300 && structSec > 300) set.add(300) // handy 5m scan view
     if (baseInterval < 60) set.add(60)
     return [...set].filter((s) => s >= baseInterval).sort((a, b) => a - b)
-  }, [h, baseInterval, entrySec, structSec, keySec])
+  }, [h, htfPivot, replay.keyBars, baseInterval, entrySec, structSec, keySec])
 
   const defaultInterval = h ? Math.max(baseInterval, Math.min(entrySec, structSec ?? entrySec)) : baseInterval
   const [selectedInterval, setSelectedInterval] = useState<number>(defaultInterval)
@@ -410,12 +470,19 @@ export function TradeChart({
   const [showKey, setShowKey] = useState(true)
   const [showLeg, setShowLeg] = useState(false)
   const [showGap, setShowGap] = useState(false)
+  const [showEs, setShowEs] = useState(false)
 
   const bucketSeconds = htfIntervals
     ? (htfIntervals.includes(selectedInterval) ? selectedInterval : defaultInterval)
     : (isSubMinute && selectedInterval === 60 ? 60 : baseInterval)
 
   const bars = useMemo(() => {
+    if (htfPivot) {
+      if (keySec && bucketSeconds === keySec && replay.keyBars && replay.keyBars.length > 0) {
+        return replay.keyBars
+      }
+      return replay.bars
+    }
     if (h) {
       if (keySec && bucketSeconds === keySec && replay.keyBars && replay.keyBars.length > 0) {
         return replay.keyBars
@@ -430,7 +497,7 @@ export function TradeChart({
       return aggregateBars(replay.bars, bucketSeconds)
     }
     return isSubMinute && bucketSeconds === 60 ? aggregateBars(replay.bars, 60) : replay.bars
-  }, [h, replay.bars, replay.keyBars, replay.structureBars, baseInterval, isSubMinute, bucketSeconds, keySec, structSec])
+  }, [h, htfPivot, replay.bars, replay.keyBars, replay.structureBars, baseInterval, isSubMinute, bucketSeconds, keySec, structSec])
 
   useEffect(() => {
     const map = new Map<number, ReplayBar>()
@@ -527,19 +594,25 @@ export function TradeChart({
         secondsVisible: showSeconds,
         tickMarkFormatter: formatTime,
         barSpacing: showSeconds ? 8 : 16,
-        minBarSpacing: 2,
+        minBarSpacing: macroSweep ? 0.4 : 2,
         rightOffset: 6,
       },
     })
+    const chartPriceFormat = {
+      type: 'price' as const,
+      precision: priceDecimals,
+      minMove: isFxPrice ? 0.00001 : isGoldPrice ? 0.001 : 0.25,
+    }
     const keyZone = chart.addSeries(BaselineSeries, {
-      baseValue: { type: 'price', price: h?.levelLow ?? replay.entryPrice },
-      topFillColor1: 'rgba(234, 179, 8, 0.22)',
-      topFillColor2: 'rgba(234, 179, 8, 0.08)',
-      topLineColor: 'rgba(234, 179, 8, 0.72)',
+      baseValue: { type: 'price', price: h?.levelLow ?? htfPivot?.fibZoneLow ?? replay.entryPrice },
+      topFillColor1: htfPivot ? 'rgba(167, 139, 250, 0.20)' : 'rgba(234, 179, 8, 0.22)',
+      topFillColor2: htfPivot ? 'rgba(167, 139, 250, 0.06)' : 'rgba(234, 179, 8, 0.08)',
+      topLineColor: htfPivot ? 'rgba(167, 139, 250, 0.65)' : 'rgba(234, 179, 8, 0.72)',
       lineWidth: 1,
       bottomFillColor1: 'rgba(234, 179, 8, 0)',
       bottomFillColor2: 'rgba(234, 179, 8, 0)',
       bottomLineColor: 'rgba(234, 179, 8, 0)',
+      priceFormat: chartPriceFormat,
       priceLineVisible: false,
       lastValueVisible: false,
       crosshairMarkerVisible: false,
@@ -553,6 +626,7 @@ export function TradeChart({
       bottomFillColor1: isLong ? 'rgba(52, 211, 153, 0)' : 'rgba(52, 211, 153, 0.08)',
       bottomFillColor2: isLong ? 'rgba(52, 211, 153, 0)' : 'rgba(52, 211, 153, 0.24)',
       bottomLineColor: isLong ? 'rgba(52, 211, 153, 0)' : 'rgba(52, 211, 153, 0.82)',
+      priceFormat: chartPriceFormat,
       priceLineVisible: false,
       lastValueVisible: false,
       crosshairMarkerVisible: false,
@@ -566,24 +640,26 @@ export function TradeChart({
       bottomFillColor1: isLong ? 'rgba(251, 113, 133, 0.09)' : 'rgba(251, 113, 133, 0)',
       bottomFillColor2: isLong ? 'rgba(251, 113, 133, 0.25)' : 'rgba(251, 113, 133, 0)',
       bottomLineColor: isLong ? 'rgba(251, 113, 133, 0.82)' : 'rgba(251, 113, 133, 0)',
+      priceFormat: chartPriceFormat,
       priceLineVisible: false,
       lastValueVisible: false,
       crosshairMarkerVisible: false,
     })
     const series = chart.addSeries(CandlestickSeries, {
       upColor: '#34d399', downColor: '#fb7185', wickUpColor: '#34d399', wickDownColor: '#fb7185',
-      borderVisible: false, priceLineVisible: false, lastValueVisible: true,
+      borderVisible: false, priceLineVisible: false, lastValueVisible: true, priceFormat: chartPriceFormat,
     })
     const connector = chart.addSeries(LineSeries, {
       color: '#c8f169',
       lineWidth: 2,
       lineStyle: LineStyle.Dashed,
+      priceFormat: chartPriceFormat,
       priceLineVisible: false,
       lastValueVisible: false,
       crosshairMarkerVisible: false,
     })
     const vwap = chart.addSeries(LineSeries, {
-      color: '#a78bfa', lineWidth: 2, title: 'VWAP', priceLineVisible: false, lastValueVisible: false,
+      color: '#a78bfa', lineWidth: 2, title: 'VWAP', priceFormat: chartPriceFormat, priceLineVisible: false, lastValueVisible: false,
     })
     chart.subscribeCrosshairMove((param) => {
       if (typeof param.time === 'number') {
@@ -595,7 +671,7 @@ export function TradeChart({
     })
     instance.current = { chart, keyZone, rewardZone, riskZone, series, connector, vwap, markers: createSeriesMarkers(series) }
     return () => { instance.current = null; dispose() }
-  }, [clock, showSeconds, isLong, replay.entryPrice, h?.levelLow])
+  }, [clock, showSeconds, isLong, replay.entryPrice, h?.levelLow, htfPivot?.fibZoneLow, priceDecimals, isFxPrice, isGoldPrice])
 
   useEffect(() => {
     instance.current?.vwap.setData(showVwap ? vwapPoints.filter((point) => point.time <= timestamp) : [])
@@ -613,6 +689,121 @@ export function TradeChart({
       if (instance.current === ref) lines.forEach((line) => ref.series.removePriceLine(line))
     }
   }, [clock, showSeconds, isLong, replay.entryPrice, showPivots, indicators])
+
+  const macroSwing = replay.macroSwing
+  useEffect(() => {
+    const ref = instance.current
+    if (!ref || !htfPivot) return
+    const lines: IPriceLine[] = []
+    const span = Math.max(
+      Math.abs(replay.entryPrice - replay.stopPrice),
+      replay.targetPrice != null ? Math.abs(replay.targetPrice - replay.entryPrice) : 0,
+      Math.abs(htfPivot.fibZoneHigh - htfPivot.fibZoneLow),
+    )
+    const minVisible = Math.min(replay.entryPrice, replay.stopPrice, replay.targetPrice ?? replay.entryPrice, htfPivot.fibZoneLow) - span * 2
+    const maxVisible = Math.max(replay.entryPrice, replay.stopPrice, replay.targetPrice ?? replay.entryPrice, htfPivot.fibZoneHigh) + span * 2
+    for (const [name, pVal] of Object.entries(htfPivot.weeklyPivots)) {
+      const isActive = name === htfPivot.pivotName
+      if (!isActive && name !== 'P' && (pVal < minVisible || pVal > maxVisible)) continue
+      lines.push(ref.series.createPriceLine({
+        price: pVal,
+        title: isActive ? `★ HIT: Weekly ${name} (${htfPivot.reactionKind})` : `Weekly ${name}`,
+        color: isActive ? '#f59e0b' : name === 'P' ? '#fbbf24' : '#64748b',
+        lineStyle: isActive ? LineStyle.Dashed : LineStyle.Dotted,
+        lineWidth: isActive ? 2 : 1,
+      }))
+    }
+    if (showKey && htfPivot.fibUsed !== false) {
+      lines.push(ref.series.createPriceLine({
+        price: htfPivot.fibZoneHigh,
+        title: `Fib ${htfPivot.htfBias === 'bullish' ? htfPivot.fibMinPct : htfPivot.fibMaxPct}%`,
+        color: '#a78bfa',
+        lineStyle: LineStyle.Dotted,
+        lineWidth: 1,
+      }))
+      lines.push(ref.series.createPriceLine({
+        price: htfPivot.fibZoneLow,
+        title: `Fib ${htfPivot.htfBias === 'bullish' ? htfPivot.fibMaxPct : htfPivot.fibMinPct}%`,
+        color: '#a78bfa',
+        lineStyle: LineStyle.Dotted,
+        lineWidth: 1,
+      }))
+    }
+    lines.push(ref.series.createPriceLine({
+      price: htfPivot.mssLevel,
+      title: 'M15 MSS',
+      color: '#60a5fa',
+      lineStyle: LineStyle.Dotted,
+      lineWidth: 1,
+    }))
+    return () => {
+      if (instance.current === ref) lines.forEach(line => ref.series.removePriceLine(line))
+    }
+  }, [clock, showSeconds, isLong, replay.entryPrice, replay.stopPrice, replay.targetPrice, htfPivot, showKey])
+
+  useEffect(() => {
+    const ref = instance.current
+    if (!ref || !asiaLondon) return
+    const lines: IPriceLine[] = [
+      ref.series.createPriceLine({
+        price: asiaLondon.asiaHigh, title: 'Asia High', color: '#f59e0b', lineStyle: LineStyle.Dotted, lineWidth: 1,
+      }),
+      ref.series.createPriceLine({
+        price: asiaLondon.asiaLow, title: 'Asia Low', color: '#f59e0b', lineStyle: LineStyle.Dotted, lineWidth: 1,
+      }),
+      ref.series.createPriceLine({
+        price: asiaLondon.confirmationLevel, title: `${asiaLondon.confirmationKind} level`, color: '#60a5fa', lineStyle: LineStyle.Dotted, lineWidth: 1,
+      }),
+    ]
+    if (asiaLondon.tpMode === 'both_50_50' && asiaLondon.tp2Price != null) {
+      lines.push(ref.series.createPriceLine({
+        price: asiaLondon.tp1Price, title: `TP1 1:2 (${asiaLondon.tp1Qty ?? ''}ct)`, color: '#34d399', lineStyle: LineStyle.Dashed, lineWidth: 1,
+      }))
+    }
+    return () => {
+      if (instance.current === ref) lines.forEach(line => ref.series.removePriceLine(line))
+    }
+  }, [clock, showSeconds, isLong, replay.entryPrice, asiaLondon])
+  useEffect(() => {
+    const ref = instance.current
+    if (!ref || !quadrant) return
+    const levels = [
+      { values: quadrant.lower, label: 'Lower quadrant', color: '#a78bfa' },
+      { values: quadrant.upper, label: 'Upper quadrant', color: '#38bdf8' },
+    ]
+    const lines = levels.flatMap(({ values, label, color }) =>
+      values.map((value, i) => ref.series.createPriceLine({
+        price: value, title: i ? label : '', color, lineStyle: LineStyle.Dotted, lineWidth: 1,
+      })),
+    )
+    return () => {
+      if (instance.current === ref) lines.forEach(line => ref.series.removePriceLine(line))
+    }
+  }, [clock, showSeconds, isLong, replay.entryPrice, quadrant])
+  const sweepKnown = !!macroSweep && timestamp >= macroSweep.sweepAt
+  useEffect(() => {
+    const ref = instance.current
+    if (!ref || !macroSweep || !sweepKnown) return
+    const line = ref.series.createPriceLine({
+      price: macroSweep.nq.level, title: `NQ prior ${macroSweep.side}`, color: '#fbbf24',
+      lineStyle: LineStyle.Dotted, lineWidth: 1,
+    })
+    return () => {
+      if (instance.current === ref) ref.series.removePriceLine(line)
+    }
+  }, [clock, showSeconds, isLong, replay.entryPrice, macroSweep, sweepKnown])
+  const macroSwingKnown = !!macroSwing && timestamp + bucketSeconds >= macroSwing.confirmedAt
+  useEffect(() => {
+    const ref = instance.current
+    if (!ref || !macroSwing || !macroSwingKnown) return
+    const line = ref.series.createPriceLine({
+      price: macroSwing.price, title: isLong ? 'Swing high' : 'Swing low',
+      color: '#60a5fa', lineStyle: LineStyle.Dotted, lineWidth: 1,
+    })
+    return () => {
+      if (instance.current === ref) ref.series.removePriceLine(line)
+    }
+  }, [clock, showSeconds, isLong, replay.entryPrice, macroSwing, macroSwingKnown])
 
   const known = !!h && timestamp + bucketSeconds > h.knownAt
   const shifted = !!h && timestamp + bucketSeconds >= h.structureAt
@@ -664,6 +855,8 @@ export function TradeChart({
       } else {
         ref.keyZone.setData([])
       }
+    } else if (htfPivot && htfPivot.fibUsed !== false && showKey && htfPivot.fibZoneHigh > htfPivot.fibZoneLow && visibleBars.length >= 2) {
+      ref.keyZone.setData(visibleBars.map((bar) => ({ time: bar.time as UTCTimestamp, value: htfPivot.fibZoneHigh })))
     } else {
       ref.keyZone.setData([])
     }
@@ -715,7 +908,41 @@ export function TradeChart({
 
     const markerTimes = new Set(visibleBars.map((bar) => bar.time))
     const markers: SeriesMarker<Time>[] = []
-    const isKeyView = !!(h && keySec && bucketSeconds >= keySec)
+    if (macroSweep && sweepKnown) markers.push(...sweepMarkers(macroSweep, 'nq', markerTimes))
+    if (asiaLondon && markerTimes.has(asiaLondon.sweepAt)) markers.push({
+      time: asiaLondon.sweepAt as UTCTimestamp,
+      position: asiaLondon.sweptSide === 'high' ? 'aboveBar' : 'belowBar',
+      color: '#f59e0b',
+      shape: 'circle',
+      text: `Asia ${asiaLondon.sweptSide} sweep`,
+    })
+    if (asiaLondon?.tp1ExitAt != null) {
+      const tp1Aligned = resolveTime(asiaLondon.tp1ExitAt)
+      if (markerTimes.has(tp1Aligned) && tp1Aligned !== exitAligned) markers.push({
+        time: tp1Aligned as UTCTimestamp,
+        position: isLong ? 'aboveBar' : 'belowBar',
+        color: '#34d399',
+        shape: 'circle',
+        size: 1,
+        text: `TP1 1:2 (${asiaLondon.tp1Qty ?? ''}ct)`,
+      })
+    }
+    if (quadrant && markerTimes.has(quadrant.tapAt)) markers.push({
+      time: quadrant.tapAt as UTCTimestamp, position: isLong ? 'belowBar' : 'aboveBar',
+      color: '#a78bfa', shape: 'circle', text: `${quadrant.touchedZone === 'upper' ? 'Upper' : 'Lower'} quadrant tap`,
+    })
+    if (htfPivot) {
+      const reactAligned = resolveTime(htfPivot.reactionAt)
+      if (markerTimes.has(reactAligned)) markers.push({
+        time: reactAligned as UTCTimestamp,
+        position: isLong ? 'belowBar' : 'aboveBar',
+        color: '#f59e0b',
+        shape: 'circle',
+        size: 1,
+        text: `HIT · Weekly ${htfPivot.pivotName} (${htfPivot.reactionKind})`,
+      })
+    }
+    const isKeyView = !!((h || htfPivot) && keySec && bucketSeconds >= keySec)
     if (replay.htf) {
       const ht = replay.htf
       const originTs = ht.levelOriginAt ?? (ht.knownAt - (keySec ?? 3600))
@@ -754,14 +981,14 @@ export function TradeChart({
     if (!isKeyView && signalAligned != null && timestamp >= signalAligned && markerTimes.has(signalAligned) && replay.htf?.fillMode !== 'limit') {
       markers.push({
         time: signalAligned as UTCTimestamp, position: isLong ? 'aboveBar' : 'belowBar',
-        color: '#60a5fa', shape: 'square', size: 1, text: replay.htf?.entryModel ?? replay.signalKind ?? 'SHIFT',
+        color: '#60a5fa', shape: 'square', size: 1, text: htfPivot ? 'M15 MSS' : asiaLondon ? `1m ${asiaLondon.confirmationKind} close` : (quadrant?.confirmation ?? (macroSwing ? 'MSS close' : replay.htf?.entryModel ?? replay.signalKind ?? 'SHIFT')),
       })
     }
     if (entered && markerTimes.has(entryAligned)) {
       markers.push({
         time: entryAligned as UTCTimestamp, position: isLong ? 'belowBar' : 'aboveBar',
         color: '#c8f169', shape: isLong ? 'arrowUp' : 'arrowDown', size: 2,
-        text: `${isLong ? 'LONG' : 'SHORT'} ${replay.htf?.fillMode === 'limit' ? 'LIMIT ' : ''}${price.format(replay.entryPrice)}`,
+        text: `${isLong ? 'LONG' : 'SHORT'} ${replay.htf?.fillMode === 'limit' ? 'LIMIT ' : ''}${priceFmt.format(replay.entryPrice)}`,
       })
     }
     if (exited && markerTimes.has(exitAligned)) {
@@ -792,7 +1019,7 @@ export function TradeChart({
       const unitMult = (replay.shares ?? 1) * (replay.pointMultiplier ?? 1)
       const stopPts = Math.abs(replay.entryPrice - replay.stopPrice)
       const stopUsd = stopPts * unitMult
-      const qtyLabel = replay.shares ? ` · ${replay.shares} ${replay.pointMultiplier ? 'ct' : 'sh'}` : ''
+      const qtyLabel = replay.shares ? ` · ${replay.shares} ${unitTag}` : ''
       ref.entry = ref.series.createPriceLine({
         price: replay.entryPrice,
         title: `ENTRY${qtyLabel}`,
@@ -802,7 +1029,7 @@ export function TradeChart({
       })
       ref.stop = ref.series.createPriceLine({
         price: replay.stopPrice,
-        title: `STOP -${stopPts.toFixed(2)}pt (-${formatUsd(stopUsd)})`,
+        title: `${htfPivot ? `STOP (${htfPivot.stopSource})` : 'STOP'} -${formatDist(stopPts)} (-${formatUsd(stopUsd)})`,
         color: '#fb7185',
         lineStyle: LineStyle.Dashed,
         lineWidth: 2,
@@ -812,7 +1039,7 @@ export function TradeChart({
         const tgtUsd = tgtPts * unitMult
         ref.target = ref.series.createPriceLine({
           price: replay.targetPrice,
-          title: `TARGET +${tgtPts.toFixed(2)}pt (+${formatUsd(tgtUsd)})`,
+          title: `${htfPivot ? `TARGET (${htfPivot.targetName})` : 'TARGET'} +${formatDist(tgtPts)} (+${formatUsd(tgtUsd)})`,
           color: '#34d399',
           lineStyle: LineStyle.Dashed,
           lineWidth: 2,
@@ -828,7 +1055,7 @@ export function TradeChart({
         })
       }
     }
-  }, [bars, safeCursor, timestamp, entered, exited, isLong, exitLabel, entryAligned, exitAligned, signalAligned, replay.htf, h, showKey, keySec, keyTfLabel, structTfLabel, bucketSeconds, replay.signalKind, replay.entryPrice, replay.stopPrice, replay.targetPrice, replay.exitPrice, replay.exitKind, replay.shares, replay.pointMultiplier, netPnlCents])
+  }, [bars, safeCursor, timestamp, entered, exited, isLong, exitLabel, entryAligned, exitAligned, signalAligned, replay.htf, h, htfPivot, showKey, keySec, keyTfLabel, structTfLabel, bucketSeconds, macroSwing, macroSweep, sweepKnown, quadrant, replay.signalKind, replay.entryPrice, replay.stopPrice, replay.targetPrice, replay.exitPrice, replay.exitKind, replay.shares, replay.pointMultiplier, netPnlCents, priceFmt, unitTag])
 
   useEffect(() => {
     const ref = instance.current
@@ -917,6 +1144,9 @@ export function TradeChart({
   }
 
   const tfRoleTag = (sec: number) => {
+    if (htfPivot) {
+      return sec === keySec ? 'Bias' : 'MSS/Entry'
+    }
     if (!h) return ''
     if (sec === keySec) return 'Key'
     if (sec === structSec && sec === entrySec) return 'Shift/Entry'
@@ -930,33 +1160,143 @@ export function TradeChart({
       <div className="bracket-gauge" aria-label="Trade bracket position from stop to target">
         <div className="bracket-gauge-row mono">
           <span className="bracket-tag bracket-tag-stop">
-            STOP <strong>{price.format(replay.stopPrice)}</strong> ({stopDist.toFixed(2)}pt)
+            STOP <strong>{priceFmt.format(replay.stopPrice)}</strong> ({formatDist(stopDist)})
           </span>
           <span className="bracket-tag bracket-tag-entry">
-            {isLong ? '▲ LONG' : '▼ SHORT'} <strong>{price.format(replay.entryPrice)}</strong>
+            {isLong ? '▲ LONG' : '▼ SHORT'} <strong>{priceFmt.format(replay.entryPrice)}</strong>
           </span>
           {exited && (
             <span className={`bracket-tag bracket-tag-${exitTone}`}>
-              {exitLabel.toUpperCase()} <strong>{price.format(replay.exitPrice)}</strong>
+              {exitLabel.toUpperCase()} <strong>{priceFmt.format(replay.exitPrice)}</strong>
               {netPnlCents != null && ` (${netPnlCents > 0 ? '+' : ''}${formatUsd(netPnlCents / 100)})`}
             </span>
           )}
           {replay.targetPrice != null && (
             <span className="bracket-tag bracket-tag-target">
-              TARGET <strong>{price.format(replay.targetPrice)}</strong> (+{targetDist.toFixed(2)}pt)
+              TARGET <strong>{priceFmt.format(replay.targetPrice)}</strong> (+{formatDist(targetDist)})
             </span>
           )}
         </div>
         <div className="bracket-bar">
           <div className="bracket-bar-risk" style={{ width: `${entryPct}%` }} />
           <div className="bracket-bar-reward" style={{ left: `${entryPct}%`, width: `${100 - entryPct}%` }} />
-          <span className="bracket-pin bracket-pin-entry" style={{ left: `${entryPct}%` }} title={`Entry ${price.format(replay.entryPrice)}`} />
+          <span className="bracket-pin bracket-pin-entry" style={{ left: `${entryPct}%` }} title={`Entry ${priceFmt.format(replay.entryPrice)}`} />
           {exited && (
             <span className={`bracket-pin bracket-pin-exit bracket-pin-${exitTone}`} style={{ left: `${exitPct}%` }}
-              title={`${exitLabel} ${price.format(replay.exitPrice)}`} />
+              title={`${exitLabel} ${priceFmt.format(replay.exitPrice)}`} />
           )}
         </div>
       </div>
+
+      {htfPivot && <>
+        <div className="htf-story" role="group" aria-label="HTF Weekly Pivot setup stages">
+          <button type="button" className={`htf-stage-chip${keySec && bucketSeconds === keySec ? ' active' : ''}`}
+            onClick={() => keySec && focusEvent(htfPivot.reactionAt, keySec, true)}>
+            <span className="htf-stage-kicker">01 · {htfPivot.htfMinutes === 240 ? '4H' : '1D'} BIAS</span>
+            <strong>{htfPivot.htfBias === 'bullish' ? 'Bullish BOS' : 'Bearish BOS'}</strong>
+            <span className="mono">{priceFmt.format(htfPivot.legLow)}–{priceFmt.format(htfPivot.legHigh)}</span>
+          </button>
+          {htfPivot.fibUsed !== false && (
+            <button type="button" className={`htf-stage-chip${showKey ? ' active' : ''}`}
+              onClick={() => setShowKey((prev) => !prev)}>
+              <span className="htf-stage-kicker">02 · FIB {htfPivot.fibMinPct}–{htfPivot.fibMaxPct}%</span>
+              <strong>{priceFmt.format(htfPivot.fibZoneLow)}–{priceFmt.format(htfPivot.fibZoneHigh)}</strong>
+              <span className="mono">{showKey ? 'Zone shown' : 'Click to show'}</span>
+            </button>
+          )}
+          <button type="button" className="htf-stage-chip active"
+            style={{ borderColor: '#f59e0b' }}
+            onClick={() => focusEvent(htfPivot.reactionAt, baseInterval, true)}>
+            <span className="htf-stage-kicker" style={{ color: '#f59e0b' }}>{htfPivot.fibUsed !== false ? '03' : '02'} · PIVOT HIT · WEEKLY {htfPivot.pivotName}</span>
+            <strong>{htfPivot.reactionKind} @ {priceFmt.format(htfPivot.pivotPrice)}</strong>
+            <span className="mono">{nyDateTime.format(htfPivot.reactionAt * 1000)} NY</span>
+          </button>
+          <button type="button" className={`htf-stage-chip${bucketSeconds === baseInterval ? ' active' : ''}`}
+            onClick={() => focusEvent(replay.modeledEntryAt ?? replay.entryTime, baseInterval, true)}>
+            <span className="htf-stage-kicker">{htfPivot.fibUsed !== false ? '04' : '03'} · M15 MSS → {htfPivot.targetName}</span>
+            <strong>SL: {htfPivot.stopSource}</strong>
+            <span className="mono">MSS {priceFmt.format(htfPivot.mssLevel)}</span>
+          </button>
+        </div>
+        {Object.keys(htfPivot.weeklyPivots).length > 0 && (
+          <div className="replay-indicators" aria-label="Weekly pivot levels ladder">
+            <div className="row-actions mono" style={{ flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              <span className="panel-sub" style={{ marginRight: 4 }}>Weekly pivots:</span>
+              {(['R3', 'R2', 'R1', 'P', 'S1', 'S2', 'S3'] as const).map((lvl) => {
+                const pVal = htfPivot.weeklyPivots[lvl]
+                if (pVal == null) return null
+                const isHit = lvl === htfPivot.pivotName
+                const isSl = htfPivot.stopSource === `Weekly ${lvl} pivot`
+                const isTp = htfPivot.targetName === `Weekly ${lvl}`
+                return (
+                  <span
+                    key={lvl}
+                    className="mini-chip"
+                    style={
+                      isHit
+                        ? { borderColor: '#f59e0b', background: 'rgba(245, 158, 11, 0.16)', color: '#fbbf24', fontWeight: 700 }
+                        : isTp
+                          ? { borderColor: '#34d399', color: '#34d399' }
+                          : isSl
+                            ? { borderColor: '#fb7185', color: '#fb7185' }
+                            : { opacity: 0.7 }
+                    }
+                  >
+                    {isHit ? `★ ${lvl} HIT` : lvl} {priceFmt.format(pVal)}
+                    {isHit ? ` (${htfPivot.reactionKind})` : ''}
+                    {isSl ? ' · SL' : ''}
+                    {isTp ? ' · TP' : ''}
+                  </span>
+                )
+              })}
+            </div>
+          </div>
+        )}
+      </>}
+
+      {quadrant && <section className="replay-indicators" aria-label="Rejection wick context">
+        <div className="row-actions">
+          <strong>{quadrant.keyMinutes === 1440 ? 'Daily' : '4-hour'} rejection wick</strong>
+          <span className="panel-sub">Candle closed {nyDateTime.format(quadrant.wickKnownAt * 1000)} NY</span>
+          {jump('Quadrant tap', quadrant.tapAt)}
+        </div>
+        <p className="field-hint mono">Wick base {price.format(quadrant.base)} · Tip {price.format(quadrant.tip)}
+          {timestamp >= quadrant.tapAt && ` · ${quadrant.touchedZone} band tapped at ${nyTime.format(quadrant.tapAt * 1000)} NY`}
+          {entered && ` · ${quadrant.confirmation} · Stop swing ${price.format(quadrant.swingPrice)}`}
+        </p>
+      </section>}
+      {macroSweep && <section className="replay-indicators" aria-label="Sweep context">
+        <div className="row-actions">
+          <button className="btn btn-ghost btn-xs" type="button" onClick={() => {
+            setPlaying(false)
+            setCursor(last)
+            setZoomMode('session')
+            requestAnimationFrame(() => instance.current?.chart.timeScale().fitContent())
+          }}>Full day</button>
+          <button className="btn btn-ghost btn-xs" type="button"
+            onClick={() => focusEvent(macroSweep.sweepAt, undefined, true)}>Jump to sweep</button>
+          {!!replay.macroEsBars?.length && <button className="btn btn-ghost btn-xs" type="button"
+            aria-pressed={showEs && safeCursor === last} onClick={() => {
+              if (showEs && safeCursor === last) setShowEs(false)
+              else {
+                setPlaying(false)
+                setCursor(last)
+                setShowEs(true)
+              }
+            }}>{showEs && safeCursor === last ? 'Hide ES chart' : 'Show ES chart'}</button>}
+          <span className="panel-sub">{nyTime.format(macroSweep.rangeStart * 1000)}–{nyTime.format(macroSweep.rangeEnd * 1000)} NY</span>
+        </div>
+        {sweepKnown && <div className="mono">
+          <p className="field-hint">Sweep of the running {macroSweep.side} at {nyTime.format(macroSweep.sweepAt * 1000)} NY</p>
+          {(['nq', 'es'] as const).map(market => {
+            const info = macroSweep[market]
+            return <p key={market} className="field-hint">
+              <strong>{market.toUpperCase()} {info.swept ? 'swept' : 'held'}</strong> {price.format(info.level)}
+              {' · '}formed at {nyTime.format(info.levelAt * 1000)} NY · sweep-minute wick {price.format(info.wick)}
+            </p>
+          })}
+        </div>}
+      </section>}
 
       {h && <div className="htf-story" role="group" aria-label="HTF setup stages">
         <button type="button" className={`htf-stage-chip${bucketSeconds === keySec ? ' active' : ''}`}
@@ -1060,10 +1400,10 @@ export function TradeChart({
 
         <div className="ohlc-ticker mono" aria-live="off">
           <span className="ohlc-time">{clock.format(displayBar.time * 1000)} NY</span>
-          <span><em>O</em> {price.format(displayBar.open)}</span>
-          <span><em>H</em> {price.format(displayBar.high)}</span>
-          <span><em>L</em> {price.format(displayBar.low)}</span>
-          <span className={barUp ? 'tone-green' : 'tone-red'}><em>C</em> {price.format(displayBar.close)}</span>
+          <span><em>O</em> {priceFmt.format(displayBar.open)}</span>
+          <span><em>H</em> {priceFmt.format(displayBar.high)}</span>
+          <span><em>L</em> {priceFmt.format(displayBar.low)}</span>
+          <span className={barUp ? 'tone-green' : 'tone-red'}><em>C</em> {priceFmt.format(displayBar.close)}</span>
         </div>
       </div>
 
@@ -1092,6 +1432,8 @@ export function TradeChart({
         <div className="backtest-chart trade-candles" ref={container} role="img"
           aria-label={`${showSeconds ? `${baseInterval}-second` : formatIntervalLabel(bucketSeconds)} candles with trade levels and fills`} />
       </div>
+      {showEs && macroSweep && safeCursor === last && !!replay.macroEsBars?.length &&
+        <EsSweepChart bars={replay.macroEsBars} trace={macroSweep} />}
       {h && keySec && bucketSeconds >= keySec && (!replay.keyBars || replay.keyBars.length === 0) && bars.length <= 4 && (
         <p className="field-hint">
           This saved run was recorded before multi-timeframe candle history was added ({bars.length} {keyTfLabel} {bars.length === 1 ? 'bar' : 'bars'} available from its 1m replay). Run a fresh backtest to see full {keyTfLabel} and {structTfLabel} setup candles before the tap.

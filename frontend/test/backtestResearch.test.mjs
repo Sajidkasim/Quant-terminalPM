@@ -1,9 +1,27 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildAiReview, compareSessions, costStress, htfReport } from '../src/backtestResearch.ts'
+import { buildAiReview, compareMacroWindows, compareSessions, costStress, htfReport } from '../src/backtestResearch.ts'
 
 const pnl = (closedAt, netPnlCents) => ({ closedAt, netPnlCents, symbol: 'NQ', replay: null })
 const session = (date, outcome) => ({ date, outcome })
+
+test('macro comparison assigns by New York entry time and uses close order for drawdown', () => {
+  const second = value => Date.parse(value) / 1000
+  const trade = (entry, exit, net, exitKind, modeledEntryAt) => ({
+    ...pnl(exit, net),
+    replay: { entryTime: second(entry), modeledEntryAt: modeledEntryAt ? second(modeledEntryAt) : null, exitKind },
+  })
+  const earlyWin = trade('2026-03-10T13:50:00Z', '2026-03-10T15:25:00Z', 400, 'target')
+  const earlyBreakEven = trade('2026-01-08T14:52:00Z', '2026-01-08T17:30:00Z', -20, 'breakeven')
+  const lateLoss = trade('2026-01-08T15:49:45Z', '2026-01-08T16:20:00Z', -200, 'stop', '2026-01-08T15:50:02Z')
+  const upperBoundary = trade('2026-03-10T15:10:00Z', '2026-03-10T16:00:00Z', 100, 'timed')
+  const { rows: [early, late], unassigned } = compareMacroWindows([earlyWin, lateLoss, earlyBreakEven, upperBoundary])
+  assert.equal(unassigned, 1)
+  assert.deepEqual([early.count, early.net, early.average, early.winRate, early.drawdown, early.targets, early.breakevens],
+    [2, 380, 190, 50, 20, 1, 1])
+  assert.deepEqual([late.count, late.net, late.drawdown, late.winRate], [1, -200, 200, 0])
+  assert.equal(compareMacroWindows([earlyWin]).rows[1].winRate, null)
+})
 
 test('shared date deltas reconcile separately from differing coverage and reverse on swap', () => {
   const baseline = { pnlBasis: 'net', trades: [pnl('2026-01-07T01:00:00Z', 300), pnl('2026-01-08T15:00:00Z', 500)],

@@ -13,7 +13,7 @@ from typing import Annotated, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from .execution_model import ExitKind
-from .historical_bars import NY
+from .historical_bars import NY, PRICE_SCALE
 
 MAX_TRADES = 25000
 MAX_SESSIONS = 10000
@@ -41,8 +41,56 @@ def minute_of_day(clock: str) -> int:
 
 Clock = Annotated[str, StringConstraints(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
 Month = Annotated[str, StringConstraints(pattern=r"^20\d{2}-(?:0[1-9]|1[0-2])$")]
-ContractCode = Literal["MNQ", "NQ"]
-CONTRACT_MULTIPLIERS: dict[str, int] = {"MNQ": 2, "NQ": 20}
+ContractCode = Literal["MNQ", "NQ", "ES", "XAUUSD", "EURUSD", "GBPUSD"]
+SPOT_CONTRACTS: tuple[str, ...] = ("XAUUSD", "EURUSD", "GBPUSD")
+CONTRACT_MULTIPLIERS: dict[str, int] = {
+    "MNQ": 2,
+    "NQ": 20,
+    "ES": 50,
+    "XAUUSD": 1,
+    "EURUSD": 1000,
+    "GBPUSD": 1000,
+}
+CONTRACT_TICK_SCALES: dict[str, int] = {
+    "MNQ": PRICE_SCALE // 4,
+    "NQ": PRICE_SCALE // 4,
+    "ES": PRICE_SCALE // 4,
+    "XAUUSD": PRICE_SCALE // 10,
+    "EURUSD": PRICE_SCALE // 10_000,
+    "GBPUSD": PRICE_SCALE // 10_000,
+}
+CONTRACT_TICK_VALUES_CENTS: dict[str, int] = {
+    "MNQ": 50,
+    "NQ": 500,
+    "ES": 1250,
+    "XAUUSD": 10,
+    "EURUSD": 10,
+    "GBPUSD": 10,
+}
+CONTRACT_PRICE_DECIMALS: dict[str, int] = {
+    "MNQ": 2,
+    "NQ": 2,
+    "ES": 2,
+    "XAUUSD": 3,
+    "EURUSD": 5,
+    "GBPUSD": 5,
+}
+CONTRACT_DEFAULT_FEES_CENTS: dict[str, int] = {
+    "MNQ": 62,
+    "NQ": 225,
+    "ES": 225,
+    "XAUUSD": 4,
+    "EURUSD": 4,
+    "GBPUSD": 4,
+}
+
+
+def tick_value_cents_for_multiplier(point_multiplier: int) -> int:
+    if point_multiplier == 1:
+        return 10
+    if point_multiplier == 1000:
+        return 10
+    return 25 * point_multiplier
 StopMode = Literal["reference_candle", "morning_extreme", "structure_swing"]
 MinStopMode = Literal["skip", "widen"]
 PivotLevel = Literal["pivot", "priorHigh", "priorLow", "r1", "s1", "r2", "s2"]
@@ -90,6 +138,35 @@ OPENING_REVERSAL = ReversalWindow("nq-opening-structure-shift-v1", "Opening Reve
 LATE_MORNING_REVERSAL = ReversalWindow("nq-1120-structure-shift-v1", "11:20 Reversal", "11:10", "11:20", "reference range")
 
 
+REGIME_CODES: tuple[str, ...] = ("low_vol_trend", "high_vol_trend", "low_vol_chop", "high_vol_chop")
+REGIME_SHORT_LABELS: dict[str, str] = {
+    "low_vol_trend": "Low-Vol Trend",
+    "high_vol_trend": "High-Vol Trend",
+    "low_vol_chop": "Low-Vol Chop",
+    "high_vol_chop": "High-Vol Chop",
+}
+
+
+def normalize_allowed_regimes(value: Optional[Union[str, list[str]]]) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = [p.strip() for p in value.split(",") if p.strip()]
+    elif isinstance(value, list):
+        parts = [p.strip() for p in value if isinstance(p, str) and p.strip()]
+    else:
+        raise ValueError("Allowed regimes must be a comma-separated list of regime codes.")
+    if not parts:
+        raise ValueError("Select at least one market regime or leave the regime gate off.")
+    invalid = [p for p in parts if p not in REGIME_CODES]
+    if invalid:
+        raise ValueError(f"Unknown market regime(s): {', '.join(invalid)}.")
+    ordered = [code for code in REGIME_CODES if code in set(parts)]
+    if len(ordered) == len(REGIME_CODES):
+        return None
+    return ",".join(ordered)
+
+
 class OpeningSettings(BacktestModel):
     contract: ContractCode = "MNQ"
     allowProxy: bool = False
@@ -125,6 +202,12 @@ class OpeningSettings(BacktestModel):
     showPriorPivots: bool = False
     pivotLevel: PivotLevel = "pivot"
     pivotMaxDistancePoints: Optional[float] = Field(default=None, ge=0, le=10000)
+    allowedRegimes: Optional[str] = None
+
+    @field_validator("allowedRegimes", mode="before")
+    @classmethod
+    def valid_opening_regimes(cls, value: Optional[Union[str, list[str]]]) -> Optional[str]:
+        return normalize_allowed_regimes(value)
 
     @property
     def uses_vwap(self) -> bool:
@@ -153,6 +236,233 @@ BacktestEngineId = Literal["primus-python", "lumibot", "lean"]
 
 
 HTF_ID = "nq-htf-precision-v1"
+QUADRANT_ID = "nq-rejection-quadrant-v1"
+MACRO_ID = "nq-ny-macro-reversal-v1"
+SMT_ID = "nq-es-ny-smt-reversal-v1"
+ASIA_LONDON_ID = "nq-asia-london-reversal-v1"
+HTF_PIVOT_ID = "nq-htf-pivot-m15-v1"
+
+
+HtfPivotReactionMode = Literal["both", "rejection", "acceptance"]
+HtfPivotTargetMode = Literal["nearest", "next_pivot", "prior_day", "prior_week", "htf_swing"]
+HtfPivotHoldMode = Literal["overnight_flat_weekend", "intraday_cash"]
+HtfPivotEntryMode = Literal["next_open", "retrace_limit"]
+
+
+class HtfPivotSettings(BacktestModel):
+    htfMinutes: Literal[240, 1440] = 240
+    htfSwingStrength: int = Field(default=2, ge=1, le=5)
+    m15PivotLength: int = Field(default=2, ge=1, le=10)
+    entryMode: HtfPivotEntryMode = "next_open"
+    retracePct: float = Field(default=38.0, ge=10.0, le=75.0)
+    retraceMaxBars: int = Field(default=8, ge=1, le=32)
+    requireFib: bool = False
+    fibMinPct: float = Field(default=62.0, ge=25.0, le=85.0)
+    fibMaxPct: float = Field(default=79.0, ge=50.0, le=95.0)
+    pivotReaction: HtfPivotReactionMode = "both"
+    pivotLookbackBars: int = Field(default=12, ge=2, le=48)
+    pivotSnapPct: int = Field(default=25, ge=0, le=100)
+    stopBufferTicks: int = Field(default=1, ge=0, le=200)
+    targetMode: HtfPivotTargetMode = "nearest"
+    minRewardRisk: float = Field(default=1.5, ge=0.5, le=10.0)
+    breakevenAtR: Optional[float] = Field(default=None, gt=0.0, le=10.0)
+    holdMode: HtfPivotHoldMode = "overnight_flat_weekend"
+    maxSessions: int = Field(default=5, ge=1, le=10)
+    weekendBufferMinutes: int = Field(default=5, ge=1, le=120)
+    direction: DirectionFilter = "both"
+    triggerSeconds: Literal[900] = 900
+    contract: ContractCode = "MNQ"
+    allowProxy: bool = True
+    postExitMinutes: int = Field(default=60, ge=0, le=240)
+    sizingMode: SizingMode = "risk_percent"
+    accountSizeUsd: int = Field(default=50_000, ge=100, le=100_000_000)
+    maxContracts: Optional[int] = Field(default=None, ge=1, le=100_000)
+    riskPercent: float = Field(default=1.0, gt=0.0, le=25.0)
+    contracts: int = Field(default=1, ge=1, le=100_000)
+    feeCentsPerContractPerSide: int = Field(default=62, ge=0, le=10_000)
+    slippageTicksPerSide: int = Field(default=1, ge=0, le=40)
+    allowedRegimes: Optional[str] = None
+
+    @field_validator("allowedRegimes", mode="before")
+    @classmethod
+    def valid_htf_pivot_regimes(cls, value: Optional[Union[str, list[str]]]) -> Optional[str]:
+        return normalize_allowed_regimes(value)
+
+    @model_validator(mode="after")
+    def valid_fib_zone(self) -> "HtfPivotSettings":
+        if self.fibMinPct >= self.fibMaxPct:
+            raise ValueError("Fibonacci minimum retracement % must be below the maximum retracement %.")
+        return self
+
+
+AsiaLondonConfirmation = Literal["mss", "ifvg", "cisd"]
+AsiaLondonTpMode = Literal["1:2", "1:3", "both_50_50"]
+
+
+class AsiaLondonSettings(BacktestModel):
+    sessionTimezone: str = Field(default="America/New_York", min_length=1, max_length=64)
+    asiaStart: Clock = "20:00"
+    asiaEnd: Clock = "02:00"
+    londonStart: Clock = "02:00"
+    londonEnd: Clock = "05:00"
+    timedExit: Clock = "16:00"
+    entryConfirmation: AsiaLondonConfirmation = "mss"
+    useMss: Optional[bool] = None
+    useIfvg: Optional[bool] = None
+    useCisd: Optional[bool] = None
+    confirmationMode: Literal["any", "two", "all"] = "any"
+    esSmtConfirm: bool = False
+    pivotLength: int = Field(default=3, ge=1, le=20)
+    ifvgLookback: int = Field(default=10, ge=1, le=60)
+    tpMode: AsiaLondonTpMode = "1:2"
+    breakevenAtR: Optional[float] = Field(default=None, gt=0.0, lt=10.0)
+    stopBufferTicks: int = Field(default=1, ge=0, le=200)
+    oneTradePerSession: bool = True
+    direction: DirectionFilter = "both"
+    triggerSeconds: Literal[60] = 60
+    contract: ContractCode = "MNQ"
+    allowProxy: bool = True
+    postExitMinutes: int = Field(default=15, ge=0, le=60)
+    sizingMode: SizingMode = "risk_percent"
+    accountSizeUsd: int = Field(default=50_000, ge=100, le=100_000_000)
+    maxContracts: Optional[int] = Field(default=10, ge=1, le=100_000)
+    riskPercent: float = Field(default=1.0, gt=0.0, le=25.0)
+    contracts: int = Field(default=2, ge=1, le=100_000)
+    feeCentsPerContractPerSide: int = Field(default=62, ge=0, le=10_000)
+    slippageTicksPerSide: int = Field(default=1, ge=0, le=40)
+    allowedRegimes: Optional[str] = None
+
+    @field_validator("allowedRegimes", mode="before")
+    @classmethod
+    def valid_asia_london_regimes(cls, value: Optional[Union[str, list[str]]]) -> Optional[str]:
+        return normalize_allowed_regimes(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def hydrate_confirmations(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if out.get("useMss") is None and out.get("useIfvg") is None and out.get("useCisd") is None:
+            single = out.get("entryConfirmation", "mss")
+            out["useMss"] = single == "mss"
+            out["useIfvg"] = single == "ifvg"
+            out["useCisd"] = single == "cisd"
+        else:
+            out["useMss"] = bool(out.get("useMss"))
+            out["useIfvg"] = bool(out.get("useIfvg"))
+            out["useCisd"] = bool(out.get("useCisd"))
+            out["entryConfirmation"] = "mss" if out["useMss"] else ("ifvg" if out["useIfvg"] else "cisd")
+        return out
+
+    @model_validator(mode="after")
+    def valid_sessions(self) -> "AsiaLondonSettings":
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo(self.sessionTimezone)
+        except (ValueError, ZoneInfoNotFoundError) as error:
+            raise ValueError("Enter a valid IANA time zone (e.g. America/New_York or Europe/London).") from error
+        asia_s = minute_of_day(self.asiaStart)
+        asia_e = minute_of_day(self.asiaEnd)
+        lon_s = minute_of_day(self.londonStart)
+        lon_e = minute_of_day(self.londonEnd)
+        exit_m = minute_of_day(self.timedExit)
+        if asia_s == asia_e:
+            raise ValueError("Asia start and end times cannot be identical.")
+        asia_s_adj = asia_s - 1440 if asia_s > asia_e else asia_s
+        if not (asia_s_adj < asia_e <= lon_s < lon_e <= exit_m):
+            raise ValueError(
+                "Session windows must be ordered: Asia start < Asia end <= London start < London end <= Time exit."
+            )
+        max_target_r = 2.0 if self.tpMode == "1:2" else 3.0
+        if self.breakevenAtR is not None and self.breakevenAtR >= max_target_r:
+            raise ValueError(
+                f"Break-even trigger ({self.breakevenAtR:g}R) must be below the final take-profit target ({max_target_r:g}R)."
+            )
+        enabled_count = int(bool(self.useMss)) + int(bool(self.useIfvg)) + int(bool(self.useCisd))
+        if enabled_count < 1:
+            raise ValueError("Select at least one entry confirmation (MSS, IFVG, or CISD).")
+        if self.confirmationMode == "two" and enabled_count < 2:
+            raise ValueError("Select at least two confirmations for the 'At least two' match rule.")
+        return self
+
+
+class MacroSettings(BacktestModel):
+    macroStart: Literal["09:45", "09:50", "10:45", "10:50", "both", "09:30"] = "09:50"
+    macroSchedule: Literal["original", "extended"] = "original"
+    smtMode: Optional[Literal["off", "required"]] = None
+    dayAnchor: Literal["cash", "futures", "20:00", "00:00"] = "cash"
+    entryModel: Literal["next_open", "fvg_retest", "pullback_fvg_retest", "displacement_fvg_retest"] = "next_open"
+    triggerSeconds: Literal[15, 30, 60] = 15
+    targetR: Literal[2, 3] = 2
+    breakevenAtR: Optional[float] = Field(default=None, gt=0, lt=3)
+    londonStart: Optional[Clock] = None
+    londonEnd: Optional[Clock] = None
+    londonTimezone: str = Field(default="Europe/London", min_length=1, max_length=64)
+    asiaStart: Optional[Clock] = None
+    asiaEnd: Optional[Clock] = None
+    timedExit: Literal["16:00"] = "16:00"
+    contract: ContractCode = "MNQ"
+    allowProxy: bool = True
+    feeCentsPerContractPerSide: int = Field(default=62, ge=0, le=10_000)
+    slippageTicksPerSide: int = Field(default=1, ge=0, le=40)
+    contracts: Literal[1] = 1
+    sizingMode: Literal["fixed_contracts", "risk_percent"] = "fixed_contracts"
+    riskPercent: Literal[1] = 1
+    accountSizeUsd: int = Field(default=50_000, ge=100, le=100_000_000)
+    allowedRegimes: Optional[str] = None
+
+    @field_validator("allowedRegimes", mode="before")
+    @classmethod
+    def valid_macro_regimes(cls, value: Optional[Union[str, list[str]]]) -> Optional[str]:
+        return normalize_allowed_regimes(value)
+
+    @model_validator(mode="after")
+    def valid_reference_windows(self) -> "MacroSettings":
+        if self.macroSchedule == "extended":
+            if self.smtMode is None or self.macroStart in ("09:50", "10:50"):
+                raise ValueError("Use the paired NQ/ES setup and select a 30-minute macro.")
+        elif self.macroStart in ("09:45", "10:45"):
+            raise ValueError("Use the extended schedule for a 30-minute macro.")
+        if self.dayAnchor == "00:00" and self.smtMode is None:
+            raise ValueError("The midnight range is available for the paired NQ/ES setup.")
+        if self.smtMode is not None and (self.triggerSeconds != 60 or self.entryModel == "next_open"):
+            raise ValueError("The NQ/ES setup uses 1-minute MSS and an FVG retest.")
+        if self.smtMode is None and self.entryModel == "displacement_fvg_retest":
+            raise ValueError("Select the paired NQ/ES setup for Displacement MSS.")
+        if self.macroStart == "09:30" and self.smtMode is None:
+            raise ValueError("The 09:30–14:00 setup requires an explicit SMT setting.")
+        if self.breakevenAtR is not None and self.breakevenAtR >= self.targetR:
+            raise ValueError("The break-even trigger must be below the profit target.")
+        if self.entryModel != "next_open" and (
+            self.dayAnchor not in ("20:00", "00:00") or self.sizingMode != "risk_percent"
+            or self.londonStart is not None or self.londonEnd is not None
+            or self.asiaStart is not None or self.asiaEnd is not None
+        ):
+            raise ValueError("Use the configured New York day range and 1% risk for the FVG retest setup.")
+        if (self.londonStart is None) != (self.londonEnd is None):
+            raise ValueError("Enter both London times or leave both blank.")
+        if self.londonStart and self.londonEnd and self.londonStart >= self.londonEnd:
+            raise ValueError("London end must follow its start.")
+        if self.londonStart:
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+            try:
+                ZoneInfo(self.londonTimezone)
+            except (ValueError, ZoneInfoNotFoundError) as error:
+                raise ValueError("Enter a valid London time zone, such as Europe/London.") from error
+        if (self.asiaStart is None) != (self.asiaEnd is None):
+            raise ValueError("Enter both Asia times or leave both blank.")
+        if self.asiaStart and self.asiaEnd:
+            asia_offsets(self.asiaStart, self.asiaEnd)
+        return self
+
+
+def asia_offsets(start: str, end: str) -> tuple[int, int]:
+    """Asia uses New York clocks, with evening hours on the preceding date."""
+    offsets = tuple((minute_of_day(clock) - (1440 if clock >= "18:00" else 0)) * 60 for clock in (start, end))
+    if not offsets[0] < offsets[1] <= (9 * 60 + 50) * 60:
+        raise ValueError("Asia hours must be ordered and end by 09:50 New York time. Times at or after 18:00 are on the previous evening.")
+    return offsets
 
 
 class HtfSettings(BacktestModel):
@@ -203,6 +513,12 @@ class HtfSettings(BacktestModel):
     contracts: int = Field(default=1, ge=1, le=1000)
     feeCentsPerContractPerSide: int = Field(default=62, ge=0, le=10_000)
     slippageTicksPerSide: int = Field(default=1, ge=0, le=40)
+    allowedRegimes: Optional[str] = None
+
+    @field_validator("allowedRegimes", mode="before")
+    @classmethod
+    def valid_htf_regimes(cls, value: Optional[Union[str, list[str]]]) -> Optional[str]:
+        return normalize_allowed_regimes(value)
 
     @field_validator("entryMinutes")
     @classmethod
@@ -241,20 +557,64 @@ class HtfSettings(BacktestModel):
         return self
 
 
+class QuadrantSettings(HtfSettings):
+    keyMinutes: Literal[240, 1440]
+    structureMinutes: Literal[1] = 1
+    entryMinutes: Literal[0.25, 0.5, 1] = 1
+    minWickPct: int = Field(ge=1, le=100)
+    minWickPoints: float = Field(default=10, ge=0.25, le=10000)
+    quadrantTarget: Literal["2r", "3r", "opposite"] = "2r"
+    requireDisplacement: Literal[True] = True
+
+    @field_validator("entryMinutes", mode="before")
+    @classmethod
+    def valid_entry_interval(cls, value: Union[int, float]) -> Union[int, float]:
+        if isinstance(value, bool) or value not in (0.25, 0.5, 1):
+            raise ValueError("Choose a 15-second, 30-second or 1-minute Quadrant confirmation.")
+        return value
+
+    @model_validator(mode="after")
+    def valid_quadrant(self) -> "QuadrantSettings":
+        if self.confirmationMode == "all" and not (self.useMss and self.useCisd and self.useIfvg):
+            raise ValueError("Select MSS, CISD and IFVG for all three confirmations.")
+        return self
+
+
 class HistoricalRunRequest(BacktestModel):
     engine: BacktestEngineId = "primus-python"
     strategy: str = Field(default="nq-opening-structure-shift-v1", min_length=1, max_length=80)
     datasetId: str = Field(pattern=r"^[a-f0-9]{64}$")
     months: list[Month] = Field(min_length=1, max_length=MAX_MONTHS)
-    settings: Union[HtfSettings, OpeningSettings] = Field(default_factory=OpeningSettings)
+    settings: Union[QuadrantSettings, HtfSettings, HtfPivotSettings, AsiaLondonSettings, MacroSettings, OpeningSettings] = Field(default_factory=OpeningSettings)
 
     @property
     def reversal_window(self) -> ReversalWindow:
         return LATE_MORNING_REVERSAL if self.strategy == LATE_MORNING_REVERSAL.strategy_id else OPENING_REVERSAL
 
+    @property
+    def permits_minute_bars(self) -> bool:
+        interval = self.settings.entry_seconds if isinstance(self.settings, HtfSettings) else self.settings.triggerSeconds
+        return self.engine == "primus-python" and interval >= 60
+
     @model_validator(mode="after")
     def validate_strategy_window(self) -> "HistoricalRunRequest":
-        if (self.strategy == HTF_ID) != isinstance(self.settings, HtfSettings):
+        if (self.strategy == HTF_PIVOT_ID) != isinstance(self.settings, HtfPivotSettings):
+            raise ValueError("Use the HTF Structure / Weekly Pivots / M15 settings with the matching strategy.")
+        if isinstance(self.settings, HtfPivotSettings):
+            return self
+        if (self.strategy == ASIA_LONDON_ID) != isinstance(self.settings, AsiaLondonSettings):
+            raise ValueError("Use the Asia Sweep / London Killzone settings with the matching strategy.")
+        if isinstance(self.settings, AsiaLondonSettings):
+            return self
+        if (self.strategy in (MACRO_ID, SMT_ID)) != isinstance(self.settings, MacroSettings):
+            raise ValueError("Use the New York reversal settings with the matching strategy.")
+        if isinstance(self.settings, MacroSettings):
+            if (self.strategy == SMT_ID) != (self.settings.smtMode is not None):
+                raise ValueError("Select the NQ/ES setup for the SMT profile.")
+            return self
+        if (self.strategy == QUADRANT_ID) != isinstance(self.settings, QuadrantSettings):
+            raise ValueError("Use the settings profile matching the Quadrant strategy.")
+        if (self.strategy in (HTF_ID, QUADRANT_ID)) != isinstance(self.settings, HtfSettings):
             raise ValueError("Use the settings profile matching the selected strategy.")
         if isinstance(self.settings, HtfSettings):
             return self
@@ -290,6 +650,43 @@ class HoldoutBaseline(BacktestModel):
     unavailableSessions: Optional[int]
 
 
+class MarketRoles(BacktestModel):
+    signal: list[ContractCode]
+    confirmation: list[ContractCode]
+    prices: ContractCode
+    execution: ContractCode
+
+
+def market_roles(request: HistoricalRunRequest, root: ContractCode) -> MarketRoles:
+    paired = request.strategy == SMT_ID
+    confirm: list[ContractCode] = ["ES"] if paired and isinstance(request.settings, MacroSettings) and request.settings.smtMode == "required" else []
+    if request.settings.allowedRegimes and root != "NQ" and "NQ" not in confirm:
+        confirm.append("NQ")
+    return MarketRoles(signal=["NQ", "ES"] if paired else [root], confirmation=confirm,
+                       prices=root, execution=request.settings.contract)
+
+
+class ArchivePart(BacktestModel):
+    file: str
+    barSeconds: Literal[1, 60]
+    bytes: int
+    version: str
+
+
+class ExperimentCriteria(BacktestModel):
+    hypothesis: Annotated[str, StringConstraints(strip_whitespace=True, min_length=8, max_length=600)]
+    metric: Literal["net_per_session", "net_per_trade", "profit_factor"] = "net_per_session"
+    minimumValue: float = Field(default=0, ge=-100_000_000, le=100_000_000)
+    minimumTrades: int = Field(default=30, ge=1, le=MAX_TRADES)
+    minimumCoveragePct: int = Field(default=90, ge=1, le=100)
+
+
+class FrozenExperiment(ExperimentCriteria):
+    id: str
+    lockedAt: str
+    markets: MarketRoles
+
+
 class HistoricalRunSnapshot(BacktestModel):
     batchId: str
     month: Month
@@ -298,9 +695,15 @@ class HistoricalRunSnapshot(BacktestModel):
     archiveModifiedAt: str
     dataContract: Optional[ContractCode] = None
     holdoutBaseline: Optional[HoldoutBaseline] = None
+    experiment: Optional[FrozenExperiment] = None
+    archiveParts: list[ArchivePart] = Field(default_factory=list)
+    regimeVersion: Optional[str] = None
+    engineVersion: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_holdout_period(self) -> "HistoricalRunSnapshot":
+        if self.experiment and not self.holdoutBaseline:
+            raise ValueError("A locked experiment needs its tuning baseline.")
         if self.holdoutBaseline and min(self.request.months) <= max(self.holdoutBaseline.months):
             raise ValueError("Test months must be later than every tuning month.")
         return self
@@ -339,6 +742,7 @@ class BacktestConfig(BacktestModel):
     pnlBasis: Literal["net", "gross", "unknown"] = "unknown"
     historical: Optional[HistoricalRunSnapshot] = None
     legacyQqq: Optional[LegacyQqqSnapshot] = None
+    forwardPaper: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -355,6 +759,8 @@ class BacktestConfig(BacktestModel):
     def validate_period(self) -> "BacktestConfig":
         if date.fromisoformat(self.periodStart) > date.fromisoformat(self.periodEnd):
             raise ValueError("End date must be on or after the start date.")
+        if self.forwardPaper and (self.historical or self.legacyQqq):
+            raise ValueError("Forward paper results must come from a paper trade log.")
         return self
 
 
@@ -443,15 +849,103 @@ class HtfTrace(BacktestModel):
     comparisons: dict[Literal["swing", "fvg", "fixed_rr"], TargetResult]
 
 
+class MacroSwingTrace(BacktestModel):
+    swingAt: int
+    confirmedAt: int
+    price: float
+
+
+class MacroSweepMarket(BacktestModel):
+    levelAt: int
+    level: float
+    wick: float
+    swept: bool
+
+
+class MacroSweepTrace(BacktestModel):
+    rangeStart: int
+    rangeEnd: int
+    sweepAt: int
+    side: Literal["high", "low"]
+    nq: MacroSweepMarket
+    es: MacroSweepMarket
+
+
+class QuadrantTrace(BacktestModel):
+    wickAt: int
+    wickKnownAt: int
+    keyMinutes: Literal[240, 1440]
+    base: float
+    tip: float
+    lower: list[float] = Field(min_length=2, max_length=2)
+    upper: list[float] = Field(min_length=2, max_length=2)
+    touchedZone: Literal["lower", "upper"]
+    tapAt: int
+    swingAt: int
+    swingPrice: float
+    confirmation: str
+
+
+class AsiaLondonTrace(BacktestModel):
+    asiaStart: int
+    asiaEnd: int
+    asiaHigh: float
+    asiaLow: float
+    londonStart: int
+    londonEnd: int
+    sweptSide: Literal["high", "low"]
+    sweepAt: int
+    sweepExtreme: float
+    confirmationKind: str = Field(max_length=40)
+    confirmationLevel: float
+    esSmtConfirmed: Optional[bool] = None
+    esMssLevel: Optional[float] = None
+    tpMode: AsiaLondonTpMode
+    tp1Price: float
+    tp2Price: Optional[float] = None
+    tp1ExitAt: Optional[int] = None
+    tp1Qty: Optional[int] = None
+    tp2Qty: Optional[int] = None
+
+
+class HtfPivotTrace(BacktestModel):
+    htfMinutes: Literal[240, 1440]
+    htfBias: Literal["bullish", "bearish"]
+    fibUsed: bool = True
+    legLow: float
+    legHigh: float
+    fibZoneLow: float
+    fibZoneHigh: float
+    fibMinPct: float
+    fibMaxPct: float
+    pivotName: str = Field(max_length=12)
+    pivotPrice: float
+    reactionKind: Literal["Rejection", "Acceptance"]
+    reactionAt: int
+    m15SwingPrice: float
+    mssLevel: float
+    stopSource: str = Field(max_length=40)
+    targetName: str = Field(max_length=40)
+    weeklyPivots: dict[str, float] = Field(default_factory=dict)
+
+
 class ReplayMetadata(BacktestModel):
     htf: Optional[HtfTrace] = None
+    macroSwing: Optional[MacroSwingTrace] = None
+    macroSweep: Optional[MacroSweepTrace] = None
+    quadrant: Optional[QuadrantTrace] = None
+    asiaLondon: Optional[AsiaLondonTrace] = None
+    htfPivot: Optional[HtfPivotTrace] = None
     side: Literal["long", "short"]
-    barIntervalSeconds: Literal[5, 15, 30, 60] = 60
+    barIntervalSeconds: Literal[5, 15, 30, 60, 900] = 60
     signalTime: Optional[int] = None
     signalConfirmedAt: Optional[int] = None
     signalKind: Optional[Literal["CISD", "IFVG", "CISD + IFVG"]] = None
     modeledEntryAt: Optional[int] = None
     modeledExitAt: Optional[int] = None
+    eligibleEntryAt: Optional[int] = None
+    entryOrder: Optional[Literal["next_open", "resting_limit"]] = None
+    competingLevels: Optional[bool] = None
     nativeEntryAt: Optional[float] = None
     nativeExitAt: Optional[float] = None
     entryTime: int
@@ -469,6 +963,7 @@ class ReplayMetadata(BacktestModel):
 
 class TradeReplay(ReplayMetadata):
     bars: list[ReplayBar] = Field(min_length=1, max_length=4681)
+    macroEsBars: list[ReplayBar] = Field(default_factory=list, max_length=1200)
     keyBars: list[ReplayBar] = Field(default_factory=list, max_length=240)
     structureBars: list[ReplayBar] = Field(default_factory=list, max_length=500)
 
@@ -532,6 +1027,7 @@ class BacktestSession(BacktestModel):
     date: str = Field(min_length=10, max_length=10)
     outcome: Literal["traded", "skipped", "unavailable"]
     reason: str = Field(min_length=1, max_length=500)
+    sourceBarSeconds: Optional[Literal[1, 60]] = None
     referenceContext: Optional[ReferenceContext] = None
     htfStats: Optional[dict[str, Annotated[int, Field(ge=0)]]] = None
 
@@ -615,6 +1111,7 @@ class RunSummary(BacktestModel):
     selectedMonths: Optional[int] = None
     dataInstrument: Optional[str] = None
     executionInstrument: Optional[str] = None
+    evidence: Optional[Literal["exploration", "legacy_holdout", "locked_holdout", "forward_paper", "imported"]] = None
     saved: bool = True
 
 
@@ -631,7 +1128,7 @@ def snapshot_labels(raw: dict) -> dict[str, object]:
         # Older futures runs preserve source expiries in trade symbols like MNQ (NQH6).
         for trade in raw.get("trades") or []:
             symbol = trade.get("symbol", "")
-            match = re.search(r"\((MNQ|NQ)[.HMUZ]", symbol)
+            match = re.search(r"\((MNQ|NQ|ES)[.HMUZ]", symbol)
             if match:
                 data = match.group(1)
                 break
@@ -652,8 +1149,68 @@ def summarize_run_settings(
         parts.append("LumiBot")
     contract = parameters.get("contract")
     if isinstance(contract, str) and contract in CONTRACT_MULTIPLIERS:
-        parts.append(f"{contract} (${CONTRACT_MULTIPLIERS[contract]}/pt)")
-    if "keyMinutes" in parameters:
+        if contract == "XAUUSD":
+            parts.append("XAUUSD ($1/oz)")
+        elif contract in ("EURUSD", "GBPUSD"):
+            parts.append(f"{contract} ($0.10/pip)")
+        else:
+            parts.append(f"{contract} (${CONTRACT_MULTIPLIERS[contract]}/pt)")
+    if "htfMinutes" in parameters and "pivotReaction" in parameters:
+        htf_lbl = "1D" if parameters.get("htfMinutes") == 1440 else "4H"
+        react_lbl = {
+            "both": "Rejection/Acceptance",
+            "rejection": "Rejection only",
+            "acceptance": "Acceptance only",
+        }.get(str(parameters.get("pivotReaction")), "Pivot")
+        tgt_lbl = {
+            "nearest": "Nearest liquidity/pivot",
+            "next_pivot": "Next Weekly Pivot",
+            "prior_day": "PDH/PDL",
+            "prior_week": "PWH/PWL",
+            "htf_swing": f"{htf_lbl} Swing",
+        }.get(str(parameters.get("targetMode")), "Liquidity")
+        entry_lbl = (
+            f"Retrace {parameters.get('retracePct', 38):g}%"
+            if parameters.get("entryMode") == "retrace_limit"
+            else "Next open"
+        )
+        parts.extend([
+            f"{htf_lbl} → M15 MSS",
+            entry_lbl,
+            f"Fib {parameters.get('fibMinPct', 62):g}–{parameters.get('fibMaxPct', 79):g}%" if parameters.get("requireFib") else "Fib off",
+            react_lbl,
+            f"Snap {parameters.get('pivotSnapPct', 25)}%",
+            tgt_lbl,
+            "Intraday 16:00" if parameters.get("holdMode") == "intraday_cash" else "Overnight (flat wknd)",
+        ])
+    elif "tpMode" in parameters and "asiaStart" in parameters:
+        enabled = [
+            lbl for flag, lbl in (("useMss", "MSS"), ("useIfvg", "IFVG"), ("useCisd", "CISD"))
+            if parameters.get(flag)
+        ]
+        if enabled:
+            conf_name = " + ".join(enabled)
+            if len(enabled) > 1 and parameters.get("confirmationMode"):
+                conf_name = f"{conf_name} ({parameters['confirmationMode']})"
+            elif enabled == ["MSS"] and parameters.get("pivotLength"):
+                conf_name = f"MSS (L={parameters['pivotLength']})"
+            elif enabled == ["IFVG"] and parameters.get("ifvgLookback"):
+                conf_name = f"IFVG ({parameters['ifvgLookback']}b)"
+        else:
+            conf_name = str(parameters.get("entryConfirmation", "mss")).upper()
+        tp_mode = parameters.get("tpMode")
+        tp_label = "50/50 (1:2 + 1:3)" if tp_mode == "both_50_50" else f"{tp_mode} RR"
+        parts.extend([
+            f"Asia {parameters.get('asiaStart')}–{parameters.get('asiaEnd')}",
+            f"London {parameters.get('londonStart')}–{parameters.get('londonEnd')}",
+            f"1m {conf_name}",
+            tp_label,
+        ])
+        if parameters.get("esSmtConfirm"):
+            parts.append("ES SMT")
+        if parameters.get("oneTradePerSession") is False:
+            parts.append("Multi-trade")
+    elif "keyMinutes" in parameters:
         def _fmt_tf(val: object) -> str:
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 if val < 1:
@@ -664,17 +1221,25 @@ def summarize_run_settings(
                     return f"{int(val // 60)}H"
                 return f"{int(val) if float(val).is_integer() else val:g}m"
             return f"{val}m"
-        parts.extend([f"{_fmt_tf(parameters.get('keyMinutes'))} / {_fmt_tf(parameters.get('structureMinutes'))} / {_fmt_tf(parameters.get('entryMinutes'))}",
-                      f"{parameters.get('entryModel')} entry", f"{parameters.get('stopMode')} stop",
-                      f"{parameters.get('targetMode')} target", f"{parameters.get('rewardRisk')}R benchmark"])
+        is_quadrant = "quadrantTarget" in parameters
+        if is_quadrant:
+            target = parameters["quadrantTarget"]
+            parts.extend([f"{_fmt_tf(parameters.get('keyMinutes'))} wick",
+                          f"{_fmt_tf(parameters.get('entryMinutes'))} confirmation", "swing stop",
+                          "opposite quadrant target" if target == "opposite" else f"{str(target).upper()} target"])
+        else:
+            parts.extend([f"{_fmt_tf(parameters.get('keyMinutes'))} / {_fmt_tf(parameters.get('structureMinutes'))} / {_fmt_tf(parameters.get('entryMinutes'))}",
+                          f"{parameters.get('entryModel')} entry", f"{parameters.get('stopMode')} stop",
+                          f"{parameters.get('targetMode')} target", f"{parameters.get('rewardRisk')}R benchmark"])
         if "confirmationMode" in parameters:
             names = [name for name in ("MSS", "CISD", "IFVG") if parameters.get("use" + name.title())]
-            parts.extend([f"{parameters['confirmationMode']} of {'/'.join(names)}",
-                          f"{parameters.get('fillMode', 'next')} fill", f"weekends {parameters.get('weekendMode', 'hold')}"])
+            parts.append(f"{parameters['confirmationMode']} of {'/'.join(names)}")
+            if not is_quadrant:
+                parts.extend([f"{parameters.get('fillMode', 'next')} fill", f"weekends {parameters.get('weekendMode', 'hold')}"])
             if parameters.get("requireDisplacement"):
                 parts.append("displacement")
     trigger = parameters.get("triggerSeconds")
-    if isinstance(trigger, int) and not isinstance(trigger, bool) and trigger != 5:
+    if isinstance(trigger, int) and not isinstance(trigger, bool) and trigger != 5 and "pivotReaction" not in parameters and "tpMode" not in parameters:
         parts.append(f"{trigger}s trigger")
     confirmation = parameters.get("entryConfirmation")
     if isinstance(confirmation, str) and confirmation != "mss_only" and confirmation in CONFIRMATION_LABELS:
@@ -765,6 +1330,11 @@ def summarize_run_settings(
     max_ct = parameters.get("maxContracts")
     if isinstance(max_ct, int) and not isinstance(max_ct, bool) and max_ct > 0:
         parts.append(f"max {max_ct} ct")
+    regimes = parameters.get("allowedRegimes")
+    if isinstance(regimes, str) and regimes:
+        labels = [REGIME_SHORT_LABELS.get(code, code) for code in regimes.split(",") if code]
+        if labels:
+            parts.append("Regime: " + " + ".join(labels))
 
     return " · ".join(parts) if parts else None
 
@@ -911,6 +1481,9 @@ def build_backtest_detail(
             engine=(run.historical or run.legacyQqq).request.engine if (run.historical or run.legacyQqq) else None,
         ),
         saved=saved,
+        evidence=("forward_paper" if run.forwardPaper else "locked_holdout" if run.historical and run.historical.experiment else
+                  "legacy_holdout" if run.historical and run.historical.holdoutBaseline else
+                  "exploration" if run.historical or run.legacyQqq else "imported"),
         **labels,
     )
     detail = BacktestDetail(**dict(run), summary=summary, metrics=metrics)

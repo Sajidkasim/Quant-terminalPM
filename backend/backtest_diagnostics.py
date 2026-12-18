@@ -9,6 +9,12 @@ from pydantic import ValidationError
 from .backtests import BacktestDetail, BacktestModel, ReferenceContext, TradeReplay, minute_of_day
 from .historical_bars import epoch
 from .macro_context import CACHE_PATH, RateCache, SessionRate, match_rates
+from .market_regime import (
+    CACHE_PATH as REGIME_CACHE_PATH,
+    SessionRegime,
+    load_regime_cache,
+    match_regimes,
+)
 
 
 class SessionReference(ReferenceContext):
@@ -21,6 +27,8 @@ class DiagnosticContext(BacktestModel):
     references: list[SessionReference]
     rateStatus: Literal["ready", "missing", "invalid"]
     rates: list[SessionRate]
+    regimeStatus: Literal["ready", "missing", "invalid"] = "missing"
+    regimes: list[SessionRegime] = []
 
 
 def measure_reference(first_open: float, last_close: float, high: float, low: float) -> ReferenceContext:
@@ -77,9 +85,25 @@ def diagnostic_context(run: BacktestDetail) -> DiagnosticContext:
         rate_status = "missing"
     except (OSError, ValidationError):
         rate_status = "invalid"
+    regime_status: Literal["ready", "missing", "invalid"] = "ready"
+    regimes: list[SessionRegime] = []
+    try:
+        regime_cache = load_regime_cache(REGIME_CACHE_PATH)
+        all_dates = sorted({
+            *(s.date for s in run.sessions if s.outcome != "unavailable"),
+            *(t.accounting_day for t in run.trades),
+        })
+        if all_dates:
+            regimes = match_regimes(all_dates, regime_cache)
+    except FileNotFoundError:
+        regime_status = "missing"
+    except (OSError, ValidationError):
+        regime_status = "invalid"
     return DiagnosticContext(
         referenceWindow=value if match and isinstance(value, str) else None,
         references=sorted(references.values(), key=lambda row: row.date),
         rateStatus=rate_status,
         rates=rates,
+        regimeStatus=regime_status,
+        regimes=regimes,
     )

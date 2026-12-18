@@ -35,16 +35,20 @@ Run one real NQ/ES London session and save enough information to reproduce and e
 ## Verification
 
 ```sh
-.venv/bin/python -m unittest discover -s backend -p "test_*.py" -v
+.venv/bin/python -m unittest discover -s backend -t . -p "test_*.py" -v
 pnpm --dir frontend build
 node --experimental-strip-types --test frontend/test/*.test.mjs
 ```
 
 ## Backtests
 
-Open **Backtests → New backtest** and choose the opening reversal, 11:20 reversal or HTF Precision. New runs start with MNQ sizing and costs. When the selected archive only has NQ prices, **Use NQ prices with MNQ sizing and costs** starts checked. Select test months and configure the session rules. Open **Data & engine** to change the local one-second Databento archive or runner. Results and Compare label the price and sizing instruments on proxy runs.
+Open **Backtests → New backtest** and select a strategy, contract and test months. New runs start with MNQ sizing and costs. When using NQ prices with MNQ sizing, the setup identifies both instruments. Open **Data source → Archive options** to change the archive, proxy setting or available engine. Results and Compare identify the price and sizing instruments on proxy runs.
 
 The month picker estimates coverage from archive metadata. The daily replay report distinguishes missing data from a covered session without a trade. Results show the number of selected months and covered sessions, including when the tested months are spread across several years. Percentage-risk sizing uses the account balance and stop distance to calculate whole contracts. A contract cap can reduce the actual position below the risk budget. Fixed-contract sizing is also available. Fees and slippage are configured per contract per side.
+
+With the paired Databento minute archive and the merged NQ seconds archive under `Primus-data`, Primus selects the combined NQ archive for new NQ-price setups. One-minute and longer entries can use a whole session of native minute bars when the corresponding NQ seconds session is missing or incomplete. Sub-minute entries use the seconds archive and its month coverage. **More analysis → Rules & data** records which resolution each session used. **ES** selects native Databento prices and ES contract sizing in the Python runner. Its current archive supports one-minute and longer entries. The NQ/ES SMT profile uses its paired minute dataset.
+
+Primus lists the website's Dukascopy spot coverage in **Overview → Market data** when `spot-dukascopy/dukascopy-replay.db` is present in a data root. That archive contains one-minute bid OHLC for EURUSD, GBPUSD, and XAUUSD. Spot fills and sizing require a spot strategy runner.
 
 The **Run history** sidebar searches by strategy, date, or settings. Select a run to see contract and data checks plus advanced metrics alongside the performance curve. Use **Edit settings** to restore that run’s setup. **Trades & replay** shows the saved candles and modeled timestamps. **Rules & data** records the assumptions and session decisions. Saved QQQ snapshots remain viewable with their original equity-share results.
 
@@ -54,9 +58,15 @@ The **Run history** sidebar searches by strategy, date, or settings. Select a ru
 
 **Compare** accepts a draft or saved baseline and shows selected-minus-baseline deltas, including a negative delta for lower drawdown. Changed sessions are matched by New York date and link to either run's replay when candles are recorded. The changed-session count includes only shared covered dates. **Coverage gaps** shows unavailable and untested dates separately, including each one-sided contribution to the full-run difference. Compare, Robustness and Monte Carlo use the full run.
 
-**Robustness** reprices recorded NQ/MNQ fills and quantities at current costs and with one or two extra ticks per contract per side. From a saved tuning run, **Test later months** freezes its settings, engine and archive version and lets you choose later months. Save the test draft to keep both periods, the tuning result, and the exact replay settings. Choose months you have kept out of tuning.
+**Market data** shows archive coverage estimates, tick values and the replay calendar. The run's **Rules & data** view records the market roles, data and engine versions, actual missing sessions and their reasons.
 
-**Copy for AI review** prepares a local Markdown brief from the full selected run and the baseline open in Compare, if any. It includes the largest per-session P&L contributions and excludes raw market data, archive paths, and free-form import notes.
+**Robustness** reprices recorded fills and quantities with one or two extra ticks per contract per side. Open **Fill samples and costs by setup** to compare entry types or stop widths. Individual replays include a **Fill audit**. The available OHLC archives contain trade bars. To compare a small local quote sample, place a CSV with `timestamp,bid,ask` in `Primus-data/execution-quotes`, such as `NQH5-2025-03-10.csv`. Use the outright and UTC date in the filename and ISO timestamps with offsets in the file. Primus checks for an observation within five seconds at or before the modeled entry.
+
+From a saved exploratory run, choose **More analysis → Robustness → Plan holdout**. Select later months and record a hypothesis, primary metric, threshold and minimum sample. **Lock experiment** saves the baseline, market scope, costs, settings, and data and engine versions. **Run locked test** starts the replay separately. Save its draft to record the outcome in **Portfolio & Lab → Research log**. Choose months you kept out of tuning. CSV imports can be labeled as forward paper results for separate review.
+
+The portfolio simulator checks recorded entries and exits on one clock and uses completed replay bars as open-position marks. The optional shared open-risk cap counts modeled resting orders that eventually filled and initial stop risk on open positions, including modeled round-trip costs. The daily loss cap blocks new exposure after the recorded equity breaches the limit. Legacy close-only records contribute their recorded returns when the open-risk cap is off. Correlations use common covered dates for each pair and the portfolio bootstrap resamples common covered sessions jointly.
+
+**Copy for AI review** in the run actions menu prepares a local Markdown brief from the full selected run and the baseline open in Compare, if any. It includes the largest per-session P&L contributions and excludes raw market data, archive paths, and free-form import notes.
 
 **Backtest Settings → Indicators** offers independent chart and entry-filter controls for both reversal windows. Select a chart overlay or set its maximum signal-close distance to record indicator data. Blank distances turn filters off. VWAP starts at 09:30 New York and weights each one-second `(high + low + close) / 3` by its recorded volume. Each value is known at the trigger candle close. A wholly missing minute or missing volume makes later VWAP unavailable.
 
@@ -68,7 +78,7 @@ Sharpe and Sortino use covered daily closed-trade P&L, a zero benchmark, and 252
 
 ### HTF Precision
 
-Use **HTF Precision** on Overview or Backtests. Append `?view=htf` to the desk address to open the setup or `?view=backtests` to inspect results. Opening either link never submits a job. This research profile uses the Primus Python engine with local Databento seconds and TradingView Lightweight Charts for display.
+Select **HTF Precision** under **Backtests → New backtest → Strategy**. Append `?view=htf` to the desk address to open the setup or `?view=backtests` to inspect results. Opening either link never submits a job. This research profile uses the Primus Python engine with local Databento data and TradingView Lightweight Charts for display.
 
 New setups start with swing-only sweeps, two or more selected signals, displacement, a 50% limit and a five-minute weekend exit. Choose **Edit settings** to reproduce an earlier experiment. Requests created before these switches existed use no sweep, any one signal, no displacement filter, next-open execution and weekend holds. The original stop and target choices are retained.
 

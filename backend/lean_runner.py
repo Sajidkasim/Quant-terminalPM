@@ -13,6 +13,7 @@ from typing import Callable, Optional
 from .backtests import BacktestCreate, BacktestSession, ClosedTrade, HistoricalRunRequest, HistoricalRunSnapshot
 from .execution_model import NQ_TICK_SCALE, round_tick_away
 from .historical_bars import PRICE_SCALE
+from .market_regime import session_regime_gate
 from .nq_structure_shift import (
     Exit, PlannedTrade, archive_fingerprint, archive_header, build_run,
     plan_session, read_sessions, record_trade, scheduled_days, archive_contracts, choose_data_contract,
@@ -145,8 +146,12 @@ def run_lean(path: Path, request: HistoricalRunRequest, batch_id: str,
         # The archive stays in its original location. Only the replay windows for planned trades are exported.
         progress(0, len(days))
         for done, (day, bars, unavailable, contract_symbol, prior, prior_issue) in enumerate(read_sessions(path, days, settings, header, window=window), 1):
+            blocked = None if unavailable else session_regime_gate(settings.allowedRegimes, day.isoformat())
             plan = (BacktestSession(date=day.isoformat(), outcome="unavailable", reason=unavailable)
-                    if unavailable else plan_session(day, bars, settings, contract_symbol=contract_symbol, prior=prior, prior_issue=prior_issue, window=window))
+                    if unavailable else
+                    BacktestSession(date=day.isoformat(), outcome="skipped", reason=blocked)
+                    if blocked is not None else
+                    plan_session(day, bars, settings, contract_symbol=contract_symbol, prior=prior, prior_issue=prior_issue, window=window))
             if isinstance(plan, BacktestSession):
                 coverage[day] = plan
             else:

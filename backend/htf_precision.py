@@ -18,7 +18,9 @@ from .execution_model import (
 )
 from .historical_bars import PRICE_SCALE
 from .htf_signals import LevelBook, Setup, SignalEngine
-from .nq_structure_shift import archive_contracts, archive_fingerprint, archive_header, choose_data_contract
+from .market_regime import session_regime_gate
+from .nq_structure_shift import archive_contracts, archive_header, choose_data_contract
+from .replay_data import MINUTE_EXECUTION_NOTE, archive_version, replay_source_label
 
 
 @dataclass(frozen=True)
@@ -339,6 +341,9 @@ def record(s: HtfSettings, candidate: Candidate, window: list[Session],
         side="long" if plan.side > 0 else "short", barIntervalSeconds=bar_interval, htf=trace,
         signalTime=(plan.entry_second if limit else signal.first) // bar_interval * bar_interval,
         signalConfirmedAt=plan.entry_second if limit else signal.end,
+        eligibleEntryAt=(candidate.order_ready or setup.ready_at) if limit else signal.end,
+        entryOrder="resting_limit" if limit else "next_open",
+        competingLevels=close.competingLevels,
         modeledEntryAt=plan.entry_second, modeledExitAt=close.second,
         entryTime=plan.entry_second - plan.entry_second % bar_interval,
         exitTime=close.second - close.second % bar_interval,
@@ -373,7 +378,8 @@ def simulate(s: HtfSettings, source: Iterator[Session], total: int,
             if day.selected:
                 coverage.append(BacktestSession(date=iso, outcome="unavailable", reason=day.issue))
         else:
-            pick, reason = plan_session(engine, day, day.selected and iso > locked_until)
+            blocked = session_regime_gate(s.allowedRegimes, iso) if day.selected else None
+            pick, reason = plan_session(engine, day, day.selected and iso > locked_until and blocked is None)
             if not day.selected:
                 continue
             status = "skipped"
@@ -381,6 +387,8 @@ def simulate(s: HtfSettings, source: Iterator[Session], total: int,
                 reason = "Prior position carried over. No overlapping entry."
                 if iso == locked_until:
                     status, reason = "traded", trades[-1].reason
+            elif blocked is not None:
+                reason = blocked
             if pick:
                 trade = record(s, pick, window, engine.levels.history, engine.structure.history)
                 if trade is None:
@@ -392,7 +400,7 @@ def simulate(s: HtfSettings, source: Iterator[Session], total: int,
                         status, reason = "traded", trade.reason
                     else:
                         reason = f"Position carried into {locked_until}. P&L recorded on exit session."
-            coverage.append(BacktestSession(date=iso, outcome=status, reason=reason,
+            coverage.append(BacktestSession(date=iso, outcome=status, reason=reason, sourceBarSeconds=day.bar_seconds,
                                             htfStats=dict(engine.stats)))
         if day.selected:
             progress(len(coverage), total)
@@ -400,26 +408,28 @@ def simulate(s: HtfSettings, source: Iterator[Session], total: int,
 
 
 def run_request(path: Path, request: HistoricalRunRequest, batch_id: str,
-                progress: Callable[[int, int], None]) -> list[BacktestCreate]:
+                progress: Callable[[int, int], None], *, fallback: Optional[Path] = None) -> list[BacktestCreate]:
     s = request.settings
     if not isinstance(s, HtfSettings) or request.strategy != HTF_ID or request.engine != "primus-python":
         raise ValueError("HTF Precision needs its own Primus Python settings.")
-    before = path.stat()
-    header = archive_header(path)
+    size, version = archive_version(path, fallback)
+    header = archive_header(path, allow_minutes=request.permits_minute_bars)
     root = choose_data_contract(archive_contracts(header), s.contract, s.allowProxy)
     days = calendar(request.months)
     total = sum(selected for _, selected in days)
     progress(0, total)
-    trades, coverage = simulate(s, sessions(path, header, root, days), total, progress)
-    if archive_fingerprint(before) != archive_fingerprint(path.stat()):
+    source = sessions(path, header, root, days, fallback=fallback if request.permits_minute_bars else None)
+    trades, coverage = simulate(s, source, total, progress)
+    if (size, version) != archive_version(path, fallback):
         raise ValueError("The archive changed during replay.")
     snapshot = HistoricalRunSnapshot(
         batchId=batch_id, month=request.months[0], request=request, dataContract=root,
-        archiveSizeBytes=before.st_size, archiveModifiedAt=str(before.st_mtime_ns))
+        archiveSizeBytes=size, archiveModifiedAt=version)
+    resolution = replay_source_label(coverage)
     displacement = (f"Shift body ≥ {s.displacementBodyPct}% and ≥ {s.displacementMultiple:g}× the mean body "
                     "of the prior ten bars. Wait one more close to verify the three-bar FVG. "
                     if s.requireDisplacement else "")
-    fill = {"limit": "Fill the resting limit at its price on the first one-second touch, with no price improvement.",
+    fill = {"limit": "Fill the resting limit at its price on the first source-bar touch, with no price improvement.",
             "next": "Fill at the first print of the next bucket after the trigger closes.",
             "reaction": "Wait for a directional close past the tapped price, then fill on the next open."}
     entry_tf_label = f"{s.entry_seconds}s" if s.entry_seconds < 60 else f"{int(s.entryMinutes)}m"
@@ -436,14 +446,15 @@ def run_request(path: Path, request: HistoricalRunRequest, batch_id: str,
         strategy=StrategySnapshot(name=f"{s.contract} HTF Precision · {s.keyMinutes}m / {s.structureMinutes}m / {entry_tf_label}",
                                   version=HTF_ID, parameters=s.model_dump(exclude_none=True), rules=rules),
         periodStart=month_range(request.months[0])[0].isoformat(),
-        periodEnd=(month_range(request.months[-1])[1]-DAY).isoformat(), dataset=path.name,
+        periodEnd=(month_range(request.months[-1])[1]-DAY).isoformat(), dataset=f"{root} {resolution} · {path.name}"[:200],
         historical=snapshot, sessions=coverage, trades=trades, pnlBasis="net",
         executionNotes=(
             f"New York ETH from 18:00. Scheduled holiday closes estimated. {root} prints, {s.contract} sizing. "
-            "Reset levels at roll or missing session. Stop wins one-second ties. Gaps through stops fill at open. "
+            "Reset levels at roll or missing session. Stop wins source-bar ties. Gaps through stops fill at open. "
             f"Hold up to {s.maxSessions} session(s). "
             + (f"Flatten {s.weekendBufferMinutes} minutes before the weekly close. " if s.weekendMode == "flat"
                else "Weekend holds allowed. ")
             + "Flatten at first print of final minute before limit, roll or "
             "end of selected block. P&L assigned to exit session. Alternative targets hold entry, size and stop fixed."
+            + (f" {MINUTE_EXECUTION_NOTE}" if "minute" in resolution else "")
         ))]

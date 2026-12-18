@@ -1,5 +1,6 @@
-"""Session-aligned outright data for the full-session HTF strategy (New York clock)."""
+"""Session-aligned outright and spot data for full-session HTF strategies (New York clock)."""
 
+import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -11,7 +12,7 @@ from databento_dbn import Metadata
 from .backtests import month_range
 from .equity_calendar import closures, good_friday, observed, weekday_in_month
 from .historical_bars import Bar, PRICE_SCALE, epoch, read_bars
-from .nq_structure_shift import load_degraded_dates, resolve_contract_for_day
+from .nq_structure_shift import archive_header, load_degraded_dates, resolve_contract_for_day
 
 DAY = timedelta(days=1)
 
@@ -54,6 +55,7 @@ class Session:
     issue: str = ""
     seconds: dict[int, Bar] = field(default_factory=dict)
     minutes: list[Candle] = field(default_factory=list)
+    bar_seconds: int = 1
 
     def candles(self, interval: int) -> list[Candle]:
         if interval == 1:
@@ -61,6 +63,8 @@ class Session:
         return self.candles_seconds(interval * 60)
 
     def candles_seconds(self, width: int) -> list[Candle]:
+        if width < self.bar_seconds:
+            raise ValueError("A candle cannot be shorter than the source data resolution.")
         if width == 60:
             return self.minutes
         if width < 60:
@@ -100,11 +104,11 @@ class Session:
             i = j
         return result
 
-    def prepare(self) -> None:
+    def prepare(self, open_grace_seconds: int = 900) -> None:
         # Empty seconds are normal in OHLCV. Never carry a price into an empty bucket.
         if self.issue:
             return
-        if not self.seconds or next(iter(self.seconds)) >= self.start + 900 or next(reversed(self.seconds)) < self.end - 60:
+        if not self.seconds or next(iter(self.seconds)) >= self.start + open_grace_seconds or next(reversed(self.seconds)) < self.end - 60:
             self.issue = "Missing the ETH open or the final cutoff minute."
             return
         current = -1
@@ -141,8 +145,25 @@ def calendar(months: list[str]) -> list[tuple[date, bool]]:
     return [(d, d.strftime("%Y-%m") in requested) for d in sorted(days) if eth_close(d)]
 
 
-def sessions(path: Path, header: Metadata, root: str, days: list[tuple[date, bool]]) -> Iterator[Session]:
+def sessions(path: Path, header: Metadata, root: str, days: list[tuple[date, bool]], *,
+             fallback: Optional[Path] = None) -> Iterator[Session]:
+    with closing(archive_sessions(path, header, root, days)) as primary:
+        if fallback is None:
+            yield from primary
+            return
+        minute_header = archive_header(fallback, allow_minutes=True)
+        with closing(archive_sessions(fallback, minute_header, root, days)) as minutes:
+            for a, b in zip(primary, minutes):
+                if (not b.issue and (a.instrument is None or a.symbol == b.symbol)
+                        and (a.issue or {c.start for c in b.minutes} - {c.start for c in a.minutes})):
+                    yield b
+                else:
+                    yield a
+
+
+def archive_sessions(path: Path, header: Metadata, root: str, days: list[tuple[date, bool]]) -> Iterator[Session]:
     degraded = load_degraded_dates(path)
+    minute_bars = str(header.schema) == "ohlcv-1m"
     with closing(read_bars(path)) as records:
         record = next(records, None)
         for day, selected in days:
@@ -152,7 +173,8 @@ def sessions(path: Path, header: Metadata, root: str, days: list[tuple[date, boo
                 issue = "Databento flagged a UTC date in this ETH session."
             if start * PRICE_SCALE < header.start or end * PRICE_SCALE > header.end:
                 issue = "The full ETH session is outside the archive."
-            session = Session(day, start, end, selected, symbol or root, instrument, issue)
+            session = Session(day, start, end, selected, symbol or root, instrument, issue,
+                              bar_seconds=60 if minute_bars else 1)
             if not issue and instrument is not None:
                 last = start - 1
                 start_ns, end_ns = start * PRICE_SCALE, end * PRICE_SCALE
@@ -161,6 +183,8 @@ def sessions(path: Path, header: Metadata, root: str, days: list[tuple[date, boo
                 while record is not None and record.ts_event < end_ns:
                     if record.instrument_id == instrument:
                         ts = record.ts_event // PRICE_SCALE
+                        if minute_bars and ts % 60:
+                            raise ValueError(f"Misaligned one-minute bar on {day}.")
                         if ts <= last:
                             raise ValueError(f"Duplicate or out-of-order {symbol} print on {day}.")
                         last = ts
@@ -168,3 +192,65 @@ def sessions(path: Path, header: Metadata, root: str, days: list[tuple[date, boo
                     record = next(records, None)
             session.prepare()
             yield session
+
+
+def spot_sessions(db_path: Path, symbol: str, days: list[tuple[date, bool]]) -> Iterator[Session]:
+    """Stream NY ETH-aligned 1-minute sessions from a local Dukascopy SQLite spot archive."""
+    if not days:
+        return
+    open_grace = 4500 if symbol == "XAUUSD" else 900
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+        bounds = db.execute(
+            "SELECT min(time), max(time) FROM spot_bars WHERE symbol = ?",
+            (symbol,),
+        ).fetchone()
+        if not bounds or bounds[0] is None or bounds[1] is None:
+            for day, selected in days:
+                start, end = epoch(day - DAY, 18 * 60), epoch(day, eth_close(day))
+                yield Session(day, start, end, selected, symbol, None, "No spot bars available for this symbol.", bar_seconds=60)
+            return
+        min_sec, max_sec = int(bounds[0]) // 1000, int(bounds[1]) // 1000
+        # Stream in 60-day SQL chunks so multi-year runs stay fast and low-memory.
+        chunk_size = 60
+        for offset in range(0, len(days), chunk_size):
+            batch = days[offset:offset + chunk_size]
+            batch_start = epoch(batch[0][0] - DAY, 18 * 60)
+            batch_end = epoch(batch[-1][0], eth_close(batch[-1][0]))
+            rows = db.execute(
+                "SELECT time, open, high, low, close FROM spot_bars "
+                "WHERE symbol = ? AND time >= ? AND time < ? ORDER BY time",
+                (symbol, batch_start * 1000, batch_end * 1000),
+            ).fetchall()
+            idx = 0
+            total_rows = len(rows)
+            for day, selected in batch:
+                start, end = epoch(day - DAY, 18 * 60), epoch(day, eth_close(day))
+                issue = ""
+                if start < min_sec - open_grace or end - 60 > max_sec:
+                    issue = "The full ETH session is outside the spot archive."
+                session = Session(day, start, end, selected, symbol, None, issue, bar_seconds=60)
+                if not issue:
+                    start_ms, end_ms = start * 1000, end * 1000
+                    while idx < total_rows and rows[idx][0] < start_ms:
+                        idx += 1
+                    last = start - 1
+                    while idx < total_rows and rows[idx][0] < end_ms:
+                        ms, raw_o, raw_h, raw_l, raw_c = rows[idx]
+                        idx += 1
+                        ts = int(ms) // 1000
+                        if ts <= last or ts % 60:
+                            continue
+                        o = int(round(float(raw_o) * PRICE_SCALE))
+                        h = int(round(float(raw_h) * PRICE_SCALE))
+                        low = int(round(float(raw_l) * PRICE_SCALE))
+                        c = int(round(float(raw_c) * PRICE_SCALE))
+                        if o <= 0 or h <= 0 or low <= 0 or c <= 0:
+                            continue
+                        if h < o or h < c:
+                            h = max(h, o, c)
+                        if low > o or low > c:
+                            low = min(low, o, c)
+                        last = ts
+                        session.seconds[ts] = Bar(o, h, low, c)
+                session.prepare(open_grace_seconds=open_grace)
+                yield session

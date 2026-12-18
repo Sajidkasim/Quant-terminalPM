@@ -26,7 +26,7 @@ export function previewBracket(s: HtfSettings, side: 1 | -1, prices: ExamplePric
   if (risk < 0.25 || stop <= 0) return { error: 'The stop needs at least one tick of room.' }
   const target = fixed ? entry + side * Math.ceil(risk * s.rewardRisk * 4 - 1e-10) / 4 : prices.target
   const reward = (target - entry) * side
-  const multiplier = s.contract === 'MNQ' ? 2 : 20
+  const multiplier = { MNQ: 2, NQ: 20, ES: 50, XAUUSD: 1, EURUSD: 1000, GBPUSD: 1000 }[s.contract]
   const budget = s.accountSizeUsd * s.riskPercent / 100
   const initial = s.sizingMode === 'risk_percent' ? Math.floor(budget / (risk * multiplier)) : s.contracts
   const size = Math.min(initial, s.maxContracts ?? initial)

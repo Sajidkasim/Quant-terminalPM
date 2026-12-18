@@ -13,6 +13,13 @@ import type {
   DataSourceCreatePayload,
   DeskState,
   DiagnosticContext,
+  ExperimentCriteria,
+  PortfolioSimulateRequest,
+  PortfolioSimulateResponse,
+  ResearchEvaluateRequest,
+  ResearchLogResponse,
+  ResearchPlan,
+  QuoteSample,
   StrategyCreatePayload,
 } from './types'
 
@@ -149,7 +156,7 @@ export const api = {
   backtestOptions: (signal: AbortSignal) => request<BacktestOptions>('/api/backtests/options', { signal }),
   backtestBlueprint: (signal?: AbortSignal) =>
     request<{ path: string; markdown: string }>('/api/backtests/blueprint', { signal }),
-  backtestDiagnostics: (id: string, saved: boolean, signal: AbortSignal) =>
+  backtestDiagnostics: (id: string, saved: boolean, signal?: AbortSignal) =>
     request<DiagnosticContext>(`/api/backtests/${saved ? '' : 'drafts/'}${encodeURIComponent(id)}/diagnostics`, { signal }),
   launchBacktest: (payload: HistoricalRunRequest) =>
     request<HistoricalJob>('/api/backtests/jobs', { method: 'POST', body: JSON.stringify(payload) }),
@@ -198,6 +205,28 @@ export const api = {
     request<SimulationResult>(`/api/backtests/drafts/${encodeURIComponent(id)}/monte-carlo`, {
       method: 'POST', body: JSON.stringify(settings),
     }),
+
+  simulatePortfolio: (payload: PortfolioSimulateRequest) =>
+    request<PortfolioSimulateResponse>('/api/portfolio/simulate', {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+  getResearchLog: (signal?: AbortSignal) =>
+    request<ResearchLogResponse>('/api/research/log', { signal }),
+  evaluateResearch: (payload: ResearchEvaluateRequest) =>
+    request<ResearchLogResponse>('/api/research/evaluate', {
+      method: 'POST', body: JSON.stringify(payload),
+    }),
+  auditAllResearch: () =>
+    request<ResearchLogResponse>('/api/research/audit-all', { method: 'POST' }),
+  deleteResearchExperiment: (expId: string) =>
+    request<ResearchLogResponse>(`/api/research/log/${encodeURIComponent(expId)}`, { method: 'DELETE' }),
+  listResearchPlans: (signal?: AbortSignal) => request<ResearchPlan[]>('/api/research/plans', { signal }),
+  lockResearchPlan: (payload: ExperimentCriteria & { baselineRunId: string; months: string[] }) =>
+    request<ResearchPlan>('/api/research/plans', { method: 'POST', body: JSON.stringify(payload) }),
+  runResearchPlan: (id: string) =>
+    request<HistoricalJob>(`/api/research/plans/${encodeURIComponent(id)}/run`, { method: 'POST' }),
+  executionQuote: (contract: string, at: number, signal: AbortSignal) =>
+    request<QuoteSample | null>(`/api/execution/quote?contract=${encodeURIComponent(contract)}&at=${at}`, { signal }),
 
   clearEvents: () => request<DeskState>('/api/events', { method: 'DELETE' }),
 }

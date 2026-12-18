@@ -10,10 +10,16 @@ from pathlib import Path
 from typing import Callable, Literal, Optional
 
 from .backtests import (
-    BacktestCreate, BacktestModel, Clock, HTF_ID, HtfSettings, HistoricalRunRequest, LATE_MORNING_REVERSAL, OPENING_REVERSAL, OpeningSettings,
+    ASIA_LONDON_ID, AsiaLondonSettings, BacktestCreate, BacktestModel, Clock, HTF_ID, HTF_PIVOT_ID,
+    MACRO_ID, QUADRANT_ID, SMT_ID, HtfPivotSettings, HtfSettings, HistoricalRunRequest,
+    LATE_MORNING_REVERSAL, MacroSettings, OPENING_REVERSAL, OpeningSettings, QuadrantSettings,
 )
 from .htf_precision import run_request as run_htf
 from .nq_1120_reversal import DEFAULT_1120_SETTINGS, run_request as run_nq_1120
+from .nq_asia_london import DEFAULT_ASIA_LONDON_SETTINGS, run_request as run_asia_london
+from .nq_htf_pivot_m15 import DEFAULT_HTF_PIVOT_SETTINGS, run_request as run_htf_pivot
+from .nq_macro_reversal import run_request as run_macro
+from .nq_quadrant import run_request as run_quadrant
 from .nq_structure_shift import DEFAULT_NQ_SETTINGS, run_request as run_nq_structure_shift
 
 ProgressFn = Callable[[int, int], None]
@@ -33,9 +39,14 @@ class StrategyCatalogEntry(BacktestModel):
     entryModel: str
     stopModel: str
     targetModel: str
-    runnerKind: Literal["opening_structure_shift", "htf_precision", "none"] = "none"
+    runnerKind: Literal["opening_structure_shift", "htf_precision", "macro_reversal", "asia_london", "htf_pivot_m15", "none"] = "none"
     defaultHtf: Optional[HtfSettings] = None
+    defaultQuadrant: Optional[QuadrantSettings] = None
     defaultSettings: Optional[OpeningSettings] = None
+    defaultMacro: Optional[MacroSettings] = None
+    defaultAsiaLondon: Optional[AsiaLondonSettings] = None
+    defaultHtfPivot: Optional[HtfPivotSettings] = None
+    supportsSpot: bool = False
     referenceStart: Clock = OPENING_REVERSAL.start
     referenceEnd: Clock = OPENING_REVERSAL.bias_end
 
@@ -91,6 +102,56 @@ STRATEGIES: tuple[StrategyRegistration, ...] = (
     ),
     StrategyRegistration(
         entry=StrategyCatalogEntry(
+            id=MACRO_ID, name="NQ / MNQ New York Macro Reversal", shortName="New York Macro Reversal",
+            category="mean_reversion", status="ready", runnable=True, symbol="MNQ / NQ",
+            datasetRequirement="Databento GLBX.MDP3 · ohlcv-1s",
+            modulePath="backend/nq_macro_reversal.py", runnerKind="macro_reversal",
+            defaultMacro=MacroSettings(macroStart="both", dayAnchor="20:00", entryModel="pullback_fvg_retest",
+                                       sizingMode="risk_percent", londonTimezone="America/New_York"),
+            referenceStart="09:50", referenceEnd="11:10",
+            summary="Fade a sweep of the running day high or low from 20:00 New York on the previous evening.",
+            entryModel="After a sweep and pullback, require a 15s, 30s or 1m body to close through the confirmed swing. Retest the FVG that spans the broken level.",
+            stopModel="One tick beyond the sweep extreme. Size to 1% of the reference account, including modeled costs. Timed exit at the cash close.",
+            targetModel="Run 2R or 3R on the same entry and stop. Save both runs to compare.",
+        ),
+        runner=run_macro,
+    ),
+    StrategyRegistration(
+        entry=StrategyCatalogEntry(
+            id=SMT_ID, name="NQ / ES New York Reversal · Optional SMT", shortName="NQ / ES New York Reversal · SMT",
+            category="mean_reversion", status="ready", runnable=True, symbol="NQ / ES",
+            datasetRequirement="Databento GLBX.MDP3 · paired NQ / ES one-minute bars",
+            modulePath="backend/nq_macro_reversal.py", runnerKind="macro_reversal",
+            defaultMacro=MacroSettings(macroStart="both", macroSchedule="extended", smtMode="required", dayAnchor="00:00", triggerSeconds=60,
+                                       entryModel="displacement_fvg_retest", sizingMode="risk_percent",
+                                       londonTimezone="America/New_York"),
+            referenceStart="09:30", referenceEnd="14:00",
+            summary="Choose the extended New York window or either macro. Use paired NQ and ES bars with optional SMT.",
+            entryModel="After the sweep, a one-minute candle body must cross the last confirmed swing and form the middle candle of an FVG. Entry waits for a retest.",
+            stopModel="One tick beyond the NQ wick in the sweep minute. Size whole contracts to 1% planned risk. Time exit 16:00 New York.",
+            targetModel="Run a fixed 2R or 3R target. Compare matched runs with SMT required and off.",
+        ),
+        runner=run_macro,
+    ),
+    StrategyRegistration(
+        entry=StrategyCatalogEntry(
+            id=QUADRANT_ID, name="NQ / MNQ Quadrant · Rejection Wick", shortName="Quadrant · Rejection Wick",
+            category="custom", status="ready", runnable=True, symbol="NQ / MNQ",
+            datasetRequirement="Databento GLBX.MDP3 · NQ/MNQ one-second outrights",
+            modulePath="backend/nq_quadrant.py", runnerKind="htf_precision",
+            defaultQuadrant=QuadrantSettings(keyMinutes=240, minWickPct=50, allowProxy=True, maxContracts=None,
+                                             strength=1, fillMode="next", stopMode="structure",
+                                             targetMode="fixed_rr", rewardRisk=2),
+            referenceStart="09:30", referenceEnd="11:30",
+            summary="Trade a reaction to either Fibonacci band of a completed daily or 4h rejection wick.",
+            entryModel="Touch a band, then confirm with selected 15s, 30s or 1m MSS, CISD or IFVG and displacement.",
+            stopModel="One tick beyond the local confirmation swing by default.",
+            targetModel="2R, 3R or the first edge of the opposite quadrant. Flat at the New York cash close.",
+        ),
+        runner=run_quadrant,
+    ),
+    StrategyRegistration(
+        entry=StrategyCatalogEntry(
             id=HTF_ID, name="NQ / MNQ · HTF Precision", shortName="HTF Precision",
             category="custom", status="ready", runnable=True, symbol="MNQ / NQ",
             datasetRequirement="Databento GLBX.MDP3 · full ETH ohlcv-1s",
@@ -105,6 +166,52 @@ STRATEGIES: tuple[StrategyRegistration, ...] = (
             targetModel="Compare opposing swings, gaps and a fixed R multiple on identical entries.",
         ),
         runner=run_htf,
+    ),
+    StrategyRegistration(
+        entry=StrategyCatalogEntry(
+            id=ASIA_LONDON_ID,
+            name="NQ / MNQ Asia Sweep · London Killzone Reversal",
+            shortName="Asia Sweep · London Killzone",
+            category="mean_reversion",
+            status="ready",
+            runnable=True,
+            symbol="MNQ / NQ / XAU / GBP / EUR",
+            datasetRequirement="Databento Futures (1s/1m) + Spot (XAUUSD, GBPUSD, EURUSD)",
+            modulePath="backend/nq_asia_london.py",
+            runnerKind="asia_london",
+            defaultAsiaLondon=DEFAULT_ASIA_LONDON_SETTINGS,
+            supportsSpot=True,
+            referenceStart="20:00",
+            referenceEnd="02:00",
+            summary="Tracks the Asia Range (20:00–02:00 NY) and fades the first London Killzone (02:00–05:00) sweep on 1-minute candle-close confirmation.",
+            entryModel="First Asia High/Low sweep locks bearish/bullish bias. Confirms via 1m candle close: MSS (pivot length), IFVG (lookback), or CISD.",
+            stopModel="Continuously tracked sweep extreme wick plus configurable tick buffer.",
+            targetModel="1:2 RR, 1:3 RR, or 50/50 split across 1:2 and 1:3 RR. Optional 1-trade-per-London-session limit.",
+        ),
+        runner=run_asia_london,
+    ),
+    StrategyRegistration(
+        entry=StrategyCatalogEntry(
+            id=HTF_PIVOT_ID,
+            name="HTF Structure · Weekly Pivots · M15 MSS",
+            shortName="HTF Weekly Pivot · M15 MSS",
+            category="momentum",
+            status="ready",
+            runnable=True,
+            symbol="MNQ / NQ / ES / XAU / GBP / EUR",
+            datasetRequirement="All datasets · Futures (1s/1m) + Spot (XAUUSD, GBPUSD, EURUSD)",
+            modulePath="backend/nq_htf_pivot_m15.py",
+            runnerKind="htf_pivot_m15",
+            defaultHtfPivot=DEFAULT_HTF_PIVOT_SETTINGS,
+            supportsSpot=True,
+            referenceStart="18:00",
+            referenceEnd="17:00",
+            summary="Higher-timeframe (4H / Daily) structure continuation into 62%–79% Fib retracement and Weekly Pivots (P, S1–S3, R1–R3) with mandatory M15 Market Structure Shift.",
+            entryModel="HTF BOS sets bias & Fib leg (62%–79%). Requires Weekly Pivot Rejection or Acceptance followed by a mandatory M15 MSS close; enters on next M15 open.",
+            stopModel="M15 swing forming the MSS, or exact Weekly Pivot (zero extra buffer) when a pivot sits within the configured snap %.",
+            targetModel="Nearest qualifying HTF liquidity (PDH/PDL, PWH/PWL, H4 Swing) or next Weekly Pivot meeting minimum R:R (default 1.5R). Overnight holds allowed.",
+        ),
+        runner=run_htf_pivot,
     ),
 )
 

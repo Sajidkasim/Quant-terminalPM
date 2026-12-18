@@ -124,6 +124,7 @@ class ExitOutcome:
     price: int
     kind: ExitKind
     reason: str
+    competingLevels: bool = False
 
 
 def validate_bracket(
@@ -185,24 +186,29 @@ def scan_bracket(seconds: dict[int, Bar], plan: TradePlan, config: ExitConfig,
         bar = seconds.get(second)
         if bar is None:
             continue
+        waiting_for_touch = (config.resting_limit and second == plan.entry_second
+                             and (bar.open - plan.entry_price) * plan.side > 0)
         if (bar.open - active_stop) * plan.side < 0:
             label = "breakeven" if at_breakeven else plan.stop_label
             return ExitOutcome(second, bar.open, "gap_stop", f"Price gapped through the {label} stop.")
-        if plan.target_price is not None and (bar.open - plan.target_price) * plan.side >= 0:
+        if (not waiting_for_touch and plan.target_price is not None
+                and (bar.open - plan.target_price) * plan.side >= 0):
             return ExitOutcome(second, plan.target_price, "target", f"Price reached the {plan.target_label}.")
         adverse, favorable = (bar.low, bar.high) if plan.side > 0 else (bar.high, bar.low)
-        if (config.resting_limit and second == plan.entry_second
-                and (bar.open - plan.entry_price) * plan.side > 0):
+        if waiting_for_touch:
             # The high/low on the profitable side may precede an intrasecond
             # limit fill. Only the close is known to be after that touch.
             favorable = bar.close
         if (adverse - active_stop) * plan.side <= 0:
+            competing = plan.target_price is not None and (favorable - plan.target_price) * plan.side >= 0
             if at_breakeven:
                 return ExitOutcome(
                     second, active_stop, "breakeven",
                     f"Stop hit at breakeven (armed after {config.breakeven_at_r:g}R).",
+                    competingLevels=competing,
                 )
-            return ExitOutcome(second, active_stop, "stop", f"Price reached the {plan.stop_label} stop.")
+            return ExitOutcome(second, active_stop, "stop", f"Price reached the {plan.stop_label} stop.",
+                               competingLevels=competing)
         if plan.target_price is not None and (favorable - plan.target_price) * plan.side >= 0:
             return ExitOutcome(second, plan.target_price, "target", f"Price reached the {plan.target_label}.")
         if not at_breakeven and be_trigger is not None and (favorable - be_trigger) * plan.side >= 0:

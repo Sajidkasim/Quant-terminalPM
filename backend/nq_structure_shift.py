@@ -28,10 +28,12 @@ from .execution_model import (
     compute_range_target, round_tick_away, simulate_bracket_exit, validate_bracket,
 )
 from .historical_bars import Bar, NY, PRICE_SCALE, epoch, read_bars
+from .replay_data import MINUTE_EXECUTION_NOTE, archive_version, replay_source_label
 from .market_indicators import PriorSession, closed_vwap, previous_regular_session, prior_session
+from .market_regime import session_regime_gate
 
-SUPPORTED_PARENTS = ("NQ.FUT", "MNQ.FUT")
-SUPPORTED_CONTINUOUS = ("NQ.v.0", "MNQ.v.0", "NQ.c.0", "MNQ.c.0")
+SUPPORTED_PARENTS = ("NQ.FUT", "MNQ.FUT", "ES.FUT")
+SUPPORTED_CONTINUOUS = ("NQ.v.0", "MNQ.v.0", "NQ.c.0", "MNQ.c.0", "ES.v.0", "ES.c.0")
 QUARTERLY_CODES = ((3, "H"), (6, "M"), (9, "U"), (12, "Z"))
 OPEN_MINUTE = 9 * 60 + 30
 CUTOFF = 15 * 60
@@ -107,8 +109,9 @@ def archive_contracts(header: Metadata) -> list[str]:
 def choose_data_contract(available: list[str], requested: str, allow_proxy: bool) -> str:
     if requested in available:
         return requested
-    if len(available) == 1 and allow_proxy:
-        return available[0]
+    proxy = {"MNQ": "NQ", "NQ": "MNQ"}.get(requested)
+    if allow_proxy and proxy is not None and proxy in available:
+        return proxy
     raise ValueError(f"Native {requested} replay needs a matching archive. Select a matching archive or explicitly enable proxy sizing.")
 
 
@@ -184,6 +187,7 @@ class Exit:
     price: int
     kind: ExitKind
     reason: str
+    competingLevels: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -220,10 +224,12 @@ class EntrySignal:
     opposite_swing: Optional[int]
     target_swing: Optional[int]
     confirmations: tuple[Confirmation, ...] = ()
+    swing_offset: Optional[int] = None
 
 
 def entry_signals(candles: dict[int, Bar], side: int, settings: OpeningSettings,
-                  *, window: ReversalWindow = OPENING_REVERSAL) -> Iterator[EntrySignal]:
+                  *, window: ReversalWindow = OPENING_REVERSAL,
+                  signal_start: Optional[int] = None) -> Iterator[EntrySignal]:
     def swing_price(bar: Bar) -> int:
         return bar.high if side > 0 else bar.low
 
@@ -231,10 +237,10 @@ def entry_signals(candles: dict[int, Bar], side: int, settings: OpeningSettings,
         return bar.low if side > 0 else bar.high
 
     interval = settings.triggerSeconds
-    swings: list[int] = []
+    swings: list[tuple[int, int]] = []
     opp_swings: list[int] = []
     morning_extreme: Optional[int] = None
-    first_signal = opening_offset(settings.entryStart)
+    first_signal = opening_offset(settings.entryStart) if signal_start is None else signal_start
     last_entry = opening_offset(settings.entryEnd)
     start = opening_offset(window.start)
     without_mss = settings.entryConfirmation in NO_MSS_TRIGGERS
@@ -255,13 +261,14 @@ def entry_signals(candles: dict[int, Bar], side: int, settings: OpeningSettings,
         if left is not None and previous is not None:
             level = swing_price(previous)
             if (level - swing_price(left)) * side > 0 and (level - swing_price(current)) * side > 0:
-                swings.append(level)
+                swings.append((offset - interval, level))
             opp_level = opp_price(previous)
             if (opp_level - opp_price(left)) * side < 0 and (opp_level - opp_price(current)) * side < 0:
                 opp_swings.append(opp_level)
         if offset < first_signal or previous is None:
             continue
         confirmations = tracker.active(first_signal) if tracker is not None else ()
+        swing_offset = None
         if without_mss:
             # When both are required, the earlier confirmation must still be valid.
             if settings.entryConfirmation != "cisd_ifvg_both":
@@ -274,16 +281,16 @@ def entry_signals(candles: dict[int, Bar], side: int, settings: OpeningSettings,
         else:
             if not swings:
                 continue
-            reference = swings[-1]
+            swing_offset, reference = swings[-1]
             if (previous.close - reference) * side > 0 or (current.close - reference) * side <= 0:
                 continue
         target_swing = min(
-            (level for level in swings if (level - current.close) * side > 0),
+            (level for _, level in swings if (level - current.close) * side > 0),
             key=lambda level: (level - current.close) * side,
             default=None,
         )
         yield EntrySignal(offset, reference, morning_extreme,
-                          opp_swings[-1] if opp_swings else None, target_swing, confirmations)
+                          opp_swings[-1] if opp_swings else None, target_swing, confirmations, swing_offset)
 
 
 def find_entry(seconds: dict[int, Bar], candles: dict[int, Bar], side: int, stop: int,
@@ -446,7 +453,7 @@ def find_exit(seconds: dict[int, Bar], entry: Entry, settings: OpeningSettings =
             tick_scale=NQ_TICK_SCALE,
         ),
     )
-    return Exit(outcome.second, outcome.price, outcome.kind, outcome.reason)
+    return Exit(outcome.second, outcome.price, outcome.kind, outcome.reason, outcome.competingLevels)
 
 
 def plan_session(day: date, seconds: dict[int, Bar],
@@ -616,7 +623,8 @@ def replay_indicators(planned: PlannedTrade, settings: OpeningSettings, opened_a
 
 def record_trade(day: date, planned: PlannedTrade,
                  close: Exit, settings: OpeningSettings, *, native_entry_at: Optional[float] = None,
-                 native_exit_at: Optional[float] = None) -> tuple[ClosedTrade, BacktestSession]:
+                 native_exit_at: Optional[float] = None,
+                 replay_end_offset: Optional[int] = None) -> tuple[ClosedTrade, BacktestSession]:
     entry = planned.entry
     trade_contracts = planned.contracts
     multiplier = CONTRACT_MULTIPLIERS[settings.contract]
@@ -625,7 +633,7 @@ def record_trade(day: date, planned: PlannedTrade,
     opened_at = epoch(day, OPEN_MINUTE)
     entry_bucket = entry.second - entry.second % interval
     exit_bucket = close.second - close.second % interval
-    replay_end_bucket = exit_bucket + settings.postExitMinutes * 60
+    replay_end_bucket = exit_bucket + settings.postExitMinutes * 60 if replay_end_offset is None else replay_end_offset
     direction = "Long" if side > 0 else "Short"
     relation = "above" if side > 0 else "below"
     signal_kind = None
@@ -661,6 +669,8 @@ def record_trade(day: date, planned: PlannedTrade,
             signalConfirmedAt=opened_at + entry.signal + interval,
             signalKind=signal_kind,
             modeledEntryAt=opened_at + entry.second, modeledExitAt=opened_at + close.second,
+            eligibleEntryAt=opened_at + entry.signal + interval, entryOrder="next_open",
+            competingLevels=close.competingLevels,
             nativeEntryAt=native_entry_at, nativeExitAt=native_exit_at,
             entryPrice=entry.price / PRICE_SCALE, stopPrice=entry.stop / PRICE_SCALE,
             targetPrice=entry.target / PRICE_SCALE, exitPrice=close.price / PRICE_SCALE, exitKind=close.kind,
@@ -680,16 +690,17 @@ def record_trade(day: date, planned: PlannedTrade,
                                   referenceContext=planned.reference_context)
 
 
-def archive_header(path: Path) -> Metadata:
+def archive_header(path: Path, *, allow_minutes: bool = False) -> Metadata:
     header = read_dbn_metadata(path, ".dbn.zst")
     stype = str(header.stype_in)
     valid_parent = stype == "parent" and any(sym in header.symbols for sym in SUPPORTED_PARENTS)
     valid_cont = stype == "continuous" and any(sym in header.symbols for sym in SUPPORTED_CONTINUOUS)
-    if (header.dataset != "GLBX.MDP3" or str(header.schema) != "ohlcv-1s"
+    schemas = {"ohlcv-1s", "ohlcv-1m"} if allow_minutes else {"ohlcv-1s"}
+    if (header.dataset != "GLBX.MDP3" or str(header.schema) not in schemas
             or str(header.stype_out) != "instrument_id"
             or not (valid_parent or valid_cont)
             or not header.mappings):
-        raise ValueError("Use a Databento GLBX.MDP3 NQ/MNQ archive with 1-second OHLCV and instrument mappings.")
+        raise ValueError("Use a supported Databento equity-index OHLCV archive with instrument mappings.")
     return header
 
 
@@ -700,10 +711,12 @@ def scheduled_days(month: str) -> list[date]:
 
 
 def read_sessions(path: Path, days: list[date], settings: OpeningSettings,
-                  header: Metadata, *, window: ReversalWindow = OPENING_REVERSAL
+                  header: Metadata, *, window: ReversalWindow = OPENING_REVERSAL,
+                  replay_start_offset: Optional[Callable[[date], int]] = None,
                   ) -> Iterator[tuple[date, dict[int, Bar], str, str, Optional[PriorSession], str]]:
     """Read selected sessions and, when needed, their preceding regular sessions in one pass."""
     cutoff = opening_offset(settings.timedExit)
+    minute_bars = str(header.schema) == "ohlcv-1m"
     degraded_dates = load_degraded_dates(path)
     data_contract = choose_data_contract(archive_contracts(header), settings.contract, settings.allowProxy)
     selected_days = set(days)
@@ -721,6 +734,8 @@ def read_sessions(path: Path, days: list[date], settings: OpeningSettings,
                 continue
             opening = epoch(day, OPEN_MINUTE)
             window_start = opening if settings.uses_vwap else opening + opening_offset(window.start)
+            if replay_start_offset is not None:
+                window_start = opening + replay_start_offset(day)
             close_minute = session_close(day)
             replay_available = selected and minute_of_day(settings.timedExit) <= close_minute
             if selected and not replay_available:
@@ -737,20 +752,25 @@ def read_sessions(path: Path, days: list[date], settings: OpeningSettings,
                 regular_close + settings.triggerSeconds,
                 opening + cutoff + max(CUTOFF_FALLBACK_SECONDS, settings.postExitMinutes * 60) + settings.triggerSeconds,
             ) if replay_available else 0
+            if minute_bars and replay_available:
+                replay_end = epoch(day, minute_of_day(settings.timedExit)) + max(60, (settings.postExitMinutes + 1) * 60)
+                replay_end = min(replay_end, regular_close + 60)
             stop_reading = max(replay_end, regular_close if collect_prior else 0)
             bars: dict[int, Bar] = {}
-            previous_offset = -1
+            previous_offset = min(0, window_start - opening) - 1
             seen_minutes: set[int] = set()
             high = low = last_close = None
             while pending is not None and pending.ts_event < stop_reading * PRICE_SCALE:
                 second = pending.ts_event // PRICE_SCALE
-                if pending.instrument_id == inst_id and second >= opening:
+                if pending.instrument_id == inst_id and second >= min(opening, window_start):
                     offset = second - opening
+                    if minute_bars and offset % 60:
+                        raise ValueError(f"Misaligned one-minute bar on {day}.")
                     if offset <= previous_offset:
                         problem = "Duplicate" if offset == previous_offset else "Out-of-order"
                         raise ValueError(f"{problem} {contract_symbol} bar at {datetime.fromtimestamp(second, NY).isoformat()}.")
                     previous_offset = offset
-                    if collect_prior and second < regular_close:
+                    if collect_prior and opening <= second < regular_close:
                         seen_minutes.add(offset // 60)
                         high = pending.high if high is None else max(high, pending.high)
                         low = pending.low if low is None else min(low, pending.low)
@@ -775,6 +795,33 @@ def read_sessions(path: Path, days: list[date], settings: OpeningSettings,
                 yield day, bars, "", contract_symbol or "NQ", prior, issue
 
 
+def replay_sessions(path: Path, days: list[date], settings: OpeningSettings, header: Metadata, *,
+                    fallback: Optional[Path] = None, window: ReversalWindow = OPENING_REVERSAL,
+                    replay_start_offset: Optional[Callable[[date], int]] = None):
+    primary_minutes = str(header.schema) == "ohlcv-1m"
+    primary = read_sessions(path, days, settings, header, window=window, replay_start_offset=replay_start_offset)
+    if fallback is None:
+        for row in primary:
+            yield row, 60 if primary_minutes else 1
+        return
+    with closing(primary):
+        minute_header = archive_header(fallback, allow_minutes=True)
+        with closing(read_sessions(fallback, days, settings, minute_header, window=window,
+                                   replay_start_offset=replay_start_offset)) as minutes:
+            for a, b in zip(primary, minutes):
+                _, bars, issue, symbol, prior, _ = a
+                _, minute_bars, minute_issue, minute_symbol, minute_prior, _ = b
+                # Choose one resolution for the whole execution session, and only
+                # compare identical outrights across the two archives.
+                if (not minute_issue and minute_bars and (not symbol or symbol == minute_symbol)
+                        and (issue or minute_bars.keys() - {t - t % 60 for t in bars})):
+                    yield b, 60
+                elif prior is None and minute_prior is not None and symbol == minute_symbol:
+                    yield (*a[:4], minute_prior, ""), 1
+                else:
+                    yield a, 1
+
+
 def build_run(path: Path, months: list[str], settings: OpeningSettings, trades: list[ClosedTrade],
               coverage: list[BacktestSession], snapshot: Optional[HistoricalRunSnapshot]) -> BacktestCreate:
     window = snapshot.request.reversal_window if snapshot else OPENING_REVERSAL
@@ -784,6 +831,8 @@ def build_run(path: Path, months: list[str], settings: OpeningSettings, trades: 
     interval = settings.triggerSeconds
     multiplier = CONTRACT_MULTIPLIERS[settings.contract]
     tick_usd = 0.25 * multiplier
+    resolution = replay_source_label(coverage)
+    root = snapshot.dataContract if snapshot and snapshot.dataContract else settings.contract
     stop_rule = {
         "morning_extreme": "Use the low (for longs) or high (for shorts) from the reference window start through the signal candle as the stop.",
         "structure_swing": f"Use the latest confirmed opposite {interval}-second swing (falling back to the window extreme) as the stop.",
@@ -809,7 +858,7 @@ def build_run(path: Path, months: list[str], settings: OpeningSettings, trades: 
     )
     filters = []
     if settings.vwapMaxDistancePoints is not None:
-        filters.append(f"Require signal close within {settings.vwapMaxDistancePoints:g} points of the 09:30 NY bar-based session VWAP (one-second HLC3 × volume).")
+        filters.append(f"Require signal close within {settings.vwapMaxDistancePoints:g} points of the 09:30 NY bar-based session VWAP (source-bar HLC3 × volume).")
     if settings.pivotMaxDistancePoints is not None:
         filters.append(f"Require signal close within {settings.pivotMaxDistancePoints:g} points of prior regular-session {settings.pivotLevel} on the same outright.")
     if trigger is None and settings.entryConfirmation != "mss_only":
@@ -865,7 +914,8 @@ def build_run(path: Path, months: list[str], settings: OpeningSettings, trades: 
             name=f"{settings.contract} {window.name} · {interval}s {trigger or 'Structure Shift'}",
             version=window.strategy_id,
             parameters={"timezone": "America/New_York", "openingWindow": window.label,
-                        "contextSeconds": 60, "executionSeconds": 1,
+                        "contextSeconds": 60,
+                        **({"executionSeconds": 60 if resolution == "1-minute" else 1} if not resolution.endswith("fallback") else {}),
                         "tickSize": 0.25, "pointMultiplier": multiplier,
                         "rollRule": "CME quarterly Monday before 3rd Friday (H/M/U/Z)",
                         "swingBarsPerSide": 1, "maxTradesPerDay": 1,
@@ -879,19 +929,20 @@ def build_run(path: Path, months: list[str], settings: OpeningSettings, trades: 
                    f"stop and target and entry occurs before {settings.entryEnd}. Take at most one trade per day. "
                    f"Exit at stop, target, or {settings.timedExit}, whichever comes first."),
         ),
-        dataset=f"Databento GLBX.MDP3 NQ 1-second outrights · {path.name}"[:200],
+        dataset=f"Databento GLBX.MDP3 {root} {resolution} outrights · {path.name}"[:200],
         periodStart=start.isoformat(), periodEnd=(end - timedelta(days=1)).isoformat(),
         trades=trades, sessions=coverage, pnlBasis="net" if snapshot else "gross", historical=snapshot,
         executionNotes=(f"{sizing_note} Each side deducts ${settings.feeCentsPerContractPerSide / 100:.2f}/contract "
                         f"plus {settings.slippageTicksPerSide} tick(s) (${settings.slippageTicksPerSide * tick_usd:.2f}/contract) "
                         "slippage from gross P&L. "
-                        "Chart prices show modeled NQ outright fills before cost deductions. One active front-month outright "
+                        f"Chart prices show modeled {root} outright fills before cost deductions. One active front-month outright "
                         "contract is traded per session (rolling Monday before CME 3rd-Friday expiry; spreads excluded). "
-                        f"Entry uses the first trade open of the next {interval}-second candle. One-second OHLC evaluates stops and targets. "
+                        f"Entry uses the first available open of the next {interval}-second candle. Replay source: {resolution}. "
                         "Stop gaps fill at the worse open. Target touches fill at the limit price. When both levels "
-                        "are touched within a second and the open is between them, the stop wins. The time exit "
-                        f"uses the first traded second at or after {settings.timedExit}:00 (within that minute). Replay markers sit on their {interval}-second candles."
-                        f"{post_note} Degraded/missing dates in condition.json are marked unavailable; empty intervals are never synthesized."),
+                        "are touched in a source bar and the open is between them, the stop wins. The time exit "
+                        f"uses the first available open at or after {settings.timedExit}:00 (within that minute). Replay markers sit on their {interval}-second candles."
+                        + (f" {MINUTE_EXECUTION_NOTE}" if "minute" in resolution else "")
+                        + f"{post_note} Degraded/missing dates in condition.json are marked unavailable; empty intervals are never synthesized."),
     )
 
 
@@ -903,20 +954,28 @@ def build_month(path: Path, month: str, settings: OpeningSettings, trades: list[
 def execute_months(path: Path, months: list[str], settings: OpeningSettings,
                    progress: Callable[[int, int], None],
                    snapshots: dict[str, HistoricalRunSnapshot], *,
-                   window: ReversalWindow = OPENING_REVERSAL) -> list[BacktestCreate]:
-    header = archive_header(path)
+                   window: ReversalWindow = OPENING_REVERSAL, fallback: Optional[Path] = None) -> list[BacktestCreate]:
+    header = archive_header(path, allow_minutes=settings.triggerSeconds >= 60)
     ordered_months = sorted(months)
     days = [day for month in ordered_months for day in scheduled_days(month)]
     all_trades: list[ClosedTrade] = []
     all_coverage: list[BacktestSession] = []
     progress(0, len(days))
-    for done, (day, bars, unavailable, contract_symbol, prior, prior_issue) in enumerate(read_sessions(path, days, settings, header, window=window), 1):
+    for done, (row, bar_seconds) in enumerate(replay_sessions(
+        path, days, settings, header, window=window, fallback=fallback if settings.triggerSeconds >= 60 else None,
+    ), 1):
+        day, bars, unavailable, contract_symbol, prior, prior_issue = row
         if unavailable:
             trade = None
             session = BacktestSession(date=day.isoformat(), outcome="unavailable", reason=unavailable)
         else:
-            trade, session = evaluate(day, bars, settings, contract_symbol=contract_symbol, prior=prior, prior_issue=prior_issue, window=window)
-        all_coverage.append(session)
+            blocked = session_regime_gate(settings.allowedRegimes, day.isoformat())
+            if blocked is not None:
+                trade = None
+                session = BacktestSession(date=day.isoformat(), outcome="skipped", reason=blocked)
+            else:
+                trade, session = evaluate(day, bars, settings, contract_symbol=contract_symbol, prior=prior, prior_issue=prior_issue, window=window)
+        all_coverage.append(session.model_copy(update={"sourceBarSeconds": bar_seconds}) if bars else session)
         if trade is not None:
             all_trades.append(trade)
         progress(done, len(days))
@@ -933,15 +992,15 @@ def archive_fingerprint(info: stat_result) -> tuple[int, int, int, int]:
 
 
 def run_request(path: Path, request: HistoricalRunRequest, batch_id: str,
-                progress: Callable[[int, int], None]) -> list[BacktestCreate]:
-    before = path.stat()
+                progress: Callable[[int, int], None], *, fallback: Optional[Path] = None) -> list[BacktestCreate]:
+    size, version = archive_version(path, fallback)
     snapshots = {
         month: HistoricalRunSnapshot(batchId=batch_id, month=month, request=request,
-                                     archiveSizeBytes=before.st_size, archiveModifiedAt=str(before.st_mtime_ns))
+                                     archiveSizeBytes=size, archiveModifiedAt=version)
         for month in request.months
     }
-    results = execute_months(path, request.months, request.settings, progress, snapshots, window=request.reversal_window)
-    if archive_fingerprint(before) != archive_fingerprint(path.stat()):
+    results = execute_months(path, request.months, request.settings, progress, snapshots, window=request.reversal_window, fallback=fallback)
+    if (size, version) != archive_version(path, fallback):
         raise ValueError("The dataset changed during replay. Run it again after the archive is stable.")
     return results
 

@@ -1,9 +1,11 @@
-import type { ClosedTrade, DiagnosticContext, ReferenceContext, SavedBacktest, TradeReplay } from './types'
+import type { ClosedTrade, DiagnosticContext, ReferenceContext, RegimeCode, SavedBacktest, SessionRegime, TradeReplay } from './types'
 
-export type Grouping = 'year' | 'month' | 'season' | 'weekday' | 'ratio' | 'range' | 'rate' | 'side' | 'exit'
+export type Grouping = 'year' | 'month' | 'season' | 'weekday' | 'regime' | 'bias' | 'ratio' | 'range' | 'rate' | 'side' | 'exit' | 'pivot' | 'pivot_reaction' | 'pivot_stop' | 'pivot_target'
 export type DiagnosticBucket = {
   key: string
   pnl: number
+  grossWins: number
+  grossLosses: number
   trades: number
   wins: number
   covered: number
@@ -12,8 +14,17 @@ export type DiagnosticBucket = {
   indices: number[]
 }
 
+export const REGIME_META: Record<RegimeCode, { label: string; subtitle: string; order: number }> = {
+  low_vol_trend: { label: 'Low-Vol Trend', subtitle: 'Quiet grind', order: 0 },
+  high_vol_trend: { label: 'High-Vol Trend', subtitle: 'Strong expansion', order: 1 },
+  low_vol_chop: { label: 'Low-Vol Chop', subtitle: 'Dead sideways', order: 2 },
+  high_vol_chop: { label: 'High-Vol Chop', subtitle: 'Violent two-way', order: 3 },
+}
+
+export const REGIME_ORDER: readonly RegimeCode[] = ['low_vol_trend', 'high_vol_trend', 'low_vol_chop', 'high_vol_chop']
+
 type Session = SavedBacktest['sessions'][number]
-type BucketInput = { date: string; reference?: ReferenceContext; rate?: number; trade?: ClosedTrade }
+type BucketInput = { date: string; reference?: ReferenceContext; rate?: number; regime?: SessionRegime; trade?: ClosedTrade }
 
 const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
@@ -34,12 +45,14 @@ export function rangeBucket(context?: ReferenceContext) {
   return '≥100 pts'
 }
 
-function groupKey(group: Grouping, { date, reference, rate, trade }: BucketInput) {
+function groupKey(group: Grouping, { date, reference, rate, regime, trade }: BucketInput) {
   switch (group) {
     case 'year': return date.slice(0, 4)
     case 'month': return date.slice(0, 7)
     case 'season': return months[Number(date.slice(5, 7)) - 1]
     case 'weekday': return weekdays[new Date(date + 'T00:00:00Z').getUTCDay()]
+    case 'regime': return regime ? REGIME_META[regime.regime].label : 'Unclassified'
+    case 'bias': return regime ? (regime.bias === 'bull' ? 'Bull (20d up)' : 'Bear (20d down)') : 'Unclassified'
     case 'ratio': return moveBucket(reference)
     case 'range': return rangeBucket(reference)
     case 'rate': return rate == null ? 'Unknown' : rate < 2 ? 'Below 2%' : rate < 4 ? '2% to below 4%' : '4% or higher'
@@ -47,6 +60,10 @@ function groupKey(group: Grouping, { date, reference, rate, trade }: BucketInput
     case 'exit': return trade?.replay ? ({
       timed: 'Time exit', stop: 'Stop', gap_stop: 'Stop gap', target: 'Target', breakeven: 'Breakeven stop',
     })[trade.replay.exitKind] : 'Unknown'
+    case 'pivot': return trade?.replay?.htfPivot ? `Weekly ${trade.replay.htfPivot.pivotName}` : 'Unknown'
+    case 'pivot_reaction': return trade?.replay?.htfPivot ? `Weekly ${trade.replay.htfPivot.pivotName} · ${trade.replay.htfPivot.reactionKind}` : 'Unknown'
+    case 'pivot_stop': return trade?.replay?.htfPivot ? trade.replay.htfPivot.stopSource : 'Unknown'
+    case 'pivot_target': return trade?.replay?.htfPivot ? trade.replay.htfPivot.targetName : 'Unknown'
   }
 }
 
@@ -56,20 +73,22 @@ export function diagnosticGroups(
   const buckets = new Map<string, DiagnosticBucket & { peak: number }>()
   const references = new Map<string, ReferenceContext>()
   const rates = new Map(context?.rates.map((row) => [row.date, row.percent]))
+  const regimes = new Map(context?.regimes?.map((row) => [row.date, row]))
   for (const session of sessions) {
     if (session.referenceContext && session.outcome !== 'unavailable') references.set(session.date, session.referenceContext)
   }
   for (const row of context?.references ?? []) references.set(row.date, row)
   function bucketFor(date: string, trade?: ClosedTrade) {
-    const key = groupKey(group, { date, trade, reference: references.get(date), rate: rates.get(date) })
+    const key = groupKey(group, { date, trade, reference: references.get(date), rate: rates.get(date), regime: regimes.get(date) })
     let bucket = buckets.get(key)
     if (!bucket) {
-      bucket = { key, pnl: 0, peak: 0, maxDrawdown: 0, trades: 0, wins: 0, covered: 0, unavailable: 0, indices: [] }
+      bucket = { key, pnl: 0, grossWins: 0, grossLosses: 0, peak: 0, maxDrawdown: 0, trades: 0, wins: 0, covered: 0, unavailable: 0, indices: [] }
       buckets.set(key, bucket)
     }
     return bucket
   }
-  if (group !== 'side' && group !== 'exit') {
+  const tradeOnlyGroups: readonly Grouping[] = ['side', 'exit', 'pivot', 'pivot_reaction', 'pivot_stop', 'pivot_target']
+  if (!tradeOnlyGroups.includes(group)) {
     for (const session of sessions) {
       const bucket = bucketFor(session.date)
       if (session.outcome === 'unavailable') bucket.unavailable += 1
@@ -80,12 +99,75 @@ export function diagnosticGroups(
     const bucket = bucketFor((trade.sessionDate ?? trade.closedAt).slice(0, 10), trade)
     bucket.trades += 1
     bucket.wins += Number(trade.netPnlCents > 0)
+    if (trade.netPnlCents > 0) bucket.grossWins += trade.netPnlCents
+    else if (trade.netPnlCents < 0) bucket.grossLosses -= trade.netPnlCents
     bucket.pnl += trade.netPnlCents
     bucket.peak = Math.max(bucket.peak, bucket.pnl)
     bucket.maxDrawdown = Math.max(bucket.maxDrawdown, bucket.peak - bucket.pnl)
     bucket.indices.push(index)
   })
   return [...buckets.values()]
+}
+
+export type RegimeBoxRow = {
+  code: RegimeCode
+  label: string
+  subtitle: string
+  trades: number
+  wins: number
+  covered: number
+  pnl: number
+  profitFactor: number | null
+  maxDrawdown: number
+  indices: number[]
+}
+
+export function regimeSummary(
+  trades: ClosedTrade[], sessions: Session[], context: DiagnosticContext | undefined,
+): { boxes: RegimeBoxRow[]; matchedSessions: number; matchedTrades: number } {
+  const byDate = new Map(context?.regimes?.map((row) => [row.date, row]))
+  const map = new Map<RegimeCode, RegimeBoxRow & { peak: number; winSum: number; lossSum: number }>()
+  for (const code of REGIME_ORDER) {
+    const meta = REGIME_META[code]
+    map.set(code, {
+      code, label: meta.label, subtitle: meta.subtitle,
+      trades: 0, wins: 0, covered: 0, pnl: 0, profitFactor: null, maxDrawdown: 0, indices: [],
+      peak: 0, winSum: 0, lossSum: 0,
+    })
+  }
+  let matchedSessions = 0
+  for (const session of sessions) {
+    if (session.outcome === 'unavailable') continue
+    const r = byDate.get(session.date)
+    if (!r) continue
+    matchedSessions += 1
+    map.get(r.regime)!.covered += 1
+  }
+  let matchedTrades = 0
+  trades.forEach((trade, index) => {
+    const day = (trade.sessionDate ?? trade.closedAt).slice(0, 10)
+    const r = byDate.get(day)
+    if (!r) return
+    matchedTrades += 1
+    const box = map.get(r.regime)!
+    box.trades += 1
+    if (trade.netPnlCents > 0) { box.wins += 1; box.winSum += trade.netPnlCents }
+    else if (trade.netPnlCents < 0) { box.lossSum -= trade.netPnlCents }
+    box.pnl += trade.netPnlCents
+    box.peak = Math.max(box.peak, box.pnl)
+    box.maxDrawdown = Math.max(box.maxDrawdown, box.peak - box.pnl)
+    box.indices.push(index)
+  })
+  const boxes = REGIME_ORDER.map((code) => {
+    const b = map.get(code)!
+    return {
+      code: b.code, label: b.label, subtitle: b.subtitle,
+      trades: b.trades, wins: b.wins, covered: b.covered, pnl: b.pnl,
+      profitFactor: b.lossSum > 0 ? b.winSum / b.lossSum : (b.winSum > 0 ? Infinity : null),
+      maxDrawdown: b.maxDrawdown, indices: b.indices,
+    }
+  })
+  return { boxes, matchedSessions, matchedTrades }
 }
 
 export function tradedDays(trades: ClosedTrade[]) {

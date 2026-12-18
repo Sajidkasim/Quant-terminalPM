@@ -137,3 +137,14 @@ export function IconChart({ size = 15, className }: IconProps) {
     </svg>
   )
 }
+
+export function IconPortfolio({ size = 15, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className={className} aria-hidden="true">
+      <circle cx="4" cy="4" r="2" stroke="currentColor" strokeWidth="1.4" />
+      <circle cx="12" cy="4" r="2" stroke="currentColor" strokeWidth="1.4" />
+      <circle cx="8" cy="12" r="2" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M5.7 5.1L7.1 10.2M10.3 5.1L8.9 10.2M6 4H10" stroke="currentColor" strokeWidth="1.3" />
+    </svg>
+  )
+}
